@@ -30,11 +30,11 @@ jobs:
       matrix:
         target:
           - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-musl       # Raspberry Pi 3/4/5 (64-bit OS)
-          - armv7-unknown-linux-musleabihf   # Raspberry Pi 2/3/4 (32-bit OS)
+          - aarch64-unknown-linux-musl       # 64-bit ARM (Graviton, Ampere, Apple, Pi)
+          - armv7-unknown-linux-musleabihf   # 32-bit ARM
     steps:
       - uses: actions/checkout@v4
       - uses: taiki-e/install-action@cross
       - run: cross test --workspace --release --target ${{ matrix.target }}
-      # Binary-size budget (edge build ≤ 15 MB, rebuild-plan §2.6) is enforced once the first
+      # Binary-size budget (server build ≤ 15 MB, rebuild-plan §2.6) is enforced once the first
       # binary crate exists (M5).

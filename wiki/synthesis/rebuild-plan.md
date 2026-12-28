@@ -8,6 +8,8 @@ updated: 2026-12-28
 
 # TritanDB rebuild plan
 
+> **Repositioned (2026-12-28, owner's decision):** TritanDB is no longer an edge-device TSDB. It is a minimal, fast, efficient time-series database that runs anywhere on ARM or x86, usable as a library or a server, built on state-of-the-art algorithms. Raspberry Pi, SD-card and edge-specific gates and budgets are dropped. Older wiki pages that assume an edge target are kept as research context.
+
 **TL;DR.** We rebuild TritanDB from scratch in **Rust**, in this repository, with state-of-the-art techniques and no legacy baseline (the 2017 Kotlin code stays in git history on `master`). We build **embedded-library first**: codecs, then the block format, then the storage core, then the query core, all usable in-process like SQLite or DuckDB. The HTTP server is a thin layer on top. Each milestone ends with a measurable gate, and design questions the research left open are settled by measurement at a named milestone, not up front. The guiding rules are **minimal** (a small dependency budget, no async runtime in the core, one writer thread), **fast** (columnar 1024-value vectors, answer from summaries first), **efficient** (write each byte about twice, at most 20 MB idle RSS) and **best practice** (checksummed self-describing formats, fsync discipline, deterministic simulation testing from the first storage commit). The design itself is in [[lightweight-tsdb-blueprint]]. This page is the *how and in what order*.
 
 ## 1. Decisions taken (2026-12-28, by the project owner)
@@ -19,6 +21,7 @@ updated: 2026-12-28
 | License | **Apache-2.0** | — |
 | Legacy code | **No replication or legacy baseline.** The Kotlin code is removed from the rebuild branch (it stays in git history on `master`). Benchmarks compare against today's leading TSDBs, not the 2017 code. | Decided 2026-12-28; supersedes the "reference oracle" role below |
 | Ambition | State-of-the-art algorithms and implementations; complete, thorough wire formats; still minimal and efficient | — |
+| Target | **Runs anywhere on ARM or x86** (64-bit Linux and macOS first); a solid library *and* server. Not edge-specific: no Pi or SD-card gates | Decided 2026-12-28 |
 
 ## 2. Engineering charter: what "minimal, fast, efficient, best practice" means here
 1. **Dependency budget.** Core crates (`codec`, `format`, `storage`, `query`) depend only on `std` plus a short allow-list: `crc32c`, and later `roaring`, with `zstd` and `lz4_flex` behind features. Every new dependency needs a one-line justification in `DEPENDENCIES.md`. Server-only dependencies never leak into the core.
@@ -26,8 +29,8 @@ updated: 2026-12-28
 3. **Nothing on disk changes after it is written.** Data files are immutable. State changes publish by atomic manifest rename. Every on-disk structure carries a magic number, a format version and a CRC32C, and is self-describing, so the index can always be rebuilt by scanning ([[storage-engine-landscape]]).
 4. **Durability rules are non-negotiable.** Ack after the group-commit fsync. Any fsync error aborts the process and the WAL is replayed (never retry). Writes go temp file → fsync → rename → directory fsync ([[fsync-and-durability]], [[rebello-2020-fsync]]).
 5. **No panics on input.** Every decoder and parser is fuzzed. `unsafe` is allowed only in codec kernels, with tests and Miri.
-6. **Budgets are tested.** CI fails if the edge binary exceeds 15 MB, if idle RSS exceeds 20 MB, or if the benchmarks regress by more than 5%.
-7. **Two profiles, one codebase.** Cargo features `edge` (default) and `cloud` (object store, io_uring, Flight, pgwire).
+6. **Budgets are tested.** CI fails if the server binary exceeds 15 MB, if idle RSS exceeds 20 MB, or if the benchmarks regress by more than 5%.
+7. **One build, optional features.** A small default build; heavier surfaces (object store, io_uring, Flight, pgwire) sit behind Cargo features.
 8. **Measure, then decide.** Every "open decision" has a named benchmark and a named milestone (§6).
 
 ## 3. Repository layout (target)
@@ -47,7 +50,7 @@ updated: 2026-12-28
 
 ## 4. Embedded API sketch (the M4 deliverable; it fixes the scope)
 ```rust
-let db = Db::open("data/", Options::edge())?;                    // replays WAL, loads manifests
+let db = Db::open("data/", Options::default())?;                    // replays WAL, loads manifests
 db.create_table(Table::new("weather")
     .tag("station").field_f64("temp", Interp::Linear).field_f64("wind", Interp::Locf))?;
 let mut w = db.writer();                                          // single-writer handle
@@ -85,12 +88,12 @@ Each milestone can be released on its own and ends with a **gate**. Scope stays 
   | 64 KB | 10,564 | 0.877 | 677 | 766 | 35 | 41 | 0.35 |
   | 256 KB | 42,259 | 0.865 | 721 | 807 | 125 | 145 | 0.12 |
 
-  **Default: 64 KB.** It is within 1.4% of 256 KB on size and 5% smaller than 16 KB, with ~3.5× lower narrow-query latency than 256 KB. Narrow queries scale with block size (a whole block is read, verified and decoded), and summary aggregates scale with block count. The SD-card and Pi runs, and per-vector summaries, are still to do on real hardware.
+  **Default: 64 KB.** It is within 1.4% of 256 KB on size and 5% smaller than 16 KB, with ~3.5× lower narrow-query latency than 256 KB. Narrow queries scale with block size (a whole block is read, verified and decoded), and summary aggregates scale with block count. Per-vector summaries are deferred until query profiling asks for them.
 - Columnar block: header (magic, version, series/device id, t_min, t_max, n, codec ids per column), one shared timestamp stream plus N field streams, all in 1024-value vectors, with CRC32C.
 - **Summaries per field per block** (~100 B): count, sum, min, max, t_min_val, t_max_val, first, last, LOCF integral ([[zone-maps]], [[time-weighted-aggregation]]).
 - Segment file (append-only, many series), `index.idx` (block directory + summaries) and MANIFEST (atomic rename).
 - Readers use `pread` plus a bounded block cache ([[mmap-pitfalls]]).
-- **Gate:** fuzzed decoders; a corrupt block is detected and skipped with an error, never a panic; the index can be rebuilt from segments alone. Sweep block sizes on SD and NVMe (16/64/256 KB). This closes open decision 2.
+- **Gate:** fuzzed decoders; a corrupt block is detected and skipped with an error, never a panic; the index can be rebuilt from segments alone. Sweep block sizes (16/64/256 KB). This closes open decision 2.
 
 ### M3: Storage core (`tritan-storage`, `tritan-sim`)
 - `Io` and `Clock` traits (real and simulated) from the first line of code ([[deterministic-simulation-testing]]).
@@ -100,9 +103,9 @@ Each milestone can be released on its own and ends with a **gate**. Scope stays 
 - Day partitions, retention by deleting whole directories, and a recovery path (WAL replay into the head).
 - **Gate:**
   - 10k+ DST seeds per CI run and a 24 h nightly run: no acked point is ever lost and query results match the oracle after any crash.
-  - At least 200k durable points/s on a Pi 4 at `batch=1s`.
+  - Durable ingest throughput at `batch=1s` measured on ARM and x86 and reported against the leading TSDBs.
   - Idle RSS ≤ 20 MB, and WAL replay under 5 s.
-  - Report bytes written to flash per point.
+  - Report bytes written to disk per point (write amplification).
 
 ### M4: Query core and embedded API (`tritan-query`, `tritan`), **v0.1 embedded release**
 - Postings index per partition: symbol table, series table, sorted postings ([[inverted-index]]).
@@ -112,7 +115,7 @@ Each milestone can be released on its own and ends with a **gate**. Scope stays 
 - **Gate:**
   - Differential tests against the naive model and DuckDB on random data and random queries.
   - The paper's aggregation queries are answered from summaries alone.
-  - Cold query < 50 ms for a 1 h range on a Pi.
+  - Cold query < 10 ms for a 1 h range of one series (ARM and x86).
   - Publish the crate.
 
 ### M5: Server (`tritan-server`), **v0.2**
@@ -124,31 +127,31 @@ Wire formats must be *complete and thorough* (owner's decision): full Prometheus
 - **Gate:**
   - TSBS IoT and devops load and queries run end to end.
   - Grafana works with its built-in Prometheus data source.
-  - Benchmarks against QuestDB, InfluxDB 3 Core, VictoriaMetrics and SQLite/DuckDB at **equal durability** on a Pi and a cloud VM ([[benchmarking-methodology]]).
+  - Benchmarks against QuestDB, InfluxDB 3 Core, VictoriaMetrics and SQLite/DuckDB at **equal durability** on ARM and x86 machines ([[benchmarking-methodology]]).
 
-### M6: Edge↔cloud and operations, **v0.3**
+### M6: Tiering and operations, **v0.3**
 - Day close: fold the late overlays into the partition, and optionally re-sort the segment.
 - 1 h and 1 d rollup tiers maintained when blocks seal ([[downsampling-and-rollups]]).
 - Parquet export.
-- Shipping sealed blocks to object storage (`cloud` feature): content-hashed keys, a persisted cursor, and nothing deleted locally until it has been shipped ([[edge-cloud-sync]], [[object-storage-tiering]]).
+- Shipping sealed blocks to object storage (feature-gated): content-hashed keys, a persisted cursor, and nothing deleted locally until it has been shipped ([[edge-cloud-sync]], [[object-storage-tiering]]).
 - MQTT subscriber, OTLP ingest, and Arrow buffer compression (LZ4/zstd).
-- **Gate:** Pi → S3 sync loses no data under power-pull tests. Measure the day-close re-sort's SD wear against its query gain; this closes open decision 3.
+- **Gate:** object-storage shipping loses no data under crash tests (DST). Measure the day-close re-sort's write amplification against its query gain; this closes open decision 3.
 
 ### M7: Optional surfaces (on demand)
-- pgwire subset, Flight SQL (cloud only), and Prometheus remote read.
+- pgwire subset, Flight SQL, and Prometheus remote read.
 - A metadata catalog with a SOSA/Brick mapping, and a SPARQL front end that resolves series ids. This is the paper's [[map-match-operate]], kept as a thin translation layer.
 - A forecast plug-in: ETS built in, ONNX Chronos-Bolt optional ([[in-database-forecasting]]).
 
 ## 6. Open decisions and where each is settled
 | # | Question | Settled at | By |
 |---|---|---|---|
-| 1 | Codec set for the head and for sealed blocks | M1 gate | Table 5 reproduction + ARM measurements |
-| 2 | Block size (16/64/256 KB) and summary granularity (vector vs block) | M2 gate | **NVMe: 64 KB default** (M2 sweep). SD card / Pi run pending |
-| 3 | Day-close re-sort: yes or no | M6 gate | Flash bytes written vs query latency |
+| 1 | Codec set for the head and for sealed blocks | M1 gate | Codec lab on ARM and x86 |
+| 2 | Block size (16/64/256 KB) and summary granularity (vector vs block) | M2 gate | **Settled: 64 KB default** (M2 sweep); block-level summaries |
+| 3 | Day-close re-sort: yes or no | M6 gate | Bytes written vs query latency |
 | 4 | Adaptive late-data separation | M3/M6 | Delay histogram on real gateway traces ([[kang-2022-iotdb-separation]]) |
-| 5 | `pread` + cache vs mmap for sealed reads | M2 gate | `pread` + bounded LRU implemented. Pi 1 GB RSS and latency test pending (no hardware) |
+| 5 | `pread` + cache vs mmap for sealed reads | M2 gate | `pread` + bounded LRU implemented; revisit mmap only if M4 profiles show read overhead |
 | 6 | Hand-written HTTP/SQL/Arrow IPC vs hyper/sqlparser-rs/arrow-rs | M5 start | Binary size and RSS budget vs effort. Default: hand-write the Arrow IPC writer, use `promql-parser` |
-| 7 | WAL batch default on SD cards | M3 gate | Measured fsync latency on SD |
+| 7 | WAL batch default | M3 gate | Measured fsync latency on NVMe and cloud block storage |
 
 ## 7. Risks
 | Risk | Mitigation |
@@ -156,8 +159,8 @@ Wire formats must be *complete and thorough* (owner's decision): full Prometheus
 | No independent oracle | A naive Rust model, plus differential tests against DuckDB and the reference codec implementations |
 | ALP and FastLanes complexity delays M1 | The fallback stack (ΔΔ + Gorilla/Chimp + FOR) is enough to ship M2–M4. Codec ids in the format allow upgrades later. |
 | Scope creep in SQL and PromQL | Subsets defined by TSBS and the paper's queries; anything beyond them goes to the backlog |
-| SD-card behaviour differs from what the research suggests | Real-hardware tests at every gate (Pi 4 with SD and with SSD) |
-| Over-engineering the edge build | CI budgets (binary size, RSS) fail the build |
+| Results differ between ARM and x86 | Benchmarks and CI cross tests on both at every gate |
+| Bloat creeping into the default build | CI budgets (binary size, RSS) fail the build |
 
 ## 8. First pull requests
 1. `chore: remove legacy Kotlin implementation`. Done.

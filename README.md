@@ -1,8 +1,8 @@
 TritanDB
 ========
 
-**TritanDB** (*Time-series Rapid Internet of Things Analytics Database*) is a lightweight time-series
-database for IoT, meant to run on a Raspberry Pi as well as in the cloud.
+**TritanDB** is a minimal, fast and efficient time-series database built on state-of-the-art
+algorithms. It runs anywhere on ARM or x86, as an embedded library or as a server.
 
 > **Status: rebuild in progress.** TritanDB is being rebuilt from scratch in Rust as an
 > embedded-first engine using state-of-the-art techniques, following the research and plan in

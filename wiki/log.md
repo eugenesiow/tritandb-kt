@@ -70,3 +70,7 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 - Block, segment, per-segment index (`seg-N.tix`, which replaces the single `index.idx`), manifest and LRU block cache. [[rebuild-plan]] M2 and [[lightweight-tsdb-blueprint]] §3 are updated.
 - The gate passed: bit-flip detection, decoder fuzzing, torn-tail and corrupt-block skipping, index rebuild from segments alone. Fixed during testing: a float sum of only `-0.0` values summarised as `+0.0`.
 - Block-size sweep on NVMe: 64 KB chosen as the default (0.877 B/value; 35 µs for a 15-minute query versus 125 µs at 256 KB). SD-card / Pi and mmap measurements are pending hardware.
+
+## [2026-12-28] decision | Repositioned: runs anywhere, library or server
+- Owner's decision: TritanDB is no longer an edge-device TSDB. It is a minimal, fast, efficient TSDB on state-of-the-art algorithms that runs anywhere on ARM or x86, as a library or a server.
+- [[rebuild-plan]]: dropped the Pi, SD-card and edge/cloud-profile gates; open decisions 2 (64 KB blocks) and 5 (`pread` + LRU) are settled. README, wiki schema and CI comments are updated. Edge-oriented research pages stay as context.

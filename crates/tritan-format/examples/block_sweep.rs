@@ -150,7 +150,7 @@ fn main() {
         // Warm range query: one field of one device over a random 15-minute window.
         let mut idx = BlockIndex::new();
         idx.extend(index::read(&tix).unwrap());
-        let cache = BlockCache::new(32 << 20); // Pi-sized budget
+        let cache = BlockCache::new(32 << 20); // small budget: data set does not fit
         let mut rng = Rng(9);
         let span = data[0].ts[rows - 1] - data[0].ts[0];
         let queries = 2000;

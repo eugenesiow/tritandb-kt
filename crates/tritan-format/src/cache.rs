@@ -1,6 +1,6 @@
 //! Bounded LRU cache of decoded blocks, keyed by `(file_id, offset)`.
 //!
-//! Memory stays predictable on a 512 MB device: entries are charged by
+//! Memory stays predictable: entries are charged by
 //! [`Block::heap_size`](crate::Block::heap_size) and the least recently used are evicted past
 //! the byte budget. Loads run outside the lock, so a slow read never blocks other readers.
 

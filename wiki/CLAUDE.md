@@ -6,7 +6,8 @@ build up over time. Humans curate sources and ask questions. The LLM does the su
 cross-linking and bookkeeping.
 
 **Goal of this wiki:** gather the research and industry knowledge needed to design and build a
-**very lightweight but powerful time-series database** (runs on a Raspberry Pi or in the cloud).
+**minimal, fast and efficient time-series database** built on state-of-the-art algorithms, which runs
+anywhere on ARM or x86 as a library or a server (repositioned 2026-12-28; it was edge-first before).
 It starts from the TritanDB paper (`../paper/1801.07947v1.pdf`) and this repo's code.
 
 ## Layout
