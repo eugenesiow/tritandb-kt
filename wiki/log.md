@@ -65,3 +65,8 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 - Removed `legacy/`, the byte-exact legacy port, the golden-file workflow and Gorilla from the branch.
 - `tritan-codec` now has ALP + ALP-RD, FOR / delta + FOR with FastLanes-layout bit-packing, Chimp and ΔΔ. Fixed two decoder bugs (a failed 64-bit read half-advanced the reader; the float decoder mutated state before a read succeeded).
 - Verified by 26 unit and randomized tests, a 60k-iteration stress run (release) and a 6k-iteration run with overflow checks (debug), with no failures.
+
+## [2026-12-28] build | M2 block format complete (`tritan-format`)
+- Block, segment, per-segment index (`seg-N.tix`, which replaces the single `index.idx`), manifest and LRU block cache. [[rebuild-plan]] M2 and [[lightweight-tsdb-blueprint]] §3 are updated.
+- The gate passed: bit-flip detection, decoder fuzzing, torn-tail and corrupt-block skipping, index rebuild from segments alone. Fixed during testing: a float sum of only `-0.0` values summarised as `+0.0`.
+- Block-size sweep on NVMe: 64 KB chosen as the default (0.877 B/value; 35 µs for a 15-minute query versus 125 µs at 256 KB). SD-card / Pi and mmap measurements are pending hardware.

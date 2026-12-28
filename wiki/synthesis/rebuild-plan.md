@@ -76,6 +76,16 @@ Each milestone can be released on its own and ends with a **gate**. Scope stays 
 - **Gate (decision):** pick the head codecs and the sealed codecs **from these measurements**. The default hypothesis is ΔΔ + Gorilla/Chimp in the head and FastLanes-FOR + ALP for sealed blocks. Record the result in the wiki. This closes blueprint open decision 6.
 
 ### M2: Block format (`tritan-format`)
+- **Done (2026-12-28):** `crates/tritan-format`. Columnar block (`TRBK`: shared timestamp stream, typed F64/I64/Bool/Str columns with validity bitmaps, per-field summaries, CRC32C), segment files (`seg-N.tsb`, `pread`, scan with resync past corrupt blocks and torn-tail detection, writer poisoned after any I/O error), **one immutable index file per segment** (`seg-N.tix`) instead of one mutable `index.idx`, so the index is immutable, rebuildable per segment, and never rewritten, atomic `MANIFEST`, and a byte-bounded LRU block cache. One new dependency: `crc32c`. The gate passed: 14 integration tests cover every-bit-flip detection on blocks and manifests, mutation and garbage fuzzing of every decoder, scan with mid-file corruption and a torn tail, index rebuild equal to the written index, and index lookup against brute force with overlapping blocks.
+- **Block-size sweep** (`examples/block_sweep.rs`; 50 devices × 200k rows × 6 float fields, Apple M-series NVMe, 32 MB block cache; *our measurement*):
+
+  | Target | Rows/block | B/value (all files) | Write (raw MB/s, with fsync) | Scan (M values/s) | 15-min range query (µs, warm) | Uncached (µs) | Summary aggregate per series (µs) |
+  |---|---|---|---|---|---|---|---|
+  | 16 KB | 2,641 | 0.924 | 588 | 719 | 13 | 13 | 3.4 |
+  | 64 KB | 10,564 | 0.877 | 677 | 766 | 35 | 41 | 0.35 |
+  | 256 KB | 42,259 | 0.865 | 721 | 807 | 125 | 145 | 0.12 |
+
+  **Default: 64 KB.** It is within 1.4% of 256 KB on size and 5% smaller than 16 KB, with ~3.5× lower narrow-query latency than 256 KB. Narrow queries scale with block size (a whole block is read, verified and decoded), and summary aggregates scale with block count. The SD-card and Pi runs, and per-vector summaries, are still to do on real hardware.
 - Columnar block: header (magic, version, series/device id, t_min, t_max, n, codec ids per column), one shared timestamp stream plus N field streams, all in 1024-value vectors, with CRC32C.
 - **Summaries per field per block** (~100 B): count, sum, min, max, t_min_val, t_max_val, first, last, LOCF integral ([[zone-maps]], [[time-weighted-aggregation]]).
 - Segment file (append-only, many series), `index.idx` (block directory + summaries) and MANIFEST (atomic rename).
@@ -133,10 +143,10 @@ Wire formats must be *complete and thorough* (owner's decision): full Prometheus
 | # | Question | Settled at | By |
 |---|---|---|---|
 | 1 | Codec set for the head and for sealed blocks | M1 gate | Table 5 reproduction + ARM measurements |
-| 2 | Block size (16/64/256 KB) and summary granularity (vector vs block) | M2 gate | SD vs NVMe sweep |
+| 2 | Block size (16/64/256 KB) and summary granularity (vector vs block) | M2 gate | **NVMe: 64 KB default** (M2 sweep). SD card / Pi run pending |
 | 3 | Day-close re-sort: yes or no | M6 gate | Flash bytes written vs query latency |
 | 4 | Adaptive late-data separation | M3/M6 | Delay histogram on real gateway traces ([[kang-2022-iotdb-separation]]) |
-| 5 | `pread` + cache vs mmap for sealed reads | M2 gate | Pi 1 GB RSS and latency test |
+| 5 | `pread` + cache vs mmap for sealed reads | M2 gate | `pread` + bounded LRU implemented. Pi 1 GB RSS and latency test pending (no hardware) |
 | 6 | Hand-written HTTP/SQL/Arrow IPC vs hyper/sqlparser-rs/arrow-rs | M5 start | Binary size and RSS budget vs effort. Default: hand-write the Arrow IPC writer, use `promql-parser` |
 | 7 | WAL batch default on SD cards | M3 gate | Measured fsync latency on SD |
 

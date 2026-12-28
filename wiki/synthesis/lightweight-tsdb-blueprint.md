@@ -64,7 +64,7 @@ data/
   2026-12-28/                         ← UTC day partition = unit of retention, tiering and fold-in
     seg-000001.tsb                    ← shared append-only segment: blocks from many series
     late-000001.tsb                   ← overlay blocks for late data (may overlap)
-    index.idx                         ← block directory + summaries (see §5)
+    seg-000001.tix                    ← immutable block directory + summaries per segment (see §5)
     postings.idx                      ← tag → series_id postings (sealed at day close)
     MANIFEST-000042                   ← list of live files; replaced via write-tmp, fsync, rename, fsync dir
   catalog/                            ← series + metadata catalog (small, mutable, WAL-protected)
@@ -73,7 +73,7 @@ data/
 - A **block** is self-describing: header (series_id, t_min, t_max, n, codec ids, format version) + columnar vectors + CRC32C. The index can always be rebuilt by scanning blocks.
 - **Inside a block**, the layout is columnar. There is one timestamp stream per device clock and one value stream per field. Vectors hold 1024 values ([[fastlanes]], [[alp-compression]]).
 - **Day close** happens after the admission window, e.g. 1 h past midnight UTC. Fold overlays into the affected series' blocks, then optionally re-sort the segment by `(series, time)`. This is the **only compaction**, and it can be switched off on SD cards. Whether the re-sort pays for its wear is still open; see §10.
-- **Tiering.** Export closed days as **Parquet** (with page index and 8 KiB pages) and/or upload the content-hashed segments to object storage. Keep `index.idx` local ([[parquet]], [[object-storage-tiering]], [[edge-cloud-sync]]). **Retention** = delete day directories, but never before they have been shipped when sync is enabled ([[retention-and-ttl]]).
+- **Tiering.** Export closed days as **Parquet** (with page index and 8 KiB pages) and/or upload the content-hashed segments to object storage. Keep the `.tix` index files local ([[parquet]], [[object-storage-tiering]], [[edge-cloud-sync]]). **Retention** = delete day directories, but never before they have been shipped when sync is enabled ([[retention-and-ttl]]).
 - **I/O.** Use `pread` with a bounded block cache. Read-only `mmap` of sealed files is optional on the cloud profile. There is no mmap on the write path ([[mmap-pitfalls]], [[crotty-2022-mmap]]). io_uring is an opt-in cloud backend ([[io-uring]]).
 
 ## 4. Codecs (sealed blocks)
@@ -93,8 +93,8 @@ Lossy compression is **opt-in per field**, with an explicit error bound. It rare
 |---|---|---|
 | Postings (per day) | symbol table → series table → sorted postings, Roaring when dense | mmap/pread, cached ([[inverted-index]], [[roaring-bitmaps]]) |
 | Block directory | per series: `(t_first, t_last, file, offset)`, found by interpolation search | memory (only for recent days) |
-| **Block summaries** (~100 B per field) | count, **sum** (not avg), min, max, t_min_val, t_max_val, first, last, LOCF integral | `index.idx` ([[zone-maps]], [[moerkotte-1998-sma]]) |
-| Summary level 2 | one entry per 64 blocks | `index.idx` ([[aggregate-trees]], which is enough instead of a full BTrDB tree) |
+| **Block summaries** (~100 B per field) | count, **sum** (not avg), min, max, t_min_val, t_max_val, first, last, LOCF integral | `seg-N.tix` ([[zone-maps]], [[moerkotte-1998-sma]]) |
+| Summary level 2 | one entry per 64 blocks | `seg-N.tix` ([[aggregate-trees]], which is enough instead of a full BTrDB tree) |
 | Rollup tiers | 1 h and 1 d summaries + optional DDSketch, maintained at seal time | own small files ([[downsampling-and-rollups]], [[sketches]]) |
 
 These extend TritanDB's block index. The repo stores only count and mean ([[tritandb-code-map]]). Adding first, last and the timestamps of the extremes lets **M4, LATEST, rate(), fill and time-weighted averages** be answered from metadata alone ([[m4-aggregation]], [[rui-2024-m4-lsm]]). Learned indexes are **not** worth it here ([[learned-indexes]]).

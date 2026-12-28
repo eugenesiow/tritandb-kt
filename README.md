@@ -19,15 +19,17 @@ database for IoT, meant to run on a Raspberry Pi as well as in the cloud.
 | Path | What |
 |---|---|
 | `crates/tritan-codec` | Codecs: ALP / ALP-RD floats, FOR / delta integers with FastLanes bit-packing (sealed vectors); delta-of-delta and Chimp (streaming head) |
+| `crates/tritan-format` | On-disk format: columnar blocks with per-field summaries, segment files, per-segment index files, atomic manifest, LRU block cache |
 | `wiki/` | LLM-maintained research wiki ([index](wiki/index.md)) |
 | `paper/` | The TritanDB paper |
 
-More crates arrive with each milestone (`format`, `storage`, `query`, `server`, `sim`).
+More crates arrive with each milestone (`storage`, `query`, `server`, `sim`).
 
 ## Build
 
 ```sh
 cargo run --release -p tritan-codec --example throughput   # codec ratio and speed on synthetic data
+cargo run --release -p tritan-format --example block_sweep  # block size sweep: size, write, scan, query
 ```
 
 

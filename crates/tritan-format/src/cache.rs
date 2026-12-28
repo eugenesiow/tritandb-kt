@@ -1,0 +1,131 @@
+//! Bounded LRU cache of decoded blocks, keyed by `(file_id, offset)`.
+//!
+//! Memory stays predictable on a 512 MB device: entries are charged by
+//! [`Block::heap_size`](crate::Block::heap_size) and the least recently used are evicted past
+//! the byte budget. Loads run outside the lock, so a slow read never blocks other readers.
+
+use crate::{Block, Result};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Cache key: segment file id and block offset.
+pub type Key = (u32, u64);
+
+#[derive(Debug, Default)]
+struct Inner {
+    map: HashMap<Key, (Arc<Block>, usize, u64)>,
+    lru: BTreeMap<u64, Key>,
+    tick: u64,
+    used: usize,
+    hits: u64,
+    misses: u64,
+}
+
+/// Cache statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheStats {
+    /// Bytes currently charged.
+    pub used: usize,
+    /// Entries currently cached.
+    pub entries: usize,
+    /// Lookups served from the cache.
+    pub hits: u64,
+    /// Lookups that loaded.
+    pub misses: u64,
+}
+
+/// A thread-safe, byte-bounded LRU block cache.
+#[derive(Debug)]
+pub struct BlockCache {
+    capacity: usize,
+    inner: Mutex<Inner>,
+}
+
+impl BlockCache {
+    /// Creates a cache holding at most `capacity` bytes of decoded blocks.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            inner: Mutex::new(Inner::default()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        // The cache holds no invariants a panicking thread could break mid-update that matter
+        // for correctness beyond accounting, so recover from poisoning.
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns the cached block for `key`, or runs `load`, caches and returns its result.
+    /// Errors are not cached. A block larger than the whole budget is returned uncached.
+    pub fn get_or_load(
+        &self,
+        key: Key,
+        load: impl FnOnce() -> Result<Block>,
+    ) -> Result<Arc<Block>> {
+        {
+            let mut g = self.lock();
+            g.tick += 1;
+            let tick = g.tick;
+            if let Some((block, _, last)) = g.map.get_mut(&key) {
+                let (block, old) = (Arc::clone(block), *last);
+                *last = tick;
+                g.lru.remove(&old);
+                g.lru.insert(tick, key);
+                g.hits += 1;
+                return Ok(block);
+            }
+            g.misses += 1;
+        }
+        let block = Arc::new(load()?);
+        let size = block.heap_size();
+        if size > self.capacity {
+            return Ok(block);
+        }
+        let mut g = self.lock();
+        if let Some((existing, _, _)) = g.map.get(&key) {
+            return Ok(Arc::clone(existing)); // another thread loaded it meanwhile
+        }
+        while g.used + size > self.capacity {
+            let Some((_, victim)) = g.lru.pop_first() else {
+                break;
+            };
+            if let Some((_, vsize, _)) = g.map.remove(&victim) {
+                g.used -= vsize;
+            }
+        }
+        g.tick += 1;
+        let tick = g.tick;
+        g.map.insert(key, (Arc::clone(&block), size, tick));
+        g.lru.insert(tick, key);
+        g.used += size;
+        Ok(block)
+    }
+
+    /// Drops every cached block of `file_id` (e.g. after the file is deleted).
+    pub fn invalidate_file(&self, file_id: u32) {
+        let mut g = self.lock();
+        let victims: Vec<(Key, usize, u64)> = g
+            .map
+            .iter()
+            .filter(|(k, _)| k.0 == file_id)
+            .map(|(k, v)| (*k, v.1, v.2))
+            .collect();
+        for (k, size, tick) in victims {
+            g.map.remove(&k);
+            g.lru.remove(&tick);
+            g.used -= size;
+        }
+    }
+
+    /// Current statistics.
+    pub fn stats(&self) -> CacheStats {
+        let g = self.lock();
+        CacheStats {
+            used: g.used,
+            entries: g.map.len(),
+            hits: g.hits,
+            misses: g.misses,
+        }
+    }
+}

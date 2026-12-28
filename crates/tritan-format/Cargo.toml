@@ -1,0 +1,15 @@
+[package]
+name = "tritan-format"
+description = "TritanDB on-disk formats: columnar blocks with summaries, segment files, block index, manifest, block cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+crc32c = "0.6.9"
+tritan-codec = { path = "../tritan-codec" }
+
+[lints]
+workspace = true

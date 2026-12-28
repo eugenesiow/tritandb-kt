@@ -8,7 +8,7 @@ _141 pages._
 
 Cross-cutting analyses and the design blueprint.
 
-- [[rebuild-plan]]: We rebuild TritanDB in Rust, in this repository.
+- [[rebuild-plan]]: We rebuild TritanDB from scratch in Rust, in this repository, with state-of-the-art techniques and no legacy baseline (the 2017 Kotlin code stays in git history on master).
 - [[lightweight-tsdb-blueprint]]: Keep TritanDB's core bet: immutable, time-ordered, compressed blocks with a small in-memory index of per-block aggregates, and no heavy compaction.
 - [[tritandb-code-map]]: This repo (tritandb-kt, about 3.5k lines of Kotlin, Kotlin 1.1.3, Gradle) implements the compression and block format (ΔΔ timestamps and per-column Gorilla in row-interleaved…
 - [[compression-landscape]]: Since TritanDB (2018) chose Gorilla XOR for speed, research has made three moves.
