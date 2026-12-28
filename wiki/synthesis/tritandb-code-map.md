@@ -34,9 +34,21 @@ updated: 2026-12-28
 | Seasonal ARIMA | `experimental/analytics/ArimaModel.kt` | ⚠️ Experimental |
 | Tests | `src/test/kotlin/com/tritandb/engine/CompressorMainTest.kt` | ⚠️ A single test |
 
+## Legacy bugs found while porting (2026-12-28)
+Found while writing the byte-exact Rust port (`crates/tritan-codec/src/legacy.rs`):
+- **The last block loses its final partial byte.** `CompressorFlatChunk.close()` never calls `BufferWriter.flush()`, so the end marker and often the tail of the last row are never written. The reader then drops that row. The Rust `encode_last_block` reproduces this on purpose, so it can be checked against golden files.
+- **Range reads skip the first block.** `readRange` and `readAggr` only consider blocks with `block_ts > start`, so the block that *contains* `start` is skipped. Rows at the start of the range are missing.
+- **The index sentinel becomes a garbage entry.** `readIndex` reads the 12-byte `(Long.MAX, Int.MAX)` sentinel as a full entry, with size `Int.MAX`. `readRows()` would then try to allocate a 2 GB array. The Rust `read_index` recognises the sentinel.
+- **Block splits misattribute a row.** When a row overflows a block, its count and running mean are credited to the old block, while its data starts the new block. The new block's first value is then dropped from its mean.
+- **End of block is ambiguous.** The `1111` end marker is also the 64-bit ΔΔ prefix. Decoding relies on hitting `IOException` at end of input.
+- **A timestamp of `-1` is a sentinel.** `storedTimestamp == -1L` marks "first row", so a real timestamp of −1 restarts the block.
+
 ## Toolchain status
 - Kotlin 1.1.3, `kotlinx-coroutines 0.16` (experimental `buildIterator`), Gradle `compile` configurations, JUnit 5 M4 and Spek 1. All of these are **2017-era and will not build on a modern JDK or Gradle without upgrades**.
 - `jeromq 0.4.0`, `jena 3.3.0`, `disruptor 3.3.6`, `protobuf 3.3.0`.
+
+## Rebuild status
+The Rust codec port lives in `crates/tritan-codec` (branch `rebuild/m0`): bit I/O, ΔΔ, Gorilla and the legacy block format. It is checked against Kotlin-generated golden files by `.github/workflows/legacy-golden.yml`.
 
 ## Reuse verdict
 - **Reusable as a reference:** the ΔΔ and Gorilla bit-level codecs (`util/Bit*`, `CompressorFlatChunk`), the block index idea, and the SPARQL visitor structure.

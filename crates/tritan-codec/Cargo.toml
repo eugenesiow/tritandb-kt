@@ -1,0 +1,12 @@
+[package]
+name = "tritan-codec"
+description = "Time-series codecs for TritanDB: bit I/O, delta-of-delta timestamps, Gorilla XOR floats, legacy block format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

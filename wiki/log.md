@@ -54,3 +54,8 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 ## [2026-12-28] synthesis | Rebuild plan
 - Owner's decisions: **Rust**, **replace the legacy code** (Kotlin moves to `legacy/` as the reference implementation), **embedded library first**.
 - Wrote [[rebuild-plan]]: an engineering charter, the workspace layout, an embedded API sketch, milestones M0–M7 each with a gate, open decisions mapped to the milestone that settles each, risks, and the first four PRs.
+
+## [2026-12-28] build | Rebuild M0 started (branch rebuild/m0)
+- The Kotlin code moved to `legacy/`. Added the Cargo workspace, a pinned toolchain, CI (fmt, clippy, test on Linux and macOS, and cross tests for x86_64, aarch64 and armv7 musl) and `DEPENDENCIES.md` (zero deps).
+- `crates/tritan-codec`: bit I/O, ΔΔ (TritanDB buckets), Gorilla, and a byte-exact legacy flat-chunk writer, reader and `.idx` reader. The Kotlin golden-file workflow is written but not yet run, because there is no JVM or Docker locally.
+- Porting found six legacy bugs; they are recorded in [[tritandb-code-map]].
