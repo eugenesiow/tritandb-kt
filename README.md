@@ -34,3 +34,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 The toolchain is pinned in `rust-toolchain.toml`. CI also cross-compiles for
 `aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf` and `x86_64-unknown-linux-musl`.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
