@@ -1,28 +1,37 @@
 //! Time-series codecs for TritanDB.
 //!
-//! Every codec is a small streaming state machine that writes to a [`BitWriter`] and reads from a
-//! [`BitReader`]. Codecs share one writer when they are interleaved (the legacy row-major "flat
-//! chunk", see [`legacy`]), or use one writer each for a columnar layout.
+//! Two tiers, following `wiki/synthesis/compression-landscape.md`:
 //!
-//! | Module | Codec | Wiki |
-//! |---|---|---|
-//! | [`bits`] | MSB-first bit I/O | — |
-//! | [`dod`] | Delta-of-delta timestamps (TritanDB bucket scheme) | `wiki/concepts/timestamp-compression.md` |
-//! | [`gorilla`] | Gorilla XOR doubles (TritanDB variant) | `wiki/concepts/gorilla-xor-compression.md` |
-//! | [`legacy`] | Byte-exact Kotlin `CompressorFlatChunk` blocks and `.idx` files | `wiki/synthesis/tritandb-code-map.md` |
+//! | Tier | Data | Codec | Module |
+//! |---|---|---|---|
+//! | Head (streaming, tiny state per series) | timestamps | delta-of-delta | [`dod`] |
+//! | | floats | Chimp | [`chimp`] |
+//! | Sealed vectors (≤ 1024 values) | timestamps, integers | FOR / delta + FOR, FastLanes bit-packing | [`int`], [`bitpack`] |
+//! | | floats | ALP, with an ALP-RD fallback | [`alp`] |
 //!
-//! Decoders never panic on malformed input; they return [`DecodeError`].
+//! Streaming codecs write to a [`BitWriter`] and read from a [`BitReader`]. Vector codecs append
+//! self-describing bytes to a `Vec<u8>`, and their decoders return the number of bytes consumed,
+//! so vectors can be concatenated.
+//!
+//! Decoders never panic on malformed input; they return [`DecodeError`]. After an error, discard
+//! the decoder and its reader.
 
+pub mod alp;
+pub mod bitpack;
 pub mod bits;
+mod bytes;
+pub mod chimp;
 pub mod dod;
-pub mod gorilla;
-pub mod legacy;
+pub mod int;
 
 pub use bits::{BitReader, BitWriter};
+pub use chimp::{ChimpDecoder, ChimpEncoder};
 pub use dod::{DodDecoder, DodEncoder};
-pub use gorilla::{GorillaDecoder, GorillaEncoder};
 
 use core::fmt;
+
+/// Values per vector: the unit of encoding, bit-packing and SIMD.
+pub const VECTOR_SIZE: usize = 1024;
 
 /// Error returned by every decoder in this crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

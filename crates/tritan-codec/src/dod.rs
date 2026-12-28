@@ -1,4 +1,4 @@
-//! Delta-of-delta (ΔΔ) timestamp codec, using TritanDB's bucket scheme.
+//! Delta-of-delta (ΔΔ) timestamp codec for the head.
 //!
 //! The first timestamp is stored raw in 64 bits. Every later timestamp stores
 //! `ΔΔ = (tₙ − tₙ₋₁) − (tₙ₋₁ − tₙ₋₂)`, where the delta before the first timestamp is taken as 0,
@@ -12,10 +12,9 @@
 //! | `1110` | 32 bits, ΔΔ + 2 147 483 647 | [−2 147 483 647, 2 147 483 648] |
 //! | `1111` | 64 bits, raw two's complement | anything |
 //!
-//! The scheme is bit-compatible with the Kotlin `CompressorFlatChunk.compressTimestamp`. Gorilla's
-//! original 7/9/12/32 buckets suit second precision better; the codec lab (M1) picks the bucket set
-//! from measurements. Arithmetic wraps, so any `i64` sequence round-trips, including decreasing,
-//! repeated and extreme timestamps.
+//! This is the head (streaming) codec. Sealed vectors re-encode timestamps with [`crate::int`]
+//! (delta + FOR + bit-packing). Arithmetic wraps, so any `i64` sequence round-trips, including
+//! decreasing, repeated and extreme timestamps.
 
 use crate::{BitReader, BitWriter, Result};
 

@@ -8,14 +8,17 @@ updated: 2026-12-28
 
 # TritanDB rebuild plan
 
-**TL;DR.** We rebuild TritanDB in **Rust**, in this repository. The Kotlin code moves to `legacy/` and becomes a reference implementation. We build **embedded-library first**: codecs, then the block format, then the storage core, then the query core, all usable in-process like SQLite or DuckDB. The HTTP server is a thin layer on top. Each milestone ends with a measurable gate, and design questions the research left open are settled by measurement at a named milestone, not up front. The guiding rules are **minimal** (a small dependency budget, no async runtime in the core, one writer thread), **fast** (columnar 1024-value vectors, answer from summaries first), **efficient** (write each byte about twice, at most 20 MB idle RSS) and **best practice** (checksummed self-describing formats, fsync discipline, deterministic simulation testing from the first storage commit). The design itself is in [[lightweight-tsdb-blueprint]]. This page is the *how and in what order*.
+**TL;DR.** We rebuild TritanDB from scratch in **Rust**, in this repository, with state-of-the-art techniques and no legacy baseline (the 2017 Kotlin code stays in git history on `master`). We build **embedded-library first**: codecs, then the block format, then the storage core, then the query core, all usable in-process like SQLite or DuckDB. The HTTP server is a thin layer on top. Each milestone ends with a measurable gate, and design questions the research left open are settled by measurement at a named milestone, not up front. The guiding rules are **minimal** (a small dependency budget, no async runtime in the core, one writer thread), **fast** (columnar 1024-value vectors, answer from summaries first), **efficient** (write each byte about twice, at most 20 MB idle RSS) and **best practice** (checksummed self-describing formats, fsync discipline, deterministic simulation testing from the first storage commit). The design itself is in [[lightweight-tsdb-blueprint]]. This page is the *how and in what order*.
 
 ## 1. Decisions taken (2026-12-28, by the project owner)
 | Decision | Choice | Evidence |
 |---|---|---|
 | Language | **Rust**, as static musl binaries (armv7, aarch64, x86_64) | [[implementation-language-choice]], [[lightweight-systems-landscape]] |
-| Repo | **Replace the legacy code**: the Kotlin sources move to `legacy/`; the new Cargo workspace becomes the repo root | — |
+| Repo | **Replace the legacy code**: the new Cargo workspace is the repo root | — |
 | First target | **Embedded library**, then server | [[lightweight-tsdb-blueprint]] §9 |
+| License | **Apache-2.0** | — |
+| Legacy code | **No replication or legacy baseline.** The Kotlin code is removed from the rebuild branch (it stays in git history on `master`). Benchmarks compare against today's leading TSDBs, not the 2017 code. | Decided 2026-12-28; supersedes the "reference oracle" role below |
+| Ambition | State-of-the-art algorithms and implementations; complete, thorough wire formats; still minimal and efficient | — |
 
 ## 2. Engineering charter: what "minimal, fast, efficient, best practice" means here
 1. **Dependency budget.** Core crates (`codec`, `format`, `storage`, `query`) depend only on `std` plus a short allow-list: `crc32c`, and later `roaring`, with `zstd` and `lz4_flex` behind features. Every new dependency needs a one-line justification in `DEPENDENCIES.md`. Server-only dependencies never leak into the core.
@@ -39,7 +42,6 @@ updated: 2026-12-28
     tritan-server/        (M5) HTTP/1.1: line protocol, remote write, Prometheus API, SQL endpoint (json/jsonl/csv/arrow)
     tritan-sim/           deterministic simulation harness (simulated disk, clock, crashes)
   bench/                  codec lab + storage/query benches; dataset fetchers (SRBench, Shelburne, GreenTaxi, TSBS)
-  legacy/                 the Kotlin TritanDB (src/, build.gradle, protobuf/, models/): reference implementation and golden-file generator
   paper/  wiki/           unchanged
 ```
 
@@ -61,16 +63,16 @@ while let Some(batch) = rows.next_batch()? { /* columnar batch: ts: &[i64], cols
 Each milestone can be released on its own and ends with a **gate**. Scope stays fixed and anything new goes to a later milestone.
 
 ### M0: Foundations
-- `git mv` the Kotlin code into `legacy/`. Create the Cargo workspace, `rust-toolchain.toml`, CI (fmt, clippy `-D warnings`, test, cross-build for armv7/aarch64 musl, binary-size check) and `DEPENDENCIES.md`.
-- **Golden files from the legacy code.** Build the Kotlin codec once, in a JDK 8 container, because Kotlin 1.1.3 won't build on a modern JDK ([[tritandb-code-map]]). Export (input, encoded bytes) pairs for ΔΔ and Gorilla. Golden files avoid a runtime dependency on the JVM. Fallback if the build fails: a naive Rust model as the oracle.
+- Remove the Kotlin code (no legacy baseline). Create the Cargo workspace, `rust-toolchain.toml`, CI (fmt, clippy `-D warnings`, test, cross-build for armv7/aarch64 musl, binary-size check) and `DEPENDENCIES.md`.
+- ~~Golden files from the legacy code~~: dropped (no legacy baseline). The oracle is a naive in-memory Rust model, plus differential tests against DuckDB.
 - Dataset fetchers and checksums for SRBench, Shelburne, GreenTaxi and TSBS-generated data.
 - **Gate:** CI is green on 3 targets, and golden files are committed.
 
 ### M1: Codec lab (`tritan-codec`, `bench/codec`)
-- Port ΔΔ and Gorilla from `legacy/.../CompressorFlatChunk.kt`, matching the golden files bit for bit. Add Chimp, FOR + FastLanes-layout bit-packing (+ zigzag-delta, ÷GCD, constant-step shortcut), ALP (+ ALP-RD fallback), RLE, constant and dictionary codecs ([[compression-landscape]]).
+- **Done (2026-12-28):** head codecs ΔΔ + Chimp; sealed vectors FOR / delta + FOR with FastLanes-layout bit-packing, and ALP with an ALP-RD fallback (`crates/tritan-codec`). Still to do: ÷GCD for timestamps, RLE/dictionary cascades, booleans and strings, and performance tuning to the papers' numbers. First measurement on synthetic data (Apple M-series): ALP 5.5 bits/value at 96 M/s encode and 632 M/s decode; timestamps 6.2 bits/value at 744 M/s encode and 471 M/s decode ([[compression-landscape]]).
 - Codecs are pure functions over `&[i64]` / `&[f64]` vectors of 1024 values. There is no I/O.
 - Property tests cover round-trip bit-exactness, NaN, ±0, subnormals, i64 extremes and unsorted timestamps. Fuzz every decoder.
-- **Reproduce paper Table 5** on the paper's datasets, then extend it with the new codecs. Measure on x86 and on a Pi 4/5: bits/value, encode and decode values/s.
+- **Codec lab:** compare against the reference implementations (CWI ALP, FastLanes, DuckDB, pcodec, zstd) and the codecs inside today's TSDBs, on public datasets (the ALP/FCBench suites, TSBS, the paper's datasets). Measure on x86 and on a Pi 4/5: bits/value, encode and decode values/s.
 - **Gate (decision):** pick the head codecs and the sealed codecs **from these measurements**. The default hypothesis is ΔΔ + Gorilla/Chimp in the head and FastLanes-FOR + ALP for sealed blocks. Record the result in the wiki. This closes blueprint open decision 6.
 
 ### M2: Block format (`tritan-format`)
@@ -104,6 +106,8 @@ Each milestone can be released on its own and ends with a **gate**. Scope stays 
   - Publish the crate.
 
 ### M5: Server (`tritan-server`), **v0.2**
+Wire formats must be *complete and thorough* (owner's decision): full Prometheus HTTP API, remote write (1.0 and 2.0) and remote read; the InfluxDB v1/v2/v3 write and query HTTP APIs, including line protocol; OTLP metrics; and Arrow IPC streams. pgwire and Flight SQL follow in M7 ([[query-wire-format-recommendation]], [[ingestion-protocols]]).
+
 - HTTP/1.1 only. Ingest: line protocol and Prometheus remote write 1.0, with a bounded queue that answers 429 when full ([[ingestion-protocols]]).
 - Query: the Prometheus `/api/v1/query(_range)`, `/series` and `/labels` JSON API over a PromQL subset ([[promql]]), plus `/api/v1/sql` returning `json|jsonl|csv|arrow`. Results stream in about 1 MB batches, and a client disconnect cancels the query ([[query-wire-format-recommendation]]). SQL starts as a time-series subset (SELECT/WHERE time and tags/GROUP BY time_bucket/aggregates/fill).
 - The server exposes its own metrics (`/metrics`) and a CLI.
@@ -139,16 +143,16 @@ Each milestone can be released on its own and ends with a **gate**. Scope stays 
 ## 7. Risks
 | Risk | Mitigation |
 |---|---|
-| The legacy Kotlin code won't build, so there is no oracle | Golden files generated in a JDK 8 container at M0; a naive Rust model as the primary oracle in any case |
+| No independent oracle | A naive Rust model, plus differential tests against DuckDB and the reference codec implementations |
 | ALP and FastLanes complexity delays M1 | The fallback stack (ΔΔ + Gorilla/Chimp + FOR) is enough to ship M2–M4. Codec ids in the format allow upgrades later. |
 | Scope creep in SQL and PromQL | Subsets defined by TSBS and the paper's queries; anything beyond them goes to the backlog |
 | SD-card behaviour differs from what the research suggests | Real-hardware tests at every gate (Pi 4 with SD and with SSD) |
 | Over-engineering the edge build | CI budgets (binary size, RSS) fail the build |
 
 ## 8. First pull requests
-1. `chore: move Kotlin implementation to legacy/` (pure `git mv`, nothing else).
+1. `chore: remove legacy Kotlin implementation`. Done.
 2. `build: cargo workspace + CI + cross targets + size budget`.
-3. `codec: bit I/O + delta-of-delta + Gorilla, matched against legacy golden files`.
+3. `codec: state-of-the-art codecs (ALP/ALP-RD, FOR/delta + FastLanes bit-packing, Chimp, ΔΔ)`. Done.
 4. `bench: dataset fetchers + codec lab harness (reproduce paper Table 5)`.
 
 ## See also

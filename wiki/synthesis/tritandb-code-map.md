@@ -48,7 +48,7 @@ Found while writing the byte-exact Rust port (`crates/tritan-codec/src/legacy.rs
 - `jeromq 0.4.0`, `jena 3.3.0`, `disruptor 3.3.6`, `protobuf 3.3.0`.
 
 ## Rebuild status
-The Rust codec port lives in `crates/tritan-codec` (branch `rebuild/m0`): bit I/O, ΔΔ, Gorilla and the legacy block format. It is checked against Kotlin-generated golden files by `.github/workflows/legacy-golden.yml`.
+On 2026-12-28 the owner decided against any legacy replication or baseline. The Kotlin code (and the byte-exact port briefly written for it) was removed from the `rebuild/m0` branch, and remains on `master`. The legacy bugs below are left unfixed, as historical record. This page now describes the 2017 code only.
 
 ## Reuse verdict
 - **Reusable as a reference:** the ΔΔ and Gorilla bit-level codecs (`util/Bit*`, `CompressorFlatChunk`), the block index idea, and the SPARQL visitor structure.

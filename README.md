@@ -4,10 +4,10 @@ TritanDB
 **TritanDB** (*Time-series Rapid Internet of Things Analytics Database*) is a lightweight time-series
 database for IoT, meant to run on a Raspberry Pi as well as in the cloud.
 
-> **Status: rebuild in progress.** TritanDB is being rebuilt in Rust as an embedded-first engine,
-> following the research and plan in [`wiki/`](wiki/index.md). The original Kotlin/JVM
-> implementation from the paper lives in [`legacy/`](legacy/README.md) and serves as the reference
-> implementation.
+> **Status: rebuild in progress.** TritanDB is being rebuilt from scratch in Rust as an
+> embedded-first engine using state-of-the-art techniques, following the research and plan in
+> [`wiki/`](wiki/index.md). Benchmarks target today's leading time-series databases. The original
+> 2017 Kotlin/JVM implementation remains in git history (`master`).
 
 - Paper: Siow et al., *TritanDB: Time-series Rapid Internet of Things Analytics* (2018),
   [`paper/1801.07947v1.pdf`](paper/1801.07947v1.pdf) / [arXiv:1801.07947](https://arxiv.org/abs/1801.07947)
@@ -18,14 +18,18 @@ database for IoT, meant to run on a Raspberry Pi as well as in the cloud.
 
 | Path | What |
 |---|---|
-| `crates/tritan-codec` | Time-series codecs: bit I/O, delta-of-delta timestamps, Gorilla XOR floats, legacy block format |
-| `legacy/` | The Kotlin TritanDB (2017–18) |
+| `crates/tritan-codec` | Codecs: ALP / ALP-RD floats, FOR / delta integers with FastLanes bit-packing (sealed vectors); delta-of-delta and Chimp (streaming head) |
 | `wiki/` | LLM-maintained research wiki ([index](wiki/index.md)) |
 | `paper/` | The TritanDB paper |
 
 More crates arrive with each milestone (`format`, `storage`, `query`, `server`, `sim`).
 
 ## Build
+
+```sh
+cargo run --release -p tritan-codec --example throughput   # codec ratio and speed on synthetic data
+```
+
 
 ```sh
 cargo test --workspace

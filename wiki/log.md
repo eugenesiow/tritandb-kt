@@ -59,3 +59,9 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 - The Kotlin code moved to `legacy/`. Added the Cargo workspace, a pinned toolchain, CI (fmt, clippy, test on Linux and macOS, and cross tests for x86_64, aarch64 and armv7 musl) and `DEPENDENCIES.md` (zero deps).
 - `crates/tritan-codec`: bit I/O, ΔΔ (TritanDB buckets), Gorilla, and a byte-exact legacy flat-chunk writer, reader and `.idx` reader. The Kotlin golden-file workflow is written but not yet run, because there is no JVM or Docker locally.
 - Porting found six legacy bugs; they are recorded in [[tritandb-code-map]].
+
+## [2026-12-28] decision | Apache-2.0; no legacy baseline; state-of-the-art codecs
+- Owner's decisions: Apache-2.0 license; no replication of the legacy code or legacy baseline (benchmarks target today's leading TSDBs); state-of-the-art algorithms; complete wire formats. [[rebuild-plan]] is updated.
+- Removed `legacy/`, the byte-exact legacy port, the golden-file workflow and Gorilla from the branch.
+- `tritan-codec` now has ALP + ALP-RD, FOR / delta + FOR with FastLanes-layout bit-packing, Chimp and ΔΔ. Fixed two decoder bugs (a failed 64-bit read half-advanced the reader; the float decoder mutated state before a read succeeded).
+- Verified by 26 unit and randomized tests, a 60k-iteration stress run (release) and a 6k-iteration run with overflow checks (debug), with no failures.

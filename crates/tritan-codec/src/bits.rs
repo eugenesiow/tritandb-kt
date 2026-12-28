@@ -1,4 +1,4 @@
-//! MSB-first bit I/O, bit-compatible with the legacy Kotlin `BufferWriter` / `BufferReader`.
+//! MSB-first bit I/O for the streaming (head) codecs.
 
 use crate::{DecodeError, Result};
 
@@ -68,11 +68,6 @@ impl BitWriter {
         self.buf.len() as u64 * 8 + u64::from(self.pending)
     }
 
-    /// Bytes that are complete so far (excludes a trailing partial byte).
-    pub fn complete_bytes(&self) -> &[u8] {
-        &self.buf
-    }
-
     /// Pads the final partial byte with zero bits and returns the buffer.
     pub fn finish(mut self) -> Vec<u8> {
         if self.pending > 0 {
@@ -112,10 +107,13 @@ impl<'a> BitReader<'a> {
         Ok(self.read_bits(1)? == 1)
     }
 
-    /// Reads `bits` bits (`bits` ≤ 64) as an unsigned integer.
+    /// Reads `bits` bits (`bits` ≤ 64) as an unsigned integer. On error the position is unchanged.
     #[inline]
     pub fn read_bits(&mut self, bits: u32) -> Result<u64> {
         debug_assert!(bits <= 64, "read_bits: {bits} > 64");
+        if u64::from(bits) > self.remaining_bits() {
+            return Err(DecodeError::UnexpectedEof);
+        }
         if bits > 56 {
             let hi = self.read_bits(bits - 32)?;
             let lo = self.read_bits(32)?;
@@ -123,9 +121,6 @@ impl<'a> BitReader<'a> {
         }
         if bits == 0 {
             return Ok(0);
-        }
-        if u64::from(bits) > self.remaining_bits() {
-            return Err(DecodeError::UnexpectedEof);
         }
         let byte = (self.pos / 8) as usize;
         let offset = (self.pos % 8) as u32;
@@ -178,10 +173,10 @@ mod tests {
     }
 
     #[test]
-    fn complete_bytes_excludes_partial() {
-        let mut w = BitWriter::new();
-        w.write_bits(0xFF, 8);
-        w.write_bits(0b1, 1);
-        assert_eq!(w.complete_bytes(), &[0xFF]);
+    fn failed_wide_read_does_not_advance() {
+        let mut r = BitReader::new(&[0xAB; 7]); // 56 bits
+        assert_eq!(r.read_bits(60), Err(DecodeError::UnexpectedEof));
+        assert_eq!(r.position(), 0);
+        assert_eq!(r.read_bits(8), Ok(0xAB));
     }
 }
