@@ -1,28 +1,19 @@
-*.tsc
-*.class
-*.bin
-*.lock
-*.idx
-
-*.txt
-
-.idea/workspace.xml
-
-*.csv
-
-data/*.txt
-
-test_run.sh
-
 .DS_Store
 
-# legacy JVM build artifacts and IDE files (no longer tracked)
+# Rust
+/target/
+
+# legacy Kotlin/JVM build output, data files and IDE files
 /build/
 /out/
 /.gradle/
 /.idea/
 legacy/build/
 legacy/.gradle/
-
-# Rust
-/target/
+legacy/**/*.tsc
+legacy/**/*.class
+legacy/**/*.bin
+legacy/**/*.idx
+legacy/**/*.txt
+legacy/**/*.csv
+legacy/test_run.sh

@@ -1,0 +1,40 @@
+name: ci
+
+on:
+  push:
+    branches: [master, "rebuild/**"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    name: fmt + clippy + test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain   # installs the toolchain pinned in rust-toolchain.toml
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  cross:
+    name: cross test (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl       # Raspberry Pi 3/4/5 (64-bit OS)
+          - armv7-unknown-linux-musleabihf   # Raspberry Pi 2/3/4 (32-bit OS)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@cross
+      - run: cross test --workspace --release --target ${{ matrix.target }}
+      # Binary-size budget (edge build ≤ 15 MB, rebuild-plan §2.6) is enforced once the first
+      # binary crate exists (M5).
