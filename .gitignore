@@ -1,19 +1,2 @@
 .DS_Store
-
-# Rust
 /target/
-
-# legacy Kotlin/JVM build output, data files and IDE files
-/build/
-/out/
-/.gradle/
-/.idea/
-legacy/build/
-legacy/.gradle/
-legacy/**/*.tsc
-legacy/**/*.class
-legacy/**/*.bin
-legacy/**/*.idx
-legacy/**/*.txt
-legacy/**/*.csv
-legacy/test_run.sh
