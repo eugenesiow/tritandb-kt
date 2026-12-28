@@ -15,3 +15,14 @@ data/*.txt
 test_run.sh
 
 .DS_Store
+
+# legacy JVM build artifacts and IDE files (no longer tracked)
+/build/
+/out/
+/.gradle/
+/.idea/
+legacy/build/
+legacy/.gradle/
+
+# Rust
+/target/
