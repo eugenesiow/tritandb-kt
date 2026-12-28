@@ -13,3 +13,5 @@
 data/*.txt
 
 test_run.sh
+
+.DS_Store

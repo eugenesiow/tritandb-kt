@@ -1,0 +1,56 @@
+# Wiki log
+
+Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>` followed by bullets.
+
+## [2026-12-28] setup | Wiki created
+- Created the schema (`wiki/CLAUDE.md`), the layout (`sources/ concepts/ systems/ synthesis/`) and `tools/lint.py`.
+
+## [2026-12-28] ingest | Siow et al. 2018, TritanDB (paper/1801.07947v1.pdf)
+- Read all 36 pages. Created [[siow-2018-tritandb]], [[tritandb]], [[iot-data-characteristics]], [[timestamp-compression]], [[gorilla-xor-compression]], [[trtable]], [[quantum-reordering-buffer]], [[block-size-tradeoffs]], [[map-match-operate]], [[disruptor-ingest-pipeline]] and [[unevenly-spaced-time-series]].
+- Compared the paper with the repo code: [[tritandb-code-map]]. Gaps: no Delta-RLE-Rice, the QRB flush is stubbed, the index has no min/max, there is no journaler, and SMA is a stub.
+
+## [2026-12-28] ingest | Systems engineering, edge stores and benchmarking (research agent)
+- Sources: [[crotty-2022-mmap]], [[rebello-2020-fsync]], [[fsyncgate-2018]], [[jasny-2025-io-uring]], [[khelifati-2023-tsm-bench]], [[tsbs]], [[mostafa-2022-scits]], [[liu-2019-iotdb-benchmark]], [[clickbench]].
+- Concepts: [[write-ahead-log]], [[fsync-and-durability]], [[mmap-pitfalls]], [[io-uring]], [[flash-and-sd-card-wear]], [[ring-buffer-ingestion]], [[ingestion-protocols]], [[implementation-language-choice]], [[edge-cloud-sync]], [[deterministic-simulation-testing]], [[retention-and-ttl]], [[benchmarking-methodology]], [[tsdb-operations]].
+- Systems: [[duckdb]], [[sqlite-timeseries]], [[reductstore]], [[litestream]], [[greptimedb-edge]], [[timeplus-proton]], [[chdb]], [[edgex-foundry]].
+- Synthesis: [[lightweight-systems-landscape]] (recommends Rust, pread + bounded cache, group-commit WAL, panic on fsync error, LP + remote write first, DST, benchmarks on Pi hardware).
+- Indexed 2026-12-28.
+
+## [2026-12-28] ingest | Storage engines and on-disk layout, 2018–2026 (research agent)
+- Sources: [[kang-2022-iotdb-separation]] (ICDE 2022, not VLDB), [[adams-2020-monarch]], [[pelkonen-2015-gorilla]], [[zhao-2024-tsfile]], [[wang-2023-iotdb]], [[wang-2021-heracles]], [[kong-2027-promtcs]] (FAST'27 prepub), [[pace-2025-lance]]. Added a "Storage-engine details" section to [[andersen-2016-btrdb]].
+- Systems: [[prometheus-tsdb]], [[influxdb-3]] (incl. TSM history), [[apache-iotdb]], [[questdb]], [[victoriametrics]], [[timescaledb]], [[clickhouse]], [[btrdb]], [[akumuli]], [[tdengine]], [[greptimedb]], [[m3db]], [[monarch]], [[gorilla-beringei]].
+- Concepts: [[lsm-tree]], [[out-of-order-ingestion]], [[time-partitioning]], [[parquet]], [[columnar-file-formats]], [[object-storage-tiering]], [[head-block-and-wal]].
+- Synthesis: [[storage-engine-landscape]] (comparison table, TrTables right/missed, recommended "TrTable-2" design: WAL + per-series compressed head + day partitions with shared segment files + late-data overlays + fold at partition close + Parquet/object-store tiering).
+- Indexed 2026-12-28.
+
+## [2026-12-28] ingest | Time-series compression, 2015–2026 (research agent)
+- Sources: [[liakos-2022-chimp]], [[li-2023-elf]], [[afroozeh-2024-alp]], [[afroozeh-2023-fastlanes]], [[loncaric-2025-pcodec]], [[blalock-2018-sprintz]], [[liu-2021-buff]], [[kitsios-2023-sim-piece]], [[chen-2024-fcbench]], [[hishida-2025-beyond-compression]], [[matt-2025-ts-compression-study]], [[lv-2026-dexor]], [[lemire-2015-simd-integer]].
+- Concepts: [[chimp-compression]], [[elf-compression]], [[alp-compression]], [[fastlanes]], [[integer-encodings]], [[pcodec]], [[sprintz]], [[buff-compression]], [[lossy-compression]], [[general-purpose-compressors]], [[byte-stream-split]], [[camel-and-decimal-xor]].
+- Synthesis: [[compression-landscape]], [[industry-codec-matrix]]. Recommendation: ALP floats + FastLanes delta/FOR integers for sealed blocks; ΔΔ + Gorilla/Chimp in the head.
+- Open conflicts: DeXOR's Java ALP numbers (52.97 bits/value) vs the ALP paper (21.7); Elf vs zstd depends on block size.
+
+## [2026-12-28] ingest | Indexing, query processing and analytics (research agent)
+- Sources: [[jugel-2014-m4]], [[rui-2024-m4-lsm]], [[eckner-unevenly-spaced]], [[ferragina-2020-pgm-index]], [[galakatos-2019-fiting-tree]], [[ding-2023-learned-index-sensors]], [[moerkotte-1998-sma]], [[lemire-2016-roaring]], [[masson-2019-ddsketch]], [[dunning-2019-t-digest]], [[andersen-2016-btrdb]], [[abadi-2006-compressed-execution]], [[pedreira-2022-velox]], [[van-der-donckt-2023-minmaxlttb]].
+- Concepts: [[inverted-index]], [[roaring-bitmaps]], [[high-cardinality]], [[zone-maps]], [[aggregate-trees]], [[learned-indexes]], [[downsampling-and-rollups]], [[m4-aggregation]], [[sketches]], [[vectorized-execution]], [[query-on-compressed-data]], [[time-series-sql-extensions]], [[promql]], [[semantic-iot-models]], [[in-database-forecasting]], [[continuous-queries]], [[time-weighted-aggregation]].
+- Synthesis: [[query-and-indexing-landscape]].
+- To re-check: the Eckner PDF could not be fetched (TLS error), so [[eckner-unevenly-spaced]] relies on secondary sources.
+
+## [2026-12-28] synthesis | Blueprint
+- Wrote [[lightweight-tsdb-blueprint]], which pulls together the four landscape pages: Rust, a CRC group-commit WAL, a time-window QRB plus a late-data path, day partitions with shared segments, columnar blocks with shared timestamps, ALP/FastLanes, summary-first vectorized execution, and SQL + PromQL subset + optional SPARQL. Roadmap P0–P5 and 7 open decisions.
+- Generated `index.md` with `tools/build_index.py`.
+
+## [2026-12-28] lint | First pass
+- 135 pages; 0 broken links, 0 orphans, 0 frontmatter problems, all indexed.
+- Research targets next: measure codecs on ARM (P0), SD-card fsync latency, and re-read Eckner from the original source.
+
+## [2026-12-28] query | "What's the best wire format for querying?"
+- The wiki only had one line on this (in [[ingestion-protocols]]), so a research agent filled the gap.
+- Sources: [[raasveldt-2017-client-protocols]], [[wang-2022-connectorx]].
+- Concepts: [[query-wire-formats]], [[arrow-flight]], [[postgres-wire-protocol]], [[prometheus-query-api]].
+- Synthesis: [[query-wire-format-recommendation]]. Added "Query interface" sections to the prometheus-tsdb, influxdb-3, clickhouse, questdb, greptimedb, victoriametrics and duckdb pages.
+- Answer: no single best format. Prometheus JSON API + an HTTP SQL endpoint (json/jsonl/csv/Arrow IPC stream, ~1 MB batches) in P1; PG wire, compressed Arrow and raw-block sync in P2; Flight SQL on cloud in P3. Folded into [[lightweight-tsdb-blueprint]] §6.
+- Open: no official Prometheus protobuf query format verified; most Flight numbers are vendor-run; need to measure JSON vs Arrow encode cost on a Pi; raw-chunk remote-read needs Gorilla-compatible blocks, which conflicts with ALP.
+
+## [2026-12-28] synthesis | Rebuild plan
+- Owner's decisions: **Rust**, **replace the legacy code** (Kotlin moves to `legacy/` as the reference implementation), **embedded library first**.
+- Wrote [[rebuild-plan]]: an engineering charter, the workspace layout, an embedded API sketch, milestones M0–M7 each with a gate, open decisions mapped to the milestone that settles each, risks, and the first four PRs.
