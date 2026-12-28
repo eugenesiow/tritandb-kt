@@ -12,8 +12,9 @@
 //! ```
 
 use crate::block::BlockMeta;
+use crate::io::Io;
 use crate::segment::{ScanReport, SegmentReader};
-use crate::{Cursor, FormatError, Result, crc32c, write_file_atomic};
+use crate::{Cursor, FormatError, Result, crc32c};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -94,18 +95,18 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<IndexEntry>> {
 }
 
 /// Writes an index file atomically (temp file, fsync, rename, directory fsync).
-pub fn write(path: &Path, entries: &[IndexEntry]) -> Result<()> {
-    Ok(write_file_atomic(path, &encode(entries)?)?)
+pub fn write(io: &impl Io, path: &Path, entries: &[IndexEntry]) -> Result<()> {
+    Ok(io.write_atomic(path, &encode(entries)?)?)
 }
 
 /// Reads and verifies an index file.
-pub fn read(path: &Path) -> Result<Vec<IndexEntry>> {
-    decode(&std::fs::read(path)?)
+pub fn read(io: &impl Io, path: &Path) -> Result<Vec<IndexEntry>> {
+    decode(&io.read(path)?)
 }
 
 /// Rebuilds a segment's index by scanning the segment.
-pub fn rebuild(segment: &Path) -> Result<ScanReport> {
-    SegmentReader::open(segment)?.scan()
+pub fn rebuild<I: Io>(io: &I, segment: &Path) -> Result<ScanReport> {
+    SegmentReader::open(io, segment)?.scan()
 }
 
 /// Per-series list of blocks sorted by `t_min`, with a running maximum of `t_max` so that a

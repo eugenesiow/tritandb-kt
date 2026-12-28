@@ -13,6 +13,7 @@
 use std::time::Instant;
 use tritan_format::cache::BlockCache;
 use tritan_format::index::{self, BlockIndex};
+use tritan_format::io::StdIo;
 use tritan_format::segment::{self, SegmentReader, SegmentWriter};
 use tritan_format::{Block, Column, Stats, Values};
 
@@ -118,7 +119,7 @@ fn main() {
         // Write: encode + append + fsync + index file.
         let seg = dir.join(segment::file_name(1));
         let t = Instant::now();
-        let mut w = SegmentWriter::create(&seg, 1).unwrap();
+        let mut w = SegmentWriter::create(&StdIo, &seg, 1).unwrap();
         // Interleave devices as an ingest buffer flush would.
         let mut start = 0;
         while start < rows {
@@ -130,13 +131,13 @@ fn main() {
         }
         let entries = w.finish().unwrap();
         let tix = dir.join(index::file_name(1));
-        index::write(&tix, &entries).unwrap();
+        index::write(&StdIo, &tix, &entries).unwrap();
         let write_s = t.elapsed().as_secs_f64();
         let seg_len = std::fs::metadata(&seg).unwrap().len();
         let idx_len = std::fs::metadata(&tix).unwrap().len();
 
         // Cold-ish full scan: read + verify + decode every block.
-        let reader = SegmentReader::open(&seg).unwrap();
+        let reader = SegmentReader::open(&StdIo, &seg).unwrap();
         let t = Instant::now();
         let mut checksum = 0.0;
         for e in &entries {
@@ -149,7 +150,7 @@ fn main() {
 
         // Warm range query: one field of one device over a random 15-minute window.
         let mut idx = BlockIndex::new();
-        idx.extend(index::read(&tix).unwrap());
+        idx.extend(index::read(&StdIo, &tix).unwrap());
         let cache = BlockCache::new(32 << 20); // small budget: data set does not fit
         let mut rng = Rng(9);
         let span = data[0].ts[rows - 1] - data[0].ts[0];

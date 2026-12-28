@@ -37,3 +37,18 @@ dependencies = [
  "crc32c",
  "tritan-codec",
 ]
+
+[[package]]
+name = "tritan-sim"
+version = "0.0.1"
+dependencies = [
+ "tritan-format",
+]
+
+[[package]]
+name = "tritan-storage"
+version = "0.0.1"
+dependencies = [
+ "tritan-format",
+ "tritan-sim",
+]

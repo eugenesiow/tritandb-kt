@@ -16,9 +16,9 @@
 
 use crate::block::{self, Block, BlockMeta, MAGIC as BLOCK_MAGIC, MAX_BLOCK_LEN, MIN_BLOCK_LEN};
 use crate::index::IndexEntry;
+use crate::io::{Io, IoFile};
 use crate::{FormatError, Result, crc32c};
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::ops::Range;
 use std::path::Path;
 
@@ -56,33 +56,13 @@ fn decode_header(h: &[u8; HEADER_LEN as usize]) -> Result<u32> {
     Ok(u32::from_le_bytes([h[8], h[9], h[10], h[11]]))
 }
 
-#[cfg(unix)]
-fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
-    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
-}
-
-#[cfg(windows)]
-fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        match file.seek_read(buf, offset)? {
-            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
-            n => {
-                buf = &mut buf[n..];
-                offset += n as u64;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Appends blocks to a new segment file.
 ///
 /// After any I/O error the writer is poisoned and refuses further writes: the file's tail is in
 /// an unknown state, so the caller must recover from its WAL (`wiki/concepts/fsync-and-durability.md`).
 #[derive(Debug)]
-pub struct SegmentWriter {
-    file: File,
+pub struct SegmentWriter<F: IoFile> {
+    file: F,
     file_id: u32,
     offset: u64,
     entries: Vec<IndexEntry>,
@@ -90,11 +70,12 @@ pub struct SegmentWriter {
     poisoned: bool,
 }
 
-impl SegmentWriter {
-    /// Creates a new segment at `path`. Fails if the file already exists.
-    pub fn create(path: &Path, file_id: u32) -> Result<SegmentWriter> {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        file.write_all(&encode_header(file_id))?;
+impl<F: IoFile> SegmentWriter<F> {
+    /// Creates a new segment at `path`. Fails if the file already exists. The file's directory
+    /// entry is durable only after the caller syncs the directory.
+    pub fn create<I: Io<File = F>>(io: &I, path: &Path, file_id: u32) -> Result<Self> {
+        let file = io.create_new(path)?;
+        file.write_all_at(&encode_header(file_id), 0)?;
         Ok(SegmentWriter {
             file,
             file_id,
@@ -127,7 +108,7 @@ impl SegmentWriter {
         self.check()?;
         self.buf.clear();
         let meta = block.encode(&mut self.buf)?;
-        let r = self.file.write_all(&self.buf);
+        let r = self.file.write_all_at(&self.buf, self.offset);
         self.guard(r)?;
         let entry = IndexEntry {
             file_id: self.file_id,
@@ -161,10 +142,10 @@ impl SegmentWriter {
         self.guard(r)
     }
 
-    /// Syncs the file (data and metadata) and returns the index entries of all blocks.
+    /// Syncs the file and returns the index entries of all blocks.
     pub fn finish(mut self) -> Result<Vec<IndexEntry>> {
         self.check()?;
-        let r = self.file.sync_all();
+        let r = self.file.sync_data();
         self.guard(r)?;
         Ok(self.entries)
     }
@@ -192,22 +173,35 @@ impl ScanReport {
 
 /// Reads blocks from a segment file with positional I/O. `&self` methods are thread-safe.
 #[derive(Debug)]
-pub struct SegmentReader {
-    file: File,
+pub struct SegmentReader<F: IoFile> {
+    file: F,
     file_id: u32,
     len: u64,
 }
 
-impl SegmentReader {
+impl<F: IoFile> SegmentReader<F> {
     /// Opens a segment and verifies its header.
-    pub fn open(path: &Path) -> Result<SegmentReader> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
+    pub fn open<I: Io<File = F>>(io: &I, path: &Path) -> Result<Self> {
+        Self::from_file(io.open(path)?)
+    }
+
+    /// Wraps an open segment file and verifies its header. The reader sees the file length at
+    /// this point; [`refresh_len`](Self::refresh_len) picks up later appends.
+    pub fn from_file(file: F) -> Result<Self> {
+        let len = file.len()?;
         let mut h = [0u8; HEADER_LEN as usize];
-        read_exact_at(&file, &mut h, 0)
-            .map_err(|_| FormatError::Corrupt("segment: truncated header"))?;
+        file.read_exact_at(&mut h, 0).map_err(|e| match e.kind() {
+            std::io::ErrorKind::UnexpectedEof => FormatError::Corrupt("segment: truncated header"),
+            _ => FormatError::Io(e),
+        })?;
         let file_id = decode_header(&h)?;
         Ok(SegmentReader { file, file_id, len })
+    }
+
+    /// Re-reads the file length (for a segment that is still being appended to).
+    pub fn refresh_len(&mut self) -> Result<()> {
+        self.len = self.file.len()?;
+        Ok(())
     }
 
     /// The segment's file id.
@@ -234,7 +228,7 @@ impl SegmentReader {
             return Err(FormatError::Corrupt("segment: block location out of range"));
         }
         let mut buf = vec![0u8; len as usize];
-        read_exact_at(&self.file, &mut buf, offset)?;
+        self.file.read_exact_at(&mut buf, offset)?;
         block::verify(&buf)?;
         Ok(buf)
     }
@@ -264,7 +258,7 @@ impl SegmentReader {
         if offset + 8 > self.len {
             return Ok(None);
         }
-        read_exact_at(&self.file, &mut prefix, offset)?;
+        self.file.read_exact_at(&mut prefix, offset)?;
         let len = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
         if prefix[..4] != BLOCK_MAGIC
             || !(MIN_BLOCK_LEN..=MAX_BLOCK_LEN).contains(&len)
@@ -273,7 +267,7 @@ impl SegmentReader {
             return Ok(None);
         }
         let mut buf = vec![0u8; len as usize];
-        read_exact_at(&self.file, &mut buf, offset)?;
+        self.file.read_exact_at(&mut buf, offset)?;
         Ok(block::verify(&buf).ok())
     }
 
@@ -284,7 +278,7 @@ impl SegmentReader {
         let mut buf = vec![0u8; WINDOW];
         while pos + 8 <= self.len {
             let n = (self.len - pos).min(WINDOW as u64) as usize;
-            read_exact_at(&self.file, &mut buf[..n], pos)?;
+            self.file.read_exact_at(&mut buf[..n], pos)?;
             for i in 0..n.saturating_sub(3) {
                 if buf[i..i + 4] == BLOCK_MAGIC {
                     let at = pos + i as u64;

@@ -54,6 +54,7 @@ single writer thread
   │        point older than series' high-water mark ⇒ late buffer (per partition)  [[out-of-order-ingestion]]
   └─► ack after WAL durability point
 ```
+- *As built (M3):* buffers are per series **and per hour**, sorted at seal time, so nothing is ever rejected and blocks never span an hour. A buffer seals when full, when the series' newest point passes the buffer's hour by `reorder_window`, or at a checkpoint. Buffers for hours already behind the window collect late data until full or until a checkpoint ([[rebuild-plan]] M3).
 - The **QRB becomes a time window**, e.g. 30 s, configurable, rather than a count `q`. Inside the window, points are insertion-sorted, as in the paper. Beyond the window they go to the late path. They are **not rejected** (they can be rejected *optionally*, past a retention horizon).
 - **Head encoding** is streaming and cheap: delta-of-delta timestamps, Gorilla or Chimp floats, and zigzag-delta + Simple-8b integers ([[timestamp-compression]], [[gorilla-xor-compression]], [[chimp-compression]], [[integer-encodings]]). Avoid Chimp128 on the edge: it keeps about 33 KB of state per series.
 - **Sealing.** A head block seals at about 1024 rows × fields, or about 64 KB, or at an **hour boundary**, whichever comes first. Hour alignment fixes TritanDB's "resampling needs a full scan" problem ([[block-size-tradeoffs]], [[time-partitioning]]).

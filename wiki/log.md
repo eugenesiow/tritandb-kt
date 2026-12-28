@@ -74,3 +74,8 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 ## [2026-12-28] decision | Repositioned: runs anywhere, library or server
 - Owner's decision: TritanDB is no longer an edge-device TSDB. It is a minimal, fast, efficient TSDB on state-of-the-art algorithms that runs anywhere on ARM or x86, as a library or a server.
 - [[rebuild-plan]]: dropped the Pi, SD-card and edge/cloud-profile gates; open decisions 2 (64 KB blocks) and 5 (`pread` + LRU) are settled. README, wiki schema and CI comments are updated. Edge-oriented research pages stay as context.
+
+## [2026-12-28] build | M3 storage core complete (`tritan-storage`, `tritan-sim`)
+- Added: WAL, catalog, head buffers per series and per hour, day partitions, checkpoints through one root manifest, retention, recovery, and poisoning after write-path I/O errors. The `Io`/`Clock` boundary is in `tritan-format`. [[rebuild-plan]] M3 and [[lightweight-tsdb-blueprint]] §2 are updated.
+- Deterministic simulation testing ([[deterministic-simulation-testing]]): 20k seeds and about 346k crashes, clean after two real bugs were fixed (I/O errors misreported as corruption; a directory sync skipped on reopen that could lose the whole database). Planted bugs confirm the harness catches durability mistakes, and it showed two syncs to be redundant.
+- Ingest on NVMe: 0.95 M points/s with an fsync per batch, 4.3 M points/s unsynced. 8.95 B/point on disk; 72 MB of WAL replayed in 0.15 s; 5.2 MB idle RSS. Next: compress the head buffers.

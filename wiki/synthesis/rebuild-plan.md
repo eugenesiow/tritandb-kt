@@ -96,6 +96,47 @@ Each milestone can be released on its own and ends with a **gate**. Scope stays 
 - **Gate:** fuzzed decoders; a corrupt block is detected and skipped with an error, never a panic; the index can be rebuilt from segments alone. Sweep block sizes (16/64/256 KB). This closes open decision 2.
 
 ### M3: Storage core (`tritan-storage`, `tritan-sim`)
+- **Done (2026-12-28).**
+  - `Io` and `Clock` traits live in `tritan-format::io`, and the segment, index and manifest code is generic over them.
+  - **WAL:** 32 KiB pages of CRC32C fragments, with consecutive LSNs checked for gaps. Replay streams the file in page-aligned chunks.
+  - **Catalog:** WAL records, plus snapshots published in the manifest.
+  - **Head:** buffers per series *and per hour* (decided below).
+  - **Partitions:** one directory per UTC day.
+  - **Checkpoint:** seal everything, publish the segments, catalog and WAL position in one root `MANIFEST`, then delete the WAL.
+  - **Retention** works by floor and whole-directory deletion, and later writes below the floor are refused.
+  - **Poisoning:** after any write-path I/O error the database refuses work until it is reopened (never retry an fsync).
+  - **Timestamp precision** (s, ms, µs or ns) is fixed per database.
+- **Head design decision.** The head uses buffers per series and per hour, instead of a fixed-window QRB plus a high-water mark.
+  - A point goes to the buffer of its hour and is sorted at seal time, so points are never rejected and a block never spans an hour or a day.
+  - A buffer seals when full, once the series' newest point is more than `reorder_window` (default 60 s) past the buffer's hour, or at a checkpoint.
+  - Buffers created for hours already behind the window are "late": they seal only when full or at a checkpoint, so stragglers do not produce a stream of tiny blocks. This is simpler than the QRB and has no reject path.
+- **Gate results** (*our measurements*, Apple M-series, NVMe):
+  - **Simulation testing:** 20,000 seeds, about 346k simulated crashes, no failures.
+    - Power loss can tear or drop unsynced writes and directory entries. A process crash keeps the page cache.
+    - Faults injected: fsync errors that drop dirty pages, short writes, and crashes at any I/O, including mid-checkpoint and mid-recovery.
+    - Oracle: after every recovery, nothing reported durable is lost, and the state equals the model at the recovered LSN.
+    - CI runs 10k seeds per push.
+  - **Harness check:** planted durability bugs are caught (checkpoint LSN off by one, segment not synced, replayed WAL not synced, missing directory sync on first open).
+  - **Bugs found and fixed:**
+    - A segment header read mapped any I/O error to "corrupt".
+    - The first open did not sync the parent directory when the database directory already existed. After a process crash followed by power loss, that could silently re-create an empty database.
+  - **Syncs removed:** two directory syncs that the harness proved redundant.
+  - **Ingest** (`examples/ingest.rs`; 1000 series × 1000 points × 6 float fields, batches of 5000):
+
+    | Sync mode | Points/s | Values/s |
+    |---|---|---|
+    | fsync per batch | 0.95 M | 5.7 M |
+    | Interval (1 s) | 4.1 M | 24.9 M |
+    | Never | 4.3 M | 26.0 M |
+
+  - **Write amplification:** 72 B/point of WAL plus 6.6 B/point of blocks. On disk after checkpoint: 8.95 B/point, or 1.5 B/value.
+  - **Recovery:** 72 MB of WAL replayed in 0.15 s (6.7 M points/s).
+  - **Memory:** idle RSS after opening a checkpointed database with 1M points is 5.2 MB, which meets the ≤ 20 MB target.
+- **Follow-ups:**
+  - **Compress head buffers** with streaming ΔΔ + Chimp. The raw head costs about 120 B/point, so 1M unsealed points take about 120 MB. Compression would also let hour-long blocks fill for many slow series.
+  - **Smaller WAL records:** columnar per series, delta timestamps.
+  - **Dedup / upsert on read:** today duplicates are kept, and writes append.
+  - **Concurrent readers** on snapshots (M4).
 - `Io` and `Clock` traits (real and simulated) from the first line of code ([[deterministic-simulation-testing]]).
 - WAL: 32 KiB pages, CRC32C records, one record per batch, group commit, modes `sync | batch=Nms | none`, abort on fsync error, truncate torn tails ([[write-ahead-log]]).
 - Catalog of series and tables, with a WAL-protected log.

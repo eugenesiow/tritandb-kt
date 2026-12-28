@@ -16,4 +16,4 @@ Pre-approved for later milestones: `roaring` (postings),
 ## Dev-dependencies (tests and benches only; never shipped)
 | Crate | Used by | Why |
 |---|---|---|
-| _(none yet)_ | | |
+| `tritan-sim` (in-repo) | `tritan-storage` tests | Deterministic crash simulation. No external dev-dependencies. |

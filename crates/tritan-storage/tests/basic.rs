@@ -1,0 +1,311 @@
+//! Functional tests of the storage engine: writes, scans, sealing, late data, partitions,
+//! checkpoints, recovery, retention and validation.
+
+#![allow(clippy::unwrap_used, clippy::panic, missing_docs)]
+
+use std::path::Path;
+use std::time::Duration;
+use tritan_format::io::StdIo;
+use tritan_sim::{SimClock, SimIo};
+use tritan_storage::{Batch, ColumnType, Db, Error, Options, Precision, Row, SyncMode, Value};
+
+const DAY: i64 = 86_400_000;
+const T0: i64 = 20_815 * DAY; // 2026-12-28T00:00:00Z
+
+type SimDb = Db<SimIo, SimClock>;
+
+fn open(io: &SimIo, clock: &SimClock, opts: Options) -> SimDb {
+    Db::open(io.clone(), clock.clone(), "db", opts).unwrap()
+}
+
+fn weather(db: &mut SimDb) -> (u64, u64) {
+    db.create_table(
+        "weather",
+        &[
+            ("temp", ColumnType::F64),
+            ("count", ColumnType::I64),
+            ("ok", ColumnType::Bool),
+            ("note", ColumnType::Str),
+        ],
+    )
+    .unwrap();
+    let a = db
+        .series("weather", &[("station", "A"), ("region", "eu")])
+        .unwrap();
+    let b = db.series("weather", &[("station", "B")]).unwrap();
+    (a, b)
+}
+
+fn row(i: i64) -> Vec<Option<Value>> {
+    vec![
+        Some(Value::F64(i as f64 / 10.0)),
+        (i % 3 != 0).then_some(Value::I64(i)),
+        Some(Value::Bool(i % 2 == 0)),
+        (i % 5 == 0).then(|| Value::Str(format!("n{i}"))),
+    ]
+}
+
+fn expect(ts: &[i64]) -> Vec<Row> {
+    let mut v: Vec<Row> = ts
+        .iter()
+        .map(|&t| Row {
+            ts: t,
+            values: row(t - T0),
+        })
+        .collect();
+    v.sort_by_key(|r| r.ts);
+    v
+}
+
+#[test]
+fn write_scan_reopen() {
+    let (io, clock) = (SimIo::new(1), SimClock::new(T0));
+    let opts = Options {
+        block_rows: 100,
+        ..Options::default()
+    };
+    let mut db = open(&io, &clock, opts);
+    let (a, b) = weather(&mut db);
+    assert_eq!(
+        db.series("weather", &[("region", "eu"), ("station", "A")])
+            .unwrap(),
+        a
+    );
+    let mut ts = Vec::new();
+    let mut batch = Batch::new();
+    for i in 0..1000 {
+        // Out of order within a few seconds, spanning several hours.
+        let t = T0 + i * 20_000 + (i * 7919 % 13) * 1000;
+        batch.push(a, t, &row(t - T0));
+        ts.push(t);
+        if batch.len() == 64 {
+            db.write(&batch).unwrap();
+            batch.clear();
+        }
+    }
+    db.write(&batch).unwrap();
+    assert!(db.stats().blocks > 0, "full and past-window buffers sealed");
+    assert_eq!(db.scan(a, i64::MIN, i64::MAX).unwrap(), expect(&ts));
+    assert!(db.scan(b, i64::MIN, i64::MAX).unwrap().is_empty());
+    let mid: Vec<i64> = ts
+        .iter()
+        .copied()
+        .filter(|t| (T0 + 3_600_000..=T0 + 7_200_000).contains(t))
+        .collect();
+    assert_eq!(
+        db.scan(a, T0 + 3_600_000, T0 + 7_200_000).unwrap(),
+        expect(&mid)
+    );
+
+    // Reopen without checkpoint: recovered from the WAL.
+    drop(db);
+    let mut db = open(&io, &clock, opts);
+    assert_eq!(db.scan(a, i64::MIN, i64::MAX).unwrap(), expect(&ts));
+    assert_eq!(db.series_id("weather", &[("station", "B")]), Some(b));
+    db.checkpoint().unwrap();
+    assert_eq!(db.stats().head_rows, 0);
+    assert_eq!(db.stats().wal_bytes, 0);
+    db.close().unwrap();
+    // Reopen after checkpoint: from segments only.
+    let db = open(&io, &clock, opts);
+    assert_eq!(db.scan(a, i64::MIN, i64::MAX).unwrap(), expect(&ts));
+    assert_eq!(db.stats().series, 2);
+}
+
+#[test]
+fn late_data_and_partitions() {
+    let (io, clock) = (SimIo::new(2), SimClock::new(T0));
+    let opts = Options {
+        block_rows: 50,
+        reorder_window: Duration::from_secs(60),
+        ..Options::default()
+    };
+    let mut db = open(&io, &clock, opts);
+    let (a, _) = weather(&mut db);
+    let mut ts = Vec::new();
+    let mut batch = Batch::new();
+    for i in 0..300 {
+        ts.push(T0 + i * 60_000);
+        // A straggler from two days ago every 10 points, and duplicates.
+        if i % 10 == 0 {
+            ts.push(T0 - 2 * DAY + i);
+            ts.push(T0 + i * 60_000);
+        }
+    }
+    for &t in &ts {
+        batch.push(a, t, &row(t - T0));
+    }
+    db.write(&batch).unwrap();
+    let got = db.scan(a, i64::MIN, i64::MAX).unwrap();
+    assert_eq!(got.len(), ts.len(), "duplicates are kept");
+    assert_eq!(got, expect(&ts));
+    db.checkpoint().unwrap();
+    assert_eq!(db.scan(a, i64::MIN, i64::MAX).unwrap(), expect(&ts));
+    let dirs: Vec<String> = io_list(&io, "db");
+    assert!(
+        dirs.contains(&"2026-12-26".to_owned()) && dirs.contains(&"2026-12-28".to_owned()),
+        "{dirs:?}"
+    );
+
+    // Retention: drop everything before 2026-12-27; old writes are then refused.
+    db.drop_before(T0 - DAY).unwrap();
+    let kept: Vec<i64> = ts.iter().copied().filter(|&t| t >= T0 - DAY).collect();
+    assert_eq!(db.scan(a, i64::MIN, i64::MAX).unwrap(), expect(&kept));
+    assert!(!io_list(&io, "db").contains(&"2026-12-26".to_owned()));
+    let mut old = Batch::new();
+    old.push(a, T0 - 2 * DAY, &row(0));
+    assert!(matches!(db.write(&old), Err(Error::Invalid(_))));
+    drop(db);
+    let db = open(&io, &clock, opts);
+    assert_eq!(db.scan(a, i64::MIN, i64::MAX).unwrap(), expect(&kept));
+}
+
+fn io_list(io: &SimIo, dir: &str) -> Vec<String> {
+    use tritan_format::io::Io;
+    io.list_dir(Path::new(dir))
+        .unwrap()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect()
+}
+
+#[test]
+fn retention_by_clock() {
+    let (io, clock) = (SimIo::new(3), SimClock::new(T0));
+    let opts = Options {
+        retention_days: Some(2),
+        ..Options::default()
+    };
+    let mut db = open(&io, &clock, opts);
+    let (a, _) = weather(&mut db);
+    let mut batch = Batch::new();
+    for d in -4..=0 {
+        batch.push(a, T0 + d * DAY, &row(d));
+    }
+    db.write(&batch).unwrap();
+    db.checkpoint().unwrap();
+    let days: Vec<i64> = db
+        .scan(a, i64::MIN, i64::MAX)
+        .unwrap()
+        .iter()
+        .map(|r| (r.ts - T0) / DAY)
+        .collect();
+    assert_eq!(days, [-1, 0]);
+    clock.advance_ms(DAY as u64);
+    db.checkpoint().unwrap();
+    assert_eq!(db.scan(a, i64::MIN, i64::MAX).unwrap().len(), 1);
+}
+
+#[test]
+fn validation() {
+    let (io, clock) = (SimIo::new(4), SimClock::new(T0));
+    let mut db = open(&io, &clock, Options::default());
+    let (a, _) = weather(&mut db);
+    let invalid = |db: &mut SimDb, values: Vec<Option<Value>>, series: u64, ts: i64| {
+        let mut b = Batch::new();
+        b.push(series, ts, &values);
+        matches!(db.write(&b), Err(Error::Invalid(_)))
+    };
+    assert!(invalid(&mut db, vec![None; 3], a, T0));
+    assert!(invalid(
+        &mut db,
+        vec![Some(Value::I64(1)), None, None, None],
+        a,
+        T0
+    ));
+    assert!(invalid(&mut db, row(0), 99, T0));
+    assert!(invalid(&mut db, row(0), a, i64::MAX));
+    assert!(matches!(
+        db.create_table("weather", &[]),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        db.create_table("t", &[("x", ColumnType::F64), ("x", ColumnType::I64)]),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(db.series("nope", &[]), Err(Error::Invalid(_))));
+    assert!(matches!(
+        db.series("weather", &[("k", "1"), ("k", "2")]),
+        Err(Error::Invalid(_))
+    ));
+    // Nothing invalid reached the WAL; the database still works.
+    let mut b = Batch::new();
+    b.push(a, T0, &row(0));
+    db.write(&b).unwrap();
+    assert_eq!(db.scan(a, i64::MIN, i64::MAX).unwrap().len(), 1);
+}
+
+#[test]
+fn precision_is_persistent() {
+    let (io, clock) = (SimIo::new(5), SimClock::new(T0));
+    let db = open(
+        &io,
+        &clock,
+        Options {
+            precision: Precision::Nanos,
+            ..Options::default()
+        },
+    );
+    db.close().unwrap();
+    let db = open(&io, &clock, Options::default());
+    assert_eq!(db.precision(), Precision::Nanos);
+}
+
+#[test]
+fn checkpoint_by_wal_size_and_sync_modes() {
+    let (io, clock) = (SimIo::new(6), SimClock::new(T0));
+    let opts = Options {
+        checkpoint_bytes: 8 << 10,
+        sync: SyncMode::Interval(Duration::from_millis(100)),
+        ..Options::default()
+    };
+    let mut db = open(&io, &clock, opts);
+    let (a, _) = weather(&mut db);
+    let mut ts = Vec::new();
+    for i in 0..2000 {
+        let mut b = Batch::new();
+        b.push(a, T0 + i, &row(i));
+        ts.push(T0 + i);
+        db.write(&b).unwrap();
+        clock.advance_ms(7);
+        assert!(
+            db.durable_lsn() + 20 >= db.last_lsn(),
+            "interval sync keeps up"
+        );
+    }
+    assert!(db.stats().checkpoints > 3);
+    assert!(db.stats().wal_bytes < 8 << 10);
+    drop(db);
+    let db = open(&io, &clock, opts);
+    assert_eq!(db.scan(a, i64::MIN, i64::MAX).unwrap(), expect(&ts));
+}
+
+#[test]
+fn real_file_system() {
+    let dir = std::env::temp_dir().join(format!("tritan-storage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        block_rows: 128,
+        ..Options::default()
+    };
+    let mut db = Db::open_std(dir.join("nested/db"), opts).unwrap();
+    db.create_table("m", &[("v", ColumnType::F64)]).unwrap();
+    let s = db.series("m", &[("host", "h1")]).unwrap();
+    let mut b = Batch::new();
+    for i in 0..1000 {
+        b.push(s, T0 + i * 1000, &[Some(Value::F64(i as f64))]);
+    }
+    db.write(&b).unwrap();
+    db.close().unwrap();
+    let db = Db::open(
+        StdIo,
+        tritan_format::io::SystemClock::default(),
+        dir.join("nested/db"),
+        opts,
+    )
+    .unwrap();
+    let rows = db.scan(s, i64::MIN, i64::MAX).unwrap();
+    assert_eq!(rows.len(), 1000);
+    assert_eq!(rows[999].values, [Some(Value::F64(999.0))]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

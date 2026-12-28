@@ -1,19 +1,23 @@
-//! The manifest: the authoritative list of live files in a directory (a day partition).
+//! The manifest: the authoritative list of live files of a database, and the WAL position they
+//! cover.
 //!
 //! A file that is not in the manifest does not exist as far as readers are concerned, so a
 //! crash between creating a file and publishing it leaves only garbage to delete, never
 //! inconsistency. Every state change writes a complete new manifest with a higher generation
 //! and atomically replaces the old one (write `MANIFEST.tmp`, fsync, rename, fsync the
-//! directory).
+//! directory). `wal_lsn` is the last WAL record whose effects the listed files contain:
+//! recovery replays only later records, so data is never applied twice.
 //!
 //! ```text
-//! magic "TRMF", version u16 (1), flags u16 (0), generation u64, n_files u32
-//! per file: kind u8 (1 = segment, 2 = index), file_id u32, len u64
+//! magic "TRMF", version u16 (1), flags u16 (0), generation u64, wal_lsn u64,
+//! partition_floor i32, n_files u32
+//! per file: kind u8 (1 = segment, 2 = index, 3 = catalog), file_id u32, partition i32, len u64
 //! CRC32C u32 of every preceding byte
 //! ```
 
-use crate::{Cursor, FormatError, Result, crc32c, index, segment, write_file_atomic};
-use std::io;
+use crate::io::Io;
+use crate::{Cursor, FormatError, Result, crc32c, index, segment};
+use std::io as stdio;
 use std::path::Path;
 
 /// Manifest magic number.
@@ -23,14 +27,19 @@ pub const VERSION: u16 = 1;
 /// Manifest file name.
 pub const FILE_NAME: &str = "MANIFEST";
 
+const HEADER_LEN: usize = 32;
+const ENTRY_LEN: usize = 17;
+
 /// Kind of a live file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum FileKind {
-    /// Segment file (`seg-NNNNNNNN.tsb`).
+    /// Segment file (`seg-NNNNNNNN.tsb`), inside its partition directory.
     Segment = 1,
-    /// Segment index file (`seg-NNNNNNNN.tix`).
+    /// Segment index file (`seg-NNNNNNNN.tix`), inside its partition directory.
     Index = 2,
+    /// Catalog snapshot (`catalog-NNNNNNNN.cat`), in the database root.
+    Catalog = 3,
 }
 
 /// One live file.
@@ -38,18 +47,21 @@ pub enum FileKind {
 pub struct FileEntry {
     /// File kind.
     pub kind: FileKind,
-    /// File id (segment number).
+    /// File id (unique per kind).
     pub file_id: u32,
-    /// Committed length in bytes. Bytes beyond it (e.g. a torn tail) are not live.
+    /// Partition: days since 1970-01-01 (UTC). 0 for catalog files.
+    pub partition: i32,
+    /// Committed length in bytes.
     pub len: u64,
 }
 
 impl FileEntry {
-    /// The file's name.
+    /// The file's name (without its partition directory).
     pub fn file_name(&self) -> String {
         match self.kind {
             FileKind::Segment => segment::file_name(self.file_id),
             FileKind::Index => index::file_name(self.file_id),
+            FileKind::Catalog => format!("catalog-{:08}.cat", self.file_id),
         }
     }
 }
@@ -59,6 +71,10 @@ impl FileEntry {
 pub struct Manifest {
     /// Monotonically increasing version of the file set.
     pub generation: u64,
+    /// Last WAL record whose effects the listed files contain.
+    pub wal_lsn: u64,
+    /// Partitions below this day were dropped by retention; writes to them are refused.
+    pub partition_floor: i32,
     /// Live files.
     pub files: Vec<FileEntry>,
 }
@@ -66,15 +82,18 @@ pub struct Manifest {
 impl Manifest {
     /// Encodes the manifest.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(24 + self.files.len() * 13);
+        let mut out = Vec::with_capacity(HEADER_LEN + 4 + self.files.len() * ENTRY_LEN);
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&self.wal_lsn.to_le_bytes());
+        out.extend_from_slice(&self.partition_floor.to_le_bytes());
         out.extend_from_slice(&(self.files.len() as u32).to_le_bytes());
         for f in &self.files {
             out.push(f.kind as u8);
             out.extend_from_slice(&f.file_id.to_le_bytes());
+            out.extend_from_slice(&f.partition.to_le_bytes());
             out.extend_from_slice(&f.len.to_le_bytes());
         }
         let crc = crc32c(&out);
@@ -84,7 +103,7 @@ impl Manifest {
 
     /// Decodes and verifies a manifest.
     pub fn decode(bytes: &[u8]) -> Result<Manifest> {
-        if bytes.len() < 24 {
+        if bytes.len() < HEADER_LEN + 4 {
             return Err(FormatError::Corrupt("manifest: too short"));
         }
         let (body, crc) = bytes.split_at(bytes.len() - 4);
@@ -98,8 +117,10 @@ impl Manifest {
             ));
         }
         let generation = c.u64()?;
+        let wal_lsn = c.u64()?;
+        let partition_floor = c.u32()? as i32;
         let n = c.u32()? as usize;
-        if body.len() != 20 + n.saturating_mul(13) {
+        if body.len() != HEADER_LEN + n.saturating_mul(ENTRY_LEN) {
             return Err(FormatError::Corrupt(
                 "manifest: length does not match file count",
             ));
@@ -109,29 +130,36 @@ impl Manifest {
             let kind = match c.u8()? {
                 1 => FileKind::Segment,
                 2 => FileKind::Index,
+                3 => FileKind::Catalog,
                 _ => return Err(FormatError::Corrupt("manifest: unknown file kind")),
             };
             files.push(FileEntry {
                 kind,
                 file_id: c.u32()?,
+                partition: c.u32()? as i32,
                 len: c.u64()?,
             });
         }
-        Ok(Manifest { generation, files })
+        Ok(Manifest {
+            generation,
+            wal_lsn,
+            partition_floor,
+            files,
+        })
     }
 
-    /// Loads `dir/MANIFEST`. Returns `Ok(None)` if there is none (a new directory). A corrupt
+    /// Loads `dir/MANIFEST`. Returns `Ok(None)` if there is none (a new database). A corrupt
     /// manifest is an error, never silently ignored.
-    pub fn load(dir: &Path) -> Result<Option<Manifest>> {
-        match std::fs::read(dir.join(FILE_NAME)) {
+    pub fn load(io: &impl Io, dir: &Path) -> Result<Option<Manifest>> {
+        match io.read(&dir.join(FILE_NAME)) {
             Ok(bytes) => Manifest::decode(&bytes).map(Some),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) if e.kind() == stdio::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
 
     /// Atomically replaces `dir/MANIFEST` with this manifest. Durable when it returns.
-    pub fn store(&self, dir: &Path) -> Result<()> {
-        Ok(write_file_atomic(&dir.join(FILE_NAME), &self.encode())?)
+    pub fn store(&self, io: &impl Io, dir: &Path) -> Result<()> {
+        Ok(io.write_atomic(&dir.join(FILE_NAME), &self.encode())?)
     }
 }

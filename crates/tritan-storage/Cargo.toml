@@ -1,0 +1,17 @@
+[package]
+name = "tritan-storage"
+description = "TritanDB storage engine: WAL, catalog, head buffers, sealing, partitions, recovery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tritan-format = { path = "../tritan-format" }
+
+[dev-dependencies]
+tritan-sim = { path = "../tritan-sim" }
+
+[lints]
+workspace = true

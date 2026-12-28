@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use tritan_format::cache::BlockCache;
 use tritan_format::index::{self, BlockIndex, IndexEntry};
+use tritan_format::io::StdIo;
 use tritan_format::manifest::{FileEntry, FileKind, Manifest};
 use tritan_format::segment::{self, SegmentReader, SegmentWriter};
 use tritan_format::{Block, Column, FormatError, Stats, Values, block};
@@ -409,7 +410,7 @@ fn block_decoder_survives_garbage_and_mutation() {
 
 fn write_segment(dir: &TempDir, file_id: u32, blocks: &[Block]) -> (PathBuf, Vec<IndexEntry>) {
     let path = dir.0.join(segment::file_name(file_id));
-    let mut w = SegmentWriter::create(&path, file_id).unwrap();
+    let mut w = SegmentWriter::create(&StdIo, &path, file_id).unwrap();
     for b in blocks {
         w.append(b).unwrap();
     }
@@ -428,10 +429,10 @@ fn segment_write_read_scan() {
         .collect();
     let (path, entries) = write_segment(&dir, 7, &blocks);
     assert!(
-        SegmentWriter::create(&path, 7).is_err(),
+        SegmentWriter::create(&StdIo, &path, 7).is_err(),
         "create must not clobber"
     );
-    let r = SegmentReader::open(&path).unwrap();
+    let r = SegmentReader::open(&StdIo, &path).unwrap();
     assert_eq!(r.file_id(), 7);
     for (b, e) in blocks.iter().zip(&entries) {
         assert_same_block(b, &r.read_block(e, None).unwrap());
@@ -441,7 +442,7 @@ fn segment_write_read_scan() {
     assert!(scan.corrupt.is_empty());
     assert!(!scan.has_torn_tail());
     assert_eq!(scan.valid_len, r.len());
-    assert_same_entries(&index::rebuild(&path).unwrap().entries, &entries);
+    assert_same_entries(&index::rebuild(&StdIo, &path).unwrap().entries, &entries);
 }
 
 #[test]
@@ -462,7 +463,7 @@ fn segment_scan_skips_corruption_and_finds_torn_tail() {
     bytes.truncate(last.offset as usize + last.meta.total_len as usize / 3);
     std::fs::write(&path, &bytes).unwrap();
 
-    let scan = SegmentReader::open(&path).unwrap().scan().unwrap();
+    let scan = SegmentReader::open(&StdIo, &path).unwrap().scan().unwrap();
     let expect: Vec<_> = entries
         .iter()
         .enumerate()
@@ -475,7 +476,7 @@ fn segment_scan_skips_corruption_and_finds_torn_tail() {
     assert!(scan.has_torn_tail());
     assert_eq!(scan.valid_len, last.offset);
     // A read through a stale index entry reports corruption, never panics.
-    let r = SegmentReader::open(&path).unwrap();
+    let r = SegmentReader::open(&StdIo, &path).unwrap();
     assert!(r.read_block(&entries[3], None).is_err());
     assert!(r.read_block(last, None).is_err());
 }
@@ -495,11 +496,11 @@ fn segment_scan_of_garbage_never_panics() {
         }
         m.truncate(16 + rng.below((m.len() - 15) as u64) as usize);
         std::fs::write(&path, &m).unwrap();
-        let scan = SegmentReader::open(&path).unwrap().scan().unwrap();
+        let scan = SegmentReader::open(&StdIo, &path).unwrap().scan().unwrap();
         assert!(scan.valid_len <= scan.file_len);
     }
     std::fs::write(&path, b"TRSG garbage").unwrap();
-    assert!(SegmentReader::open(&path).is_err());
+    assert!(SegmentReader::open(&StdIo, &path).is_err());
 }
 
 #[test]
@@ -511,9 +512,9 @@ fn index_file_round_trip_and_corruption() {
         .collect();
     let (seg, entries) = write_segment(&dir, 3, &blocks);
     let tix = dir.0.join(index::file_name(3));
-    index::write(&tix, &entries).unwrap();
-    assert_same_entries(&index::read(&tix).unwrap(), &entries);
-    assert_same_entries(&index::rebuild(&seg).unwrap().entries, &entries); // rebuildable from segment alone
+    index::write(&StdIo, &tix, &entries).unwrap();
+    assert_same_entries(&index::read(&StdIo, &tix).unwrap(), &entries);
+    assert_same_entries(&index::rebuild(&StdIo, &seg).unwrap().entries, &entries); // rebuildable from segment alone
     let bytes = index::encode(&entries).unwrap();
     assert!(
         index::decode(&index::encode(&[]).unwrap())
@@ -595,33 +596,45 @@ fn block_index_query_matches_brute_force() {
 #[test]
 fn manifest_round_trip_and_corruption() {
     let dir = TempDir::new();
-    assert_eq!(Manifest::load(&dir.0).unwrap(), None);
+    assert_eq!(Manifest::load(&StdIo, &dir.0).unwrap(), None);
     let m = Manifest {
         generation: 42,
+        wal_lsn: 1 << 40,
+        partition_floor: -3,
         files: vec![
             FileEntry {
                 kind: FileKind::Segment,
                 file_id: 1,
+                partition: 20_000,
                 len: 123_456,
             },
             FileEntry {
                 kind: FileKind::Index,
                 file_id: 1,
+                partition: 20_000,
                 len: 789,
+            },
+            FileEntry {
+                kind: FileKind::Catalog,
+                file_id: 9,
+                partition: 0,
+                len: 5,
             },
         ],
     };
-    m.store(&dir.0).unwrap();
-    assert_eq!(Manifest::load(&dir.0).unwrap(), Some(m.clone()));
+    m.store(&StdIo, &dir.0).unwrap();
+    assert_eq!(Manifest::load(&StdIo, &dir.0).unwrap(), Some(m.clone()));
     assert!(!dir.0.join("MANIFEST.tmp").exists());
     let next = Manifest {
         generation: 43,
-        files: vec![],
+        ..Manifest::default()
     };
-    next.store(&dir.0).unwrap();
-    assert_eq!(Manifest::load(&dir.0).unwrap(), Some(next));
+    next.store(&StdIo, &dir.0).unwrap();
+    assert_eq!(Manifest::load(&StdIo, &dir.0).unwrap(), Some(next));
     assert_eq!(m.files[0].file_name(), "seg-00000001.tsb");
     assert_eq!(m.files[1].file_name(), "seg-00000001.tix");
+    assert_eq!(m.files[2].file_name(), "catalog-00000009.cat");
+    assert_eq!(m.files[2].file_name(), "catalog-00000009.cat");
 
     let bytes = m.encode();
     for bit in 0..bytes.len() * 8 {
@@ -637,7 +650,7 @@ fn manifest_round_trip_and_corruption() {
     }
     std::fs::write(dir.0.join("MANIFEST"), &bytes[..bytes.len() - 1]).unwrap();
     assert!(
-        Manifest::load(&dir.0).is_err(),
+        Manifest::load(&StdIo, &dir.0).is_err(),
         "corrupt manifest must be an error, not None"
     );
 }

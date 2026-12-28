@@ -1,0 +1,15 @@
+[package]
+name = "tritan-sim"
+description = "Deterministic simulation for TritanDB: a fault-injecting file system and a manual clock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+tritan-format = { path = "../tritan-format" }
+
+[lints]
+workspace = true

@@ -5,8 +5,9 @@
 //! | [`block`] | — | Columnar block: one series' rows over a time range. A shared timestamp stream plus N typed field streams in 1024-value codec vectors, per-field [`summary`] statistics, CRC32C. Self-describing. |
 //! | [`segment`] | `seg-NNNNNNNN.tsb` | Append-only file of blocks from many series, read with `pread`. A scan rebuilds the index, skips corrupt blocks and finds a torn tail. |
 //! | [`index`] | `seg-NNNNNNNN.tix` | Immutable block directory for one segment: every block's header and summaries. Loaded into a [`index::BlockIndex`] for time-range lookup. |
-//! | [`manifest`] | `MANIFEST` | The live file set, replaced atomically (write temp, fsync, rename, fsync dir). |
+//! | [`manifest`] | `MANIFEST` | The live file set and WAL checkpoint, replaced atomically (write temp, fsync, rename, fsync dir). |
 //! | [`cache`] | — | Bounded LRU cache of decoded blocks. |
+//! | [`io`] | — | The file-system boundary ([`io::Io`]): real ([`io::StdIo`]) or simulated. |
 //!
 //! Every structure starts with a magic number and format version and ends with a CRC32C.
 //! Decoders never panic on malformed input; they return [`FormatError`]. Multi-byte integers are
@@ -15,6 +16,7 @@
 pub mod block;
 pub mod cache;
 pub mod index;
+pub mod io;
 pub mod manifest;
 pub mod segment;
 pub mod summary;
@@ -22,14 +24,14 @@ pub mod summary;
 pub use block::{Block, BlockMeta, Column, ColumnMeta, ColumnType, Values};
 pub use summary::{Stats, Summary};
 
-use std::{fmt, fs, io, path::Path};
+use std::fmt;
 use tritan_codec::DecodeError;
 
 /// Error type for every reader and writer in this crate.
 #[derive(Debug)]
 pub enum FormatError {
     /// Underlying I/O failure.
-    Io(io::Error),
+    Io(std::io::Error),
     /// A codec vector failed to decode.
     Codec(DecodeError),
     /// On-disk data violates the format (bad magic, CRC mismatch, out-of-range field…).
@@ -59,8 +61,8 @@ impl std::error::Error for FormatError {
     }
 }
 
-impl From<io::Error> for FormatError {
-    fn from(e: io::Error) -> Self {
+impl From<std::io::Error> for FormatError {
+    fn from(e: std::io::Error) -> Self {
         FormatError::Io(e)
     }
 }
@@ -78,40 +80,8 @@ impl From<DecodeError> for FormatError {
 pub type Result<T> = core::result::Result<T, FormatError>;
 
 /// CRC32C (Castagnoli), hardware-accelerated on x86_64 (SSE 4.2) and aarch64.
-pub(crate) fn crc32c(data: &[u8]) -> u32 {
+pub fn crc32c(data: &[u8]) -> u32 {
     crc32c::crc32c(data)
-}
-
-/// Writes `bytes` to `path` atomically: write `path.tmp`, fsync it, rename over `path`, then
-/// fsync the directory so the rename itself is durable.
-pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use io::Write;
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
-    sync_dir(path.parent().unwrap_or(Path::new(".")))
-}
-
-/// Fsyncs a directory so that entries created, renamed or removed in it are durable.
-pub fn sync_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        fs::File::open(if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir
-        })?
-        .sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir; // directory fsync is not available on this platform; rename is atomic
-        Ok(())
-    }
 }
 
 /// Bounds-checked little-endian cursor. Every read is checked; it cannot panic.

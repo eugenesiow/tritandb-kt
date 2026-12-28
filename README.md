@@ -19,22 +19,26 @@ algorithms. It runs anywhere on ARM or x86, as an embedded library or as a serve
 | Path | What |
 |---|---|
 | `crates/tritan-codec` | Codecs: ALP / ALP-RD floats, FOR / delta integers with FastLanes bit-packing (sealed vectors); delta-of-delta and Chimp (streaming head) |
-| `crates/tritan-format` | On-disk format: columnar blocks with per-field summaries, segment files, per-segment index files, atomic manifest, LRU block cache |
+| `crates/tritan-format` | On-disk format: columnar blocks with per-field summaries, segment files, per-segment index files, atomic manifest, LRU block cache; the `Io`/`Clock` environment boundary |
+| `crates/tritan-storage` | Storage engine: WAL, catalog, per-series hourly head buffers, sealing into day partitions, checkpoints, retention, crash recovery |
+| `crates/tritan-sim` | Deterministic simulation: fault-injecting file system (torn and lost writes, fsync errors, power loss, process crashes) and a manual clock |
 | `wiki/` | LLM-maintained research wiki ([index](wiki/index.md)) |
 | `paper/` | The TritanDB paper |
 
-More crates arrive with each milestone (`storage`, `query`, `server`, `sim`).
+More crates arrive with each milestone (`query`, `server`).
 
 ## Build
 
 ```sh
 cargo run --release -p tritan-codec --example throughput   # codec ratio and speed on synthetic data
 cargo run --release -p tritan-format --example block_sweep  # block size sweep: size, write, scan, query
+cargo run --release -p tritan-storage --example ingest      # durable ingest, write amplification, recovery
 ```
 
 
 ```sh
 cargo test --workspace
+TRITAN_DST_SEEDS=10000 cargo test --release -p tritan-storage --test dst   # crash simulation
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
