@@ -79,3 +79,7 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 - Added: WAL, catalog, head buffers per series and per hour, day partitions, checkpoints through one root manifest, retention, recovery, and poisoning after write-path I/O errors. The `Io`/`Clock` boundary is in `tritan-format`. [[rebuild-plan]] M3 and [[lightweight-tsdb-blueprint]] §2 are updated.
 - Deterministic simulation testing ([[deterministic-simulation-testing]]): 20k seeds and about 346k crashes, clean after two real bugs were fixed (I/O errors misreported as corruption; a directory sync skipped on reopen that could lose the whole database). Planted bugs confirm the harness catches durability mistakes, and it showed two syncs to be redundant.
 - Ingest on NVMe: 0.95 M points/s with an fsync per batch, 4.3 M points/s unsynced. 8.95 B/point on disk; 72 MB of WAL replayed in 0.15 s; 5.2 MB idle RSS. Next: compress the head buffers.
+
+## [2026-12-29] build | Compressed head buffers
+- Unsealed buffers now encode every `head_chunk_rows` rows (default 1024) into a chunk with the sealed-block codecs. Head memory drops from 62 to 24 B/point at no throughput cost, or to 12 B/point with 256-row chunks at about 35% slower ingest. [[rebuild-plan]] M3 follow-ups are updated.
+- ALP exponent search now uses top-5 selection with early exit, and still picks the same exponents (a test checks this). Unsynced ingest: 4.3 → 5.3 M points/s. Recovery: 0.15 → 0.10 s for 72 MB. DST passed 10k seeds.

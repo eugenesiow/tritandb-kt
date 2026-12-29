@@ -9,7 +9,8 @@
 //! cargo run --release -p tritan-storage --example ingest open <dir>   # idle RSS after open
 //! ```
 //!
-//! With `TRITAN_KEEP=1` the databases are kept and their directory printed.
+//! With `TRITAN_KEEP=1` the databases are kept and their directory printed. `TRITAN_SYNC=never`
+//! (or `always`, `interval 1s`) runs one sync mode; `TRITAN_CHUNK_ROWS` sets `head_chunk_rows`.
 
 #![allow(clippy::unwrap_used, clippy::panic, missing_docs)]
 
@@ -98,6 +99,14 @@ fn rss_kib() -> Option<u64> {
     String::from_utf8(out.stdout).ok()?.trim().parse().ok()
 }
 
+/// `TRITAN_CHUNK_ROWS` overrides `Options::head_chunk_rows`.
+fn chunk_rows() -> usize {
+    std::env::var("TRITAN_CHUNK_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(Options::default().head_chunk_rows)
+}
+
 fn main() {
     let mut args = std::env::args().skip(1).peekable();
     if args.peek().map(String::as_str) == Some("open") {
@@ -135,11 +144,15 @@ fn main() {
         ("interval 1s", SyncMode::Interval(Duration::from_secs(1))),
         ("never", SyncMode::Never),
     ] {
+        if std::env::var("TRITAN_SYNC").is_ok_and(|only| only != name) {
+            continue;
+        }
         let dir = base.join(name.replace(' ', "-"));
         let (secs, db) = ingest(
             &dir,
             Options {
                 sync,
+                head_chunk_rows: chunk_rows(),
                 ..Options::default()
             },
             devices,
@@ -166,15 +179,27 @@ fn main() {
     let opts = Options {
         sync: SyncMode::Never,
         checkpoint_bytes: u64::MAX,
+        head_chunk_rows: chunk_rows(),
         ..Options::default()
     };
     let (_, db) = ingest(&dir, opts, devices, points, batch);
     let wal = db.stats().wal_bytes;
+    let head = |db: &Db, when: &str| {
+        let s = db.stats();
+        println!(
+            "head {when}: {} unsealed points in {:.1} MB ({:.1} B/point)",
+            s.head_rows,
+            s.head_bytes as f64 / 1e6,
+            s.head_bytes as f64 / s.head_rows.max(1) as f64
+        );
+    };
+    head(&db, "after ingest");
     drop(db); // no close: everything is in the WAL
     let t = Instant::now();
     let db = Db::open_std(&dir, opts).unwrap();
     let secs = t.elapsed().as_secs_f64();
     assert_eq!(db.stats().last_lsn, db.stats().durable_lsn);
+    head(&db, "after recovery");
     println!(
         "recovery: replayed {:.1} MB of WAL in {:.2} s ({:.0} MB/s, {:.1} M points/s)",
         wal as f64 / 1e6,

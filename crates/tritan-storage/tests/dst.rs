@@ -179,7 +179,12 @@ impl Sim {
         };
         let opts = Options {
             sync,
-            block_rows: 1 + rng.below(40) as usize,
+            block_rows: if rng.chance(0.5) {
+                1 + rng.below(40)
+            } else {
+                40 + rng.below(400)
+            } as usize,
+            head_chunk_rows: 1 + rng.below(32) as usize,
             reorder_window: Duration::from_secs(rng.below(7200)),
             checkpoint_bytes: 512 + rng.below(16 << 10),
             cache_bytes: rng.below(1 << 20) as usize,

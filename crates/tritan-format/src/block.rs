@@ -489,7 +489,7 @@ impl Block {
             let start = data.len();
             // A bitmap with every row present is dropped: dense columns need none.
             let validity = c.validity.as_ref().filter(|v| v.iter().any(|&b| !b));
-            let valid_ts: Vec<i64> = match validity {
+            let valid_ts: std::borrow::Cow<'_, [i64]> = match validity {
                 Some(v) => {
                     let mut bitmap = vec![0u8; n.div_ceil(8)];
                     for (i, _) in v.iter().enumerate().filter(|(_, b)| **b) {
@@ -501,9 +501,10 @@ impl Block {
                         .zip(v)
                         .filter(|(_, b)| **b)
                         .map(|(t, _)| *t)
-                        .collect()
+                        .collect::<Vec<_>>()
+                        .into()
                 }
-                None => self.timestamps.clone(),
+                None => self.timestamps.as_slice().into(),
             };
             encode_values(&c.values, &mut data);
             let data_len = u32::try_from(data.len() - start)

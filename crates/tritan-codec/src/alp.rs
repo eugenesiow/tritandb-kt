@@ -56,8 +56,16 @@ fn alp_decode_one(d: i64, e: usize, f: usize) -> f64 {
     d as f64 * POW10[f] * NEG_POW10[e]
 }
 
+/// Bits charged per exception: a u16 position plus the raw f64.
+const EXCEPTION_BITS: u64 = 16 + 64;
+
 /// Estimated encoded bits for `sample` under `(e, f)`: packed width plus exception cost.
 fn estimate(sample: &[f64], e: usize, f: usize) -> u64 {
+    estimate_within(sample, e, f, u64::MAX).unwrap_or(u64::MAX)
+}
+
+/// [`estimate`], or `None` as soon as the exceptions alone cost more than `bound`.
+fn estimate_within(sample: &[f64], e: usize, f: usize, bound: u64) -> Option<u64> {
     let (mut min, mut max, mut exceptions) = (i64::MAX, i64::MIN, 0u64);
     for &v in sample {
         match alp_encode_one(v, e, f) {
@@ -65,7 +73,12 @@ fn estimate(sample: &[f64], e: usize, f: usize) -> u64 {
                 min = min.min(d);
                 max = max.max(d);
             }
-            None => exceptions += 1,
+            None => {
+                exceptions += 1;
+                if exceptions * EXCEPTION_BITS > bound {
+                    return None;
+                }
+            }
         }
     }
     let width = if min > max {
@@ -73,7 +86,7 @@ fn estimate(sample: &[f64], e: usize, f: usize) -> u64 {
     } else {
         u64::from(width_of(max.wrapping_sub(min) as u64))
     };
-    width * sample.len() as u64 + exceptions * (16 + 64)
+    Some(width * sample.len() as u64 + exceptions * EXCEPTION_BITS)
 }
 
 fn sample(values: &[f64], k: usize) -> Vec<f64> {
@@ -85,16 +98,44 @@ fn sample(values: &[f64], k: usize) -> Vec<f64> {
 /// pick the best of the top 5 on 32 samples.
 fn choose_exponents(values: &[f64]) -> (usize, usize) {
     let coarse = sample(values, 8);
-    let mut ranked: Vec<(u64, usize, usize)> = (0..=MAX_EXP)
-        .flat_map(|e| (0..=e).map(move |f| (e, f)))
-        .map(|(e, f)| (estimate(&coarse, e, f), e, f))
-        .collect();
     // Ties prefer larger e then larger f, matching the paper's preference for exact scaling.
-    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+    let better = |a: &(u64, usize, usize), b: &(u64, usize, usize)| {
+        a.0.cmp(&b.0)
+            .then(b.1.cmp(&a.1))
+            .then(b.2.cmp(&a.2))
+            .is_lt()
+    };
+    // Keep the 5 best candidates by insertion: same result as a full sort, without allocating.
+    let mut top = [(u64::MAX, 0usize, 0usize); 5];
+    let mut len = 0;
+    for e in 0..=MAX_EXP {
+        for f in 0..=e {
+            // Later candidates win ties, so one is out only if it costs more than the 5th best:
+            // stopping once its exceptions alone do so changes nothing.
+            let bound = if len == top.len() {
+                top[len - 1].0
+            } else {
+                u64::MAX
+            };
+            let Some(cost) = estimate_within(&coarse, e, f, bound) else {
+                continue;
+            };
+            let c = (cost, e, f);
+            if len == top.len() && !better(&c, &top[len - 1]) {
+                continue;
+            }
+            let mut i = len.min(top.len() - 1);
+            while i > 0 && better(&c, &top[i - 1]) {
+                top[i] = top[i - 1];
+                i -= 1;
+            }
+            top[i] = c;
+            len = (len + 1).min(top.len());
+        }
+    }
     let fine = sample(values, 32);
-    ranked
+    top[..len]
         .iter()
-        .take(5)
         .map(|&(_, e, f)| (estimate(&fine, e, f), e, f))
         .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)))
         .map_or((0, 0), |(_, e, f)| (e, f))
@@ -323,6 +364,50 @@ pub fn decode(input: &[u8], out: &mut Vec<f64>) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The full-sort search `choose_exponents` must match exactly (it prunes and selects).
+    fn choose_exponents_by_sort(values: &[f64]) -> (usize, usize) {
+        let coarse = sample(values, 8);
+        let mut ranked: Vec<(u64, usize, usize)> = (0..=MAX_EXP)
+            .flat_map(|e| (0..=e).map(move |f| (e, f)))
+            .map(|(e, f)| (estimate(&coarse, e, f), e, f))
+            .collect();
+        ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+        let fine = sample(values, 32);
+        ranked
+            .iter()
+            .take(5)
+            .map(|&(_, e, f)| (estimate(&fine, e, f), e, f))
+            .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)))
+            .map_or((0, 0), |(_, e, f)| (e, f))
+    }
+
+    #[test]
+    fn exponent_search_matches_full_sort() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for case in 0..2000 {
+            let n = 1 + (next() % VECTOR_SIZE as u64) as usize;
+            let decimals = case % 8;
+            let values: Vec<f64> = (0..n)
+                .map(|_| match next() % 10 {
+                    0 => f64::from_bits(next()),
+                    1 => f64::NAN,
+                    _ => (next() % 1_000_000) as f64 / 10f64.powi(decimals),
+                })
+                .collect();
+            assert_eq!(
+                choose_exponents(&values),
+                choose_exponents_by_sort(&values),
+                "case {case}"
+            );
+        }
+    }
 
     fn roundtrip(values: &[f64]) -> Vec<u8> {
         let mut buf = Vec::new();

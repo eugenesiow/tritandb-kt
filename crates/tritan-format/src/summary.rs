@@ -106,7 +106,8 @@ impl Summary {
             (Some(&a), Some(&b)) => (a, b),
             _ => (0, 0),
         };
-        let dt = |i: usize| (i128::from(ts[i + 1]) - i128::from(ts[i])) as f64;
+        // `ts` is non-decreasing, so the gap fits in a u64 exactly (and converts like the i128 would).
+        let dt = |i: usize| ts[i + 1].wrapping_sub(ts[i]) as u64 as f64;
         let stats = match values {
             Values::F64(v) => {
                 // -0.0 is the additive identity: a sum of only -0.0 values stays -0.0.

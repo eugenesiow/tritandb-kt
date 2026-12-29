@@ -39,6 +39,8 @@ pub struct DbStats {
     pub series: u64,
     /// Unsealed points in memory.
     pub head_rows: usize,
+    /// Estimated memory of the unsealed points.
+    pub head_bytes: usize,
     /// Blocks in the index (published and pending).
     pub blocks: usize,
     /// Last WAL record written.
@@ -134,6 +136,9 @@ impl<I: Io, C: Clock> Db<I, C> {
                 "block_rows must be 1..={MAX_BLOCK_ROWS}"
             )));
         }
+        if opts.head_chunk_rows == 0 {
+            return Err(Error::Invalid("head_chunk_rows must be at least 1".into()));
+        }
         let dir = dir.as_ref().to_path_buf();
         ensure_dir(&io, &dir)?;
         ensure_dir(&io, &dir.join(WAL_DIR))?;
@@ -154,6 +159,7 @@ impl<I: Io, C: Clock> Db<I, C> {
             policy: SealPolicy {
                 precision,
                 block_rows: opts.block_rows,
+                chunk_rows: opts.head_chunk_rows,
                 window: precision.of_duration(opts.reorder_window),
             },
             last_sync_ns: clock.monotonic_ns(),
@@ -581,7 +587,7 @@ impl<I: Io, C: Clock> Db<I, C> {
 
     /// Encodes a buffer as a block and appends it to its partition's open segment.
     fn seal(&mut self, series: SeriesId, buf: &Buffer) -> Result<()> {
-        let block = buf.to_block(series);
+        let block = buf.to_block(series)?;
         let day = day_of(block.timestamps[0], self.catalog.precision)?;
         if !self.open.contains_key(&day) {
             if !self.dirs.contains(&day) {
@@ -798,6 +804,7 @@ impl<I: Io, C: Clock> Db<I, C> {
             tables: self.catalog.n_tables(),
             series: self.catalog.n_series(),
             head_rows: self.head.rows(),
+            head_bytes: self.head.bytes(),
             blocks: self.index.len(),
             last_lsn: self.last_lsn,
             durable_lsn: self.durable_lsn,
@@ -826,7 +833,7 @@ impl<I: Io, C: Clock> Db<I, C> {
                 .get_or_load((e.file_id, e.offset), || reader.read_block(e, None))?;
             expand(&block, n_fields, t0, t1, &mut rows)?;
         }
-        self.head.scan(series, t0, t1, &mut rows);
+        self.head.scan(series, t0, t1, &mut rows)?;
         rows.sort_by_key(|r| r.ts);
         Ok(rows)
     }

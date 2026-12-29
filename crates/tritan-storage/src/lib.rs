@@ -121,6 +121,11 @@ pub struct Options {
     /// Rows per sealed block (at most `tritan_format::block::MAX_BLOCK_ROWS`). The default,
     /// 8192, gives about 64 KB blocks for a few float fields (M2 block-size sweep).
     pub block_rows: usize,
+    /// Raw rows an unsealed buffer holds before compressing them into a chunk with the sealed
+    /// codecs (about 1 B/value instead of 9). The default, 1024 (one codec vector), costs no
+    /// ingest throughput and cuts head memory about 2.5x; 256 cuts it about 5x for about 35%
+    /// slower ingest, for many series in little memory.
+    pub head_chunk_rows: usize,
     /// How far behind the newest point of a series a buffer's hour may end before the buffer
     /// seals. Points older than this go to late buffers, which seal at checkpoints.
     pub reorder_window: Duration,
@@ -138,6 +143,7 @@ impl Default for Options {
             precision: Precision::Millis,
             sync: SyncMode::Always,
             block_rows: 8192,
+            head_chunk_rows: 1024,
             reorder_window: Duration::from_secs(60),
             checkpoint_bytes: 64 << 20,
             cache_bytes: 64 << 20,

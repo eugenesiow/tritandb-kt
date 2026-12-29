@@ -6,13 +6,18 @@
 //! point is more than the reorder window past the buffer's hour, or at a checkpoint. A buffer
 //! created for an hour already behind the window is "late": it collects stragglers and seals
 //! only when full or at a checkpoint, so late data does not produce a stream of tiny blocks.
+//!
+//! Memory: a buffer keeps at most `head_chunk_rows` raw rows (see `Options`). A full raw tail is sorted and
+//! frozen into an encoded block (the same ALP / FOR codecs as sealed data, about 1 B per value
+//! instead of 9), so unsealed data costs little more than sealed data. Sealing and scanning
+//! decode the frozen chunks again.
 
 use crate::catalog::FieldDef;
 use crate::db::Row;
 use crate::time::{hour_end, hour_of};
 use crate::{ColumnType, Precision, SeriesId, Value};
 use std::collections::BTreeMap;
-use tritan_format::{Block, Column, Values};
+use tritan_format::{Block, Column, FormatError, Values};
 
 /// A buffer seals past this many bytes even if it has fewer than `block_rows` rows, so
 /// encoded blocks stay far below the format's size limit.
@@ -39,8 +44,13 @@ pub(crate) struct Buffer {
     ts: Vec<i64>,
     cols: Vec<ColBuf>,
     sorted: bool,
+    /// Estimated bytes of the raw tail.
     bytes: usize,
     late: bool,
+    /// Encoded chunks (blocks of sorted tail rows), in freeze order.
+    frozen: Vec<Vec<u8>>,
+    frozen_rows: usize,
+    frozen_bytes: usize,
 }
 
 impl Buffer {
@@ -64,11 +74,134 @@ impl Buffer {
             sorted: true,
             bytes: 0,
             late,
+            frozen: Vec::new(),
+            frozen_rows: 0,
+            frozen_bytes: 0,
+        }
+    }
+
+    /// An empty buffer with the same fields.
+    fn empty_like(&self) -> Self {
+        let cols = self
+            .cols
+            .iter()
+            .map(|c| ColBuf {
+                valid: Vec::new(),
+                nulls: 0,
+                data: match c.data {
+                    ColData::F64(_) => ColData::F64(Vec::new()),
+                    ColData::I64(_) => ColData::I64(Vec::new()),
+                    ColData::Bool(_) => ColData::Bool(Vec::new()),
+                    ColData::Str(_) => ColData::Str(Vec::new()),
+                },
+            })
+            .collect();
+        Buffer {
+            ts: Vec::new(),
+            cols,
+            sorted: true,
+            bytes: 0,
+            late: self.late,
+            frozen: Vec::new(),
+            frozen_rows: 0,
+            frozen_bytes: 0,
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.ts.len()
+        self.frozen_rows + self.ts.len()
+    }
+
+    /// Estimated memory: frozen chunks plus the raw tail.
+    pub(crate) fn bytes(&self) -> usize {
+        self.frozen_bytes + self.bytes
+    }
+
+    /// Encodes the raw tail into a frozen chunk. On failure (impossible for validated rows)
+    /// the tail simply stays raw.
+    fn freeze(&mut self) {
+        let mut out = Vec::new();
+        if self.tail_block(0).encode(&mut out).is_err() {
+            return;
+        }
+        out.shrink_to_fit();
+        self.frozen_bytes += out.len();
+        self.frozen_rows += self.ts.len();
+        self.frozen.push(out);
+        self.ts.clear();
+        for c in &mut self.cols {
+            c.valid.clear();
+            c.nulls = 0;
+            match &mut c.data {
+                ColData::F64(d) => d.clear(),
+                ColData::I64(d) => d.clear(),
+                ColData::Bool(d) => d.clear(),
+                ColData::Str(d) => d.clear(),
+            }
+        }
+        self.bytes = 0;
+        self.sorted = true;
+    }
+
+    /// Appends the rows of a decoded block (columns missing from it are null).
+    fn push_block(&mut self, b: &Block) -> Result<(), FormatError> {
+        let n = b.timestamps.len();
+        if let (Some(&last), Some(&first)) = (self.ts.last(), b.timestamps.first()) {
+            self.sorted &= first >= last;
+        }
+        self.ts.extend_from_slice(&b.timestamps);
+        for (field, c) in self.cols.iter_mut().enumerate() {
+            let col = b
+                .columns
+                .iter()
+                .find(|col| usize::from(col.field_id) == field);
+            let valid = match col {
+                Some(Column {
+                    validity: Some(v), ..
+                }) => v.clone(),
+                Some(_) => vec![true; n],
+                None => vec![false; n],
+            };
+            c.nulls += valid.iter().filter(|&&v| !v).count();
+            fn fill<T: Clone>(dst: &mut Vec<T>, valid: &[bool], src: &[T], default: T) {
+                let mut k = 0;
+                for &v in valid {
+                    if v {
+                        dst.push(src[k].clone());
+                        k += 1;
+                    } else {
+                        dst.push(default.clone());
+                    }
+                }
+            }
+            let mismatch = || FormatError::Corrupt("head chunk column type mismatch");
+            match (&mut c.data, col.map(|col| &col.values)) {
+                (ColData::F64(d), Some(Values::F64(v))) => fill(d, &valid, v, 0.0),
+                (ColData::I64(d), Some(Values::I64(v))) => fill(d, &valid, v, 0),
+                (ColData::Bool(d), Some(Values::Bool(v))) => fill(d, &valid, v, false),
+                (ColData::Str(d), Some(Values::Str(v))) => fill(d, &valid, v, String::new()),
+                (ColData::F64(d), None) => d.resize(d.len() + n, 0.0),
+                (ColData::I64(d), None) => d.resize(d.len() + n, 0),
+                (ColData::Bool(d), None) => d.resize(d.len() + n, false),
+                (ColData::Str(d), None) => d.resize(d.len() + n, String::new()),
+                _ => return Err(mismatch()),
+            }
+            c.valid.extend_from_slice(&valid);
+        }
+        Ok(())
+    }
+
+    /// All rows as one raw buffer (frozen chunks decoded, then the tail), in arrival order
+    /// chunk by chunk, so a stable sort keeps equal timestamps in arrival order.
+    fn thaw(&self) -> Result<Buffer, FormatError> {
+        let mut all = self.empty_like();
+        for chunk in &self.frozen {
+            all.push_block(&Block::decode(chunk)?)?;
+        }
+        if !self.ts.is_empty() {
+            all.push_block(&self.tail_block(0))?;
+        }
+        Ok(all)
     }
 
     /// Appends a row. `values` must match the fields (checked by the caller).
@@ -114,7 +247,16 @@ impl Buffer {
 
     /// The buffer as a block, rows sorted by time (stable: equal timestamps keep arrival
     /// order). Fields that are null in every row are omitted.
-    pub(crate) fn to_block(&self, series_id: SeriesId) -> Block {
+    pub(crate) fn to_block(&self, series_id: SeriesId) -> Result<Block, FormatError> {
+        if self.frozen.is_empty() {
+            Ok(self.tail_block(series_id))
+        } else {
+            Ok(self.thaw()?.tail_block(series_id))
+        }
+    }
+
+    /// The raw tail as a block (sorted, stable).
+    fn tail_block(&self, series_id: SeriesId) -> Block {
         let n = self.ts.len();
         let perm: Vec<usize> = if self.sorted {
             (0..n).collect()
@@ -182,6 +324,7 @@ pub(crate) struct Head {
 pub(crate) struct SealPolicy {
     pub(crate) precision: Precision,
     pub(crate) block_rows: usize,
+    pub(crate) chunk_rows: usize,
     pub(crate) window: i64,
 }
 
@@ -218,7 +361,10 @@ impl Head {
             .or_insert_with(|| Buffer::new(fields, hour_end(hour, policy.precision) <= horizon));
         buf.push(ts, values);
         self.rows += 1;
-        if buf.len() >= policy.block_rows || buf.bytes >= MAX_BUFFER_BYTES {
+        if buf.ts.len() >= policy.chunk_rows && buf.len() < policy.block_rows {
+            buf.freeze();
+        }
+        if buf.len() >= policy.block_rows || buf.bytes() >= MAX_BUFFER_BYTES {
             if let Some(b) = sh.buffers.remove(&hour) {
                 self.rows -= b.len();
                 seal.push((series, b));
@@ -251,12 +397,34 @@ impl Head {
         out
     }
 
+    /// Estimated memory of every buffer.
+    pub(crate) fn bytes(&self) -> usize {
+        self.series
+            .values()
+            .flat_map(|sh| sh.buffers.values())
+            .map(Buffer::bytes)
+            .sum()
+    }
+
     /// Appends the rows of `series` with `t0 <= ts <= t1` to `out` (unordered).
-    pub(crate) fn scan(&self, series: SeriesId, t0: i64, t1: i64, out: &mut Vec<Row>) {
+    pub(crate) fn scan(
+        &self,
+        series: SeriesId,
+        t0: i64,
+        t1: i64,
+        out: &mut Vec<Row>,
+    ) -> Result<(), FormatError> {
         let Some(sh) = self.series.get(&series) else {
-            return;
+            return Ok(());
         };
         for b in sh.buffers.values() {
+            let thawed;
+            let b = if b.frozen.is_empty() {
+                b
+            } else {
+                thawed = b.thaw()?;
+                &thawed
+            };
             for (i, &ts) in b.ts.iter().enumerate() {
                 if (t0..=t1).contains(&ts) {
                     out.push(Row {
@@ -266,5 +434,6 @@ impl Head {
                 }
             }
         }
+        Ok(())
     }
 }

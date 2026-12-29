@@ -133,7 +133,15 @@ Each milestone can be released on its own and ends with a **gate**. Scope stays 
   - **Recovery:** 72 MB of WAL replayed in 0.15 s (6.7 M points/s).
   - **Memory:** idle RSS after opening a checkpointed database with 1M points is 5.2 MB, which meets the ≤ 20 MB target.
 - **Follow-ups:**
-  - **Compress head buffers** with streaming ΔΔ + Chimp. The raw head costs about 120 B/point, so 1M unsealed points take about 120 MB. Compression would also let hour-long blocks fill for many slow series.
+  - **Done (2026-12-29): compressed head buffers.** Every `head_chunk_rows` rows (default 1024, one codec vector), a buffer encodes its rows as a chunk with the sealed-block codecs. Scans and seals decode the chunks. Our measurements (1000 series × 3000 points, 6 float fields, sync off):
+
+    | `head_chunk_rows` | Points/s | Head B/point |
+    |---|---|---|
+    | 256 | 3.2 M | 11.6 |
+    | 1024 (default) | 5.0 M | 24.4 |
+    | no chunks | 4.8 M | 62.0 |
+
+    Profiling showed that ALP exponent search dominated chunk encoding. The fix keeps the top 5 candidates instead of sorting all 190, and stops scoring a candidate once its exceptions alone rule it out. A test checks that it picks the same exponents as the full sort. Block encoding no longer copies timestamps per column, and the summary integral avoids i128. With these fixes, the default ingest runs at 5.3 M points/s unsynced (was 4.3 M) and 1.06 M points/s with an fsync per batch (was 0.95 M); 72 MB of WAL replays in 0.10 s (was 0.15 s). DST passed 10k seeds, with chunk sizes from 1 to 32 rows.
   - **Smaller WAL records:** columnar per series, delta timestamps.
   - **Dedup / upsert on read:** today duplicates are kept, and writes append.
   - **Concurrent readers** on snapshots (M4).
