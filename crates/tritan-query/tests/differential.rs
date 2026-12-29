@@ -25,7 +25,7 @@ const HOSTS: u64 = 5;
 
 /// A random database: 2 racks × up to 5 hosts, points over about 3 hours with rewrites,
 /// stragglers, nulls and NaNs, small blocks and occasional checkpoints.
-fn build(rng: &mut Rng) -> (SimIo, SimDb) {
+fn build(rng: &mut Rng) -> (SimIo, SimDb, Vec<i64>) {
     let io = SimIo::new(rng.next_u64());
     let clock = SimClock::new(T0 + 4 * 3_600_000);
     let opts = Options {
@@ -89,10 +89,12 @@ fn build(rng: &mut Rng) -> (SimIo, SimDb) {
             db.checkpoint().unwrap();
         }
     }
-    (io, db)
+    let stamps = written.iter().map(|&(_, ts)| ts).collect();
+    (io, db, stamps)
 }
 
-fn random_query(rng: &mut Rng) -> Query {
+/// `stamps`: written timestamps, so range bounds sometimes fall exactly on points.
+fn random_query(rng: &mut Rng, stamps: &[i64]) -> Query {
     let mut q = Query::table("m");
     match rng.below(5) {
         0 => q = q.filter_tag("rack", "r0"),
@@ -107,8 +109,14 @@ fn random_query(rng: &mut Rng) -> Query {
     }
     let bounded = rng.chance(0.7);
     if bounded {
-        let a = T0 - 600_000 + rng.below(4 * 3_600_000) as i64;
-        let b = a + rng.below(3 * 3_600_000) as i64;
+        let pick = |rng: &mut Rng, fallback: i64| match stamps.len() {
+            n if n > 0 && rng.chance(0.4) => stamps[rng.below(n as u64) as usize],
+            _ => fallback,
+        };
+        let fa = T0 - 600_000 + rng.below(4 * 3_600_000) as i64;
+        let a = pick(rng, fa);
+        let fb = a + rng.below(3 * 3_600_000) as i64;
+        let b = pick(rng, fb).max(a);
         q = q.time(a..=b);
     }
     if rng.chance(0.3) {
@@ -554,9 +562,9 @@ fn queries_match_the_oracle() {
     let mut queries = 0;
     for seed in first..first + n {
         let mut rng = Rng::new(seed);
-        let (_io, db) = build(&mut rng);
+        let (_io, db, stamps) = build(&mut rng);
         for _ in 0..20 {
-            let q = random_query(&mut rng);
+            let q = random_query(&mut rng, &stamps);
             let got = match execute(&db, &q) {
                 Ok(rows) => rows.collect(),
                 Err(e) => panic!("seed {seed}: {q:?}: {e}"),
