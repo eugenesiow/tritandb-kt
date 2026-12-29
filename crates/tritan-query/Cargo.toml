@@ -8,8 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-tritan-format = { version = "0.0.1", path = "../tritan-format" }
-tritan-storage = { version = "0.0.1", path = "../tritan-storage" }
+tritan-format = { version = "0.1.0", path = "../tritan-format" }
+tritan-storage = { version = "0.1.0", path = "../tritan-storage" }
 
 [dev-dependencies]
 tritan-sim = { path = "../tritan-sim" }

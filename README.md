@@ -8,6 +8,8 @@ algorithms. It runs anywhere on ARM or x86, as an embedded library or as a serve
 > embedded-first engine using state-of-the-art techniques, following the research and plan in
 > [`wiki/`](wiki/index.md). Benchmarks target today's leading time-series databases. The original
 > 2017 Kotlin/JVM implementation remains in git history (`master`).
+>
+> Releases before 1.0 may change the on-disk format and the API between minor versions.
 
 - Paper: Siow et al., *TritanDB: Time-series Rapid Internet of Things Analytics* (2018),
   [`paper/1801.07947v1.pdf`](paper/1801.07947v1.pdf) / [arXiv:1801.07947](https://arxiv.org/abs/1801.07947)
