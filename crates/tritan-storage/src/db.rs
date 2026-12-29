@@ -839,19 +839,35 @@ impl<I: Io, C: Clock> Db<I, C> {
     /// wins (a null does not erase).
     pub fn scan(&self, series: SeriesId, t0: i64, t1: i64) -> Result<Vec<Row>> {
         self.check()?;
+        if self.catalog.series(series).is_none() {
+            return Err(Error::Invalid(format!("no series {series}")));
+        }
+        let src = self.sources(series, t0, t1)?;
+        self.merge_rows(series, &src.blocks, src.head, t0, t1)
+    }
+
+    /// The points with `t0 <= ts <= t1` of `blocks` (in [`Sources`] order, any subset) and
+    /// `head`, sorted, one per timestamp (last write wins, per field).
+    pub fn merge_rows(
+        &self,
+        series: SeriesId,
+        blocks: &[IndexEntry],
+        head: Vec<Row>,
+        t0: i64,
+        t1: i64,
+    ) -> Result<Vec<Row>> {
         let n_fields = self
             .catalog
             .fields_of(series)
             .ok_or_else(|| Error::Invalid(format!("no series {series}")))?
             .len();
-        let src = self.sources(series, t0, t1)?;
         let mut rows = Vec::new();
-        for e in &src.blocks {
+        for e in blocks {
             expand(&*self.read_block(e)?, n_fields, t0, t1, &mut rows)?;
         }
         // The stable sort keeps equal timestamps in write order: blocks oldest first, then the
         // head, which is newer than every block.
-        rows.extend(src.head);
+        rows.extend(head.into_iter().filter(|r| (t0..=t1).contains(&r.ts)));
         rows.sort_by_key(|r| r.ts);
         Ok(merge_equal_timestamps(rows))
     }

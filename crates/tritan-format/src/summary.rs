@@ -99,8 +99,197 @@ pub(crate) fn encoded_len(ty: ColumnType) -> usize {
 }
 
 impl Summary {
+    /// The summary of no values of type `ty`.
+    pub fn empty(ty: ColumnType) -> Summary {
+        Summary::compute(
+            &[],
+            &match ty {
+                ColumnType::F64 => Values::F64(Vec::new()),
+                ColumnType::I64 => Values::I64(Vec::new()),
+                ColumnType::Bool => Values::Bool(Vec::new()),
+                ColumnType::Str => Values::Str(Vec::new()),
+            },
+        )
+    }
+
+    /// Extends `self` with `next`, the summary of values that all come after `self`'s in time
+    /// (`next.t_first > self.t_last`). The result equals [`compute`](Self::compute) over both
+    /// sequences concatenated, up to floating-point rounding of sums: the integral gains the
+    /// step from `self`'s last value to `next`'s first timestamp.
+    pub fn append(&mut self, next: &Summary) {
+        if next.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = *next;
+            return;
+        }
+        let gap = next.t_first.wrapping_sub(self.t_last) as u64 as f64;
+        self.merge_stats(next, Some(gap));
+        self.count += next.count;
+        self.t_last = next.t_last;
+    }
+
+    /// Combines `self` with `other`, values of another series over the same span, in any time
+    /// order: counts, sums, minima and maxima merge, first and last go by timestamp (ties keep
+    /// `self`), and the integral is no longer meaningful (it is set to NaN).
+    pub fn combine(&mut self, other: &Summary) {
+        if other.count == 0 {
+            self.drop_integral();
+            return;
+        }
+        if self.count == 0 {
+            *self = *other;
+            self.drop_integral();
+            return;
+        }
+        let first = if other.t_first < self.t_first {
+            *other
+        } else {
+            *self
+        };
+        let last = if other.t_last > self.t_last {
+            *other
+        } else {
+            *self
+        };
+        self.merge_stats(other, None);
+        self.set_ends(&first, &last);
+        self.count += other.count;
+        self.t_first = first.t_first;
+        self.t_last = last.t_last;
+        self.drop_integral();
+    }
+
+    fn drop_integral(&mut self) {
+        match &mut self.stats {
+            Stats::F64 { integral, .. } | Stats::I64 { integral, .. } => *integral = f64::NAN,
+            Stats::Bool { .. } | Stats::Str => {}
+        }
+    }
+
+    /// Takes `first` from `a` and `last` from `b`.
+    fn set_ends(&mut self, a: &Summary, b: &Summary) {
+        match (&mut self.stats, a.stats, b.stats) {
+            (
+                Stats::F64 { first, last, .. },
+                Stats::F64 { first: f, .. },
+                Stats::F64 { last: l, .. },
+            ) => {
+                (*first, *last) = (f, l);
+            }
+            (
+                Stats::I64 { first, last, .. },
+                Stats::I64 { first: f, .. },
+                Stats::I64 { last: l, .. },
+            ) => {
+                (*first, *last) = (f, l);
+            }
+            (
+                Stats::Bool { first, last, .. },
+                Stats::Bool { first: f, .. },
+                Stats::Bool { last: l, .. },
+            ) => {
+                (*first, *last) = (f, l);
+            }
+            _ => {}
+        }
+    }
+
+    /// Merges counts, sums, extremes (ties keep `self`'s, the earlier) and `last` from `next`.
+    /// With `gap`, `next` follows `self` in time and the integral is extended across the gap.
+    fn merge_stats(&mut self, next: &Summary, gap: Option<f64>) {
+        match (&mut self.stats, next.stats) {
+            (
+                Stats::F64 {
+                    nans,
+                    sum,
+                    min,
+                    max,
+                    last,
+                    t_min,
+                    t_max,
+                    integral,
+                    ..
+                },
+                Stats::F64 {
+                    nans: n2,
+                    sum: s2,
+                    min: mn2,
+                    max: mx2,
+                    last: l2,
+                    t_min: tmn2,
+                    t_max: tmx2,
+                    integral: i2,
+                    ..
+                },
+            ) => {
+                if let Some(gap) = gap {
+                    // As in `compute`: a NaN holds for its step but adds nothing.
+                    let step = if last.is_nan() { 0.0 } else { *last * gap };
+                    *integral += step + i2;
+                }
+                *nans += n2;
+                if !mn2.is_nan() && (min.is_nan() || mn2 < *min || (mn2 == *min && tmn2 < *t_min)) {
+                    (*min, *t_min) = (mn2, tmn2);
+                }
+                if !mx2.is_nan() && (max.is_nan() || mx2 > *max || (mx2 == *max && tmx2 < *t_max)) {
+                    (*max, *t_max) = (mx2, tmx2);
+                }
+                *sum += s2;
+                *last = l2;
+            }
+            (
+                Stats::I64 {
+                    sum,
+                    min,
+                    max,
+                    last,
+                    t_min,
+                    t_max,
+                    integral,
+                    ..
+                },
+                Stats::I64 {
+                    sum: s2,
+                    min: mn2,
+                    max: mx2,
+                    last: l2,
+                    t_min: tmn2,
+                    t_max: tmx2,
+                    integral: i2,
+                    ..
+                },
+            ) => {
+                if let Some(gap) = gap {
+                    *integral += *last as f64 * gap + i2;
+                }
+                *sum += s2;
+                if mn2 < *min || (mn2 == *min && tmn2 < *t_min) {
+                    (*min, *t_min) = (mn2, tmn2);
+                }
+                if mx2 > *max || (mx2 == *max && tmx2 < *t_max) {
+                    (*max, *t_max) = (mx2, tmx2);
+                }
+                *last = l2;
+            }
+            (
+                Stats::Bool { trues, last, .. },
+                Stats::Bool {
+                    trues: t2,
+                    last: l2,
+                    ..
+                },
+            ) => {
+                *trues += t2;
+                *last = l2;
+            }
+            _ => {}
+        }
+    }
+
     /// Computes the summary of `values` at timestamps `ts` (same length, non-decreasing).
-    pub(crate) fn compute(ts: &[i64], values: &Values) -> Summary {
+    pub fn compute(ts: &[i64], values: &Values) -> Summary {
         let count = ts.len() as u32;
         let (t_first, t_last) = match (ts.first(), ts.last()) {
             (Some(&a), Some(&b)) => (a, b),

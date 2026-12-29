@@ -39,6 +39,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tritan-query"
+version = "0.0.1"
+dependencies = [
+ "tritan-format",
+ "tritan-sim",
+ "tritan-storage",
+]
+
+[[package]]
 name = "tritan-sim"
 version = "0.0.1"
 dependencies = [

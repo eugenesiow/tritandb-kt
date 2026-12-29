@@ -1,0 +1,18 @@
+[package]
+name = "tritan-query"
+description = "TritanDB query engine: tag filters, raw scans, aggregates from block summaries, time-series functions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tritan-format = { path = "../tritan-format" }
+tritan-storage = { path = "../tritan-storage" }
+
+[dev-dependencies]
+tritan-sim = { path = "../tritan-sim" }
+
+[lints]
+workspace = true

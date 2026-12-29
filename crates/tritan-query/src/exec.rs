@@ -1,0 +1,723 @@
+//! Query execution.
+
+use crate::batch::{Array, RecordBatch, Rows};
+use crate::window;
+use crate::{
+    Agg, AggKind, ColumnType, Error, Fill, GroupBy, Query, Result, Select, SeriesId, Value, Values,
+    Window,
+};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tritan_format::io::{Clock, Io};
+use tritan_format::{Block, Stats, Summary};
+use tritan_storage::{Db, IndexEntry, Row, Sources, TableDef};
+
+/// Most buckets a filled aggregate may report per group.
+const MAX_FILLED_BUCKETS: i64 = 10_000_000;
+
+fn invalid(why: impl Into<String>) -> Error {
+    Error::Invalid(why.into())
+}
+
+/// Runs `q` against `db`.
+pub fn execute<I: Io, C: Clock>(db: &Db<I, C>, q: &Query) -> Result<Rows> {
+    let table = db
+        .table(&q.table)
+        .ok_or_else(|| invalid(format!("no table {:?}", q.table)))?
+        .clone();
+    let series = db.find_series(&q.table, &q.filters)?;
+    let batches = match &q.select {
+        Select::Raw { fields, windows } => raw(db, &table, &series, q, fields.as_deref(), windows)?,
+        Select::Aggregate {
+            bucket,
+            aggs,
+            group_by,
+            fill,
+        } => aggregate(db, &table, &series, q, *bucket, aggs, group_by, *fill)?,
+    };
+    Ok(Rows::new(batches))
+}
+
+/// A field's id and type.
+fn resolve(table: &TableDef, name: &str) -> Result<(usize, ColumnType)> {
+    table
+        .fields
+        .iter()
+        .position(|f| f.name == name)
+        .map(|i| (i, table.fields[i].column_type))
+        .ok_or_else(|| invalid(format!("no field {name:?} in table {:?}", table.name)))
+}
+
+/// A duration in timestamp units (at least 1).
+fn units<I: Io, C: Clock>(db: &Db<I, C>, d: Duration) -> Result<i64> {
+    let u = d.as_nanos() * db.precision().per_second() as u128 / 1_000_000_000;
+    if u == 0 {
+        return Err(invalid(format!("{d:?} is shorter than the timestamp unit")));
+    }
+    Ok(i64::try_from(u).unwrap_or(i64::MAX))
+}
+
+/// Which blocks of `src` can be used as they are: inside `[t0, t1]`, overlapping no other
+/// block and no head point (so last-write-wins merging cannot change them), and, with
+/// `same_bucket`, within one bucket.
+fn standalone(
+    src: &Sources,
+    t0: i64,
+    t1: i64,
+    same_bucket: impl Fn(i64, i64) -> bool,
+) -> Vec<bool> {
+    let b = &src.blocks;
+    let mut order: Vec<usize> = (0..b.len()).collect();
+    order.sort_by_key(|&i| (b[i].meta.t_min, b[i].meta.t_max));
+    let mut overlaps = vec![false; b.len()];
+    let mut max_end = i64::MIN;
+    for (k, &i) in order.iter().enumerate() {
+        let m = &b[i].meta;
+        // An earlier-starting block reaches into this one, or the next one starts inside it.
+        if k > 0 && max_end >= m.t_min {
+            overlaps[i] = true;
+        }
+        if order
+            .get(k + 1)
+            .is_some_and(|&j| b[j].meta.t_min <= m.t_max)
+        {
+            overlaps[i] = true;
+        }
+        max_end = max_end.max(m.t_max);
+    }
+    let head = &src.head;
+    (0..b.len())
+        .map(|i| {
+            let m = &b[i].meta;
+            let p = head.partition_point(|r| r.ts < m.t_min);
+            let head_hit = head.get(p).is_some_and(|r| r.ts <= m.t_max);
+            !overlaps[i]
+                && !head_hit
+                && m.t_min >= t0
+                && m.t_max <= t1
+                && same_bucket(m.t_min, m.t_max)
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Raw queries
+
+fn raw<I: Io, C: Clock>(
+    db: &Db<I, C>,
+    table: &TableDef,
+    series: &[SeriesId],
+    q: &Query,
+    fields: Option<&[String]>,
+    windows: &[Window],
+) -> Result<Vec<RecordBatch>> {
+    let projected: Vec<(usize, ColumnType)> = match fields {
+        None => table
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (i, f.column_type))
+            .collect(),
+        Some(names) => names
+            .iter()
+            .map(|n| resolve(table, n))
+            .collect::<Result<_>>()?,
+    };
+    // Window inputs: (field, column in `needed`, length in units, is EMA).
+    let mut needed = projected.clone();
+    let mut wins = Vec::new();
+    for w in windows {
+        let (name, d, is_ema) = match w {
+            Window::Sma { field, window } => (field, *window, false),
+            Window::Ema { field, tau } => (field, *tau, true),
+        };
+        let (fid, ty) = resolve(table, name)?;
+        if !matches!(ty, ColumnType::F64 | ColumnType::I64) {
+            return Err(invalid(format!(
+                "moving average of the {ty:?} field {name:?}"
+            )));
+        }
+        let col = match needed.iter().position(|&(f, _)| f == fid) {
+            Some(c) => c,
+            None => {
+                needed.push((fid, ty));
+                needed.len() - 1
+            }
+        };
+        let label = if is_ema { "ema" } else { "sma" };
+        wins.push((format!("{label}({name})"), col, units(db, d)?, is_ema));
+    }
+    let mut out = Vec::new();
+    if q.t0 > q.t1 {
+        return Ok(out);
+    }
+    for &s in series {
+        let (ts, mut arrays) = raw_series(db, s, &needed, q.t0, q.t1)?;
+        if ts.is_empty() {
+            continue;
+        }
+        let mut names: Vec<String> = projected
+            .iter()
+            .map(|&(f, _)| table.fields[f].name.clone())
+            .collect();
+        let mut columns: Vec<Array> = arrays.drain(..projected.len()).collect();
+        let inputs = arrays; // the extra window inputs follow the projection
+        for (name, col, len, is_ema) in &wins {
+            let src = if *col < projected.len() {
+                &columns[*col]
+            } else {
+                &inputs[col - projected.len()]
+            };
+            columns.push(moving(src, &ts, *len, *is_ema));
+            names.push(name.clone());
+        }
+        out.push(RecordBatch {
+            series: Some(s),
+            tags: db.series_def(s).map(|d| d.tags.clone()).unwrap_or_default(),
+            ts,
+            names,
+            columns,
+        });
+    }
+    Ok(out)
+}
+
+/// The points of one series: blocks that stand alone are copied column by column; the rest
+/// is merged row by row (last write wins) and interleaved in time order.
+fn raw_series<I: Io, C: Clock>(
+    db: &Db<I, C>,
+    s: SeriesId,
+    fields: &[(usize, ColumnType)],
+    t0: i64,
+    t1: i64,
+) -> Result<(Vec<i64>, Vec<Array>)> {
+    let src = db.sources(s, t0, t1)?;
+    let alone = standalone(&src, t0, t1, |_, _| true);
+    let mut direct: Vec<&IndexEntry> = Vec::new();
+    let mut merged: Vec<IndexEntry> = Vec::new();
+    for (e, &a) in src.blocks.iter().zip(&alone) {
+        if a {
+            direct.push(e);
+        } else {
+            merged.push(e.clone());
+        }
+    }
+    direct.sort_by_key(|e| e.meta.t_min);
+    let rows = db.merge_rows(s, &merged, src.head, t0, t1)?;
+    let mut ts = Vec::new();
+    let mut arrays: Vec<Array> = fields.iter().map(|&(_, ty)| Array::new(ty)).collect();
+    let mut r = 0;
+    for e in direct {
+        while r < rows.len() && rows[r].ts < e.meta.t_min {
+            push_row(&rows[r], fields, &mut ts, &mut arrays);
+            r += 1;
+        }
+        let block = db.read_block(e)?;
+        push_block(&block, fields, t0, t1, &mut ts, &mut arrays);
+    }
+    for row in &rows[r..] {
+        push_row(row, fields, &mut ts, &mut arrays);
+    }
+    Ok((ts, arrays))
+}
+
+fn push_row(row: &Row, fields: &[(usize, ColumnType)], ts: &mut Vec<i64>, arrays: &mut [Array]) {
+    ts.push(row.ts);
+    for (a, &(f, _)) in arrays.iter_mut().zip(fields) {
+        a.push(row.values.get(f).cloned().flatten());
+    }
+}
+
+fn push_block(
+    block: &Arc<Block>,
+    fields: &[(usize, ColumnType)],
+    t0: i64,
+    t1: i64,
+    ts: &mut Vec<i64>,
+    arrays: &mut [Array],
+) {
+    let lo = block.timestamps.partition_point(|&t| t < t0);
+    let hi = block.timestamps.partition_point(|&t| t <= t1);
+    ts.extend_from_slice(&block.timestamps[lo..hi]);
+    for (a, &(f, _)) in arrays.iter_mut().zip(fields) {
+        match block.columns.iter().find(|c| usize::from(c.field_id) == f) {
+            Some(c) => a.extend_compact(&c.values, c.validity.as_deref(), lo, hi),
+            None => a.push_nulls(hi - lo),
+        }
+    }
+}
+
+/// An SMA or EMA column over the non-null, non-NaN values of `src`.
+fn moving(src: &Array, ts: &[i64], len: i64, is_ema: bool) -> Array {
+    let (mut at, mut xs, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, &t) in ts.iter().enumerate() {
+        let x = match src.get(i) {
+            Some(Value::F64(x)) if !x.is_nan() => x,
+            Some(Value::I64(x)) => x as f64,
+            _ => continue,
+        };
+        at.push(t);
+        xs.push(x);
+        rows.push(i);
+    }
+    let values = if is_ema {
+        window::ema(&at, &xs, len)
+    } else {
+        window::sma(&at, &xs, len)
+    };
+    let mut out = Array::new(ColumnType::F64);
+    let mut k = 0;
+    for i in 0..ts.len() {
+        if rows.get(k) == Some(&i) {
+            out.push(Some(Value::F64(values[k])));
+            k += 1;
+        } else {
+            out.push(None);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Aggregates
+
+/// Per bucket start, one summary per needed field.
+type Buckets = BTreeMap<i64, Vec<Summary>>;
+
+/// A group of an aggregate query: its series (per-series grouping), its tags, its buckets.
+type Group = (Option<SeriesId>, Vec<(String, String)>, Buckets);
+
+#[allow(clippy::too_many_arguments)]
+fn aggregate<I: Io, C: Clock>(
+    db: &Db<I, C>,
+    table: &TableDef,
+    series: &[SeriesId],
+    q: &Query,
+    bucket: Option<Duration>,
+    aggs: &[Agg],
+    group_by: &GroupBy,
+    fill: Fill,
+) -> Result<Vec<RecordBatch>> {
+    let width = bucket.map(|d| units(db, d)).transpose()?;
+    // The distinct fields the aggregates read, and each aggregate's index among them.
+    let mut needed: Vec<(usize, ColumnType)> = Vec::new();
+    let mut plan = Vec::new();
+    for a in aggs {
+        let (fid, ty) = resolve(table, &a.field)?;
+        let ok = match a.kind {
+            AggKind::Count => true,
+            AggKind::First | AggKind::Last => ty != ColumnType::Str,
+            _ => matches!(ty, ColumnType::F64 | ColumnType::I64),
+        };
+        if !ok {
+            return Err(invalid(format!(
+                "{} of the {ty:?} field {:?}",
+                a.kind.name(),
+                a.field
+            )));
+        }
+        if a.kind == AggKind::TimeWeightedAvg && *group_by != GroupBy::Series {
+            return Err(invalid("time_weighted_avg needs one group per series"));
+        }
+        let k = match needed.iter().position(|&(f, _)| f == fid) {
+            Some(k) => k,
+            None => {
+                needed.push((fid, ty));
+                needed.len() - 1
+            }
+        };
+        plan.push((a, k, ty));
+    }
+    if fill != Fill::None {
+        let w = width.ok_or_else(|| invalid("fill needs a bucket"))?;
+        if q.t0 == i64::MIN || q.t1 == i64::MAX {
+            return Err(invalid("fill needs a bounded time range"));
+        }
+        if q.t0 <= q.t1
+            && (bucket_of(q.t1, Some(w), 0) - bucket_of(q.t0, Some(w), 0)) / w >= MAX_FILLED_BUCKETS
+        {
+            return Err(invalid(format!(
+                "fill would report over {MAX_FILLED_BUCKETS} buckets"
+            )));
+        }
+    }
+    if q.t0 > q.t1 {
+        return Ok(Vec::new());
+    }
+    let tags_of = |s: SeriesId| db.series_def(s).map(|d| d.tags.clone()).unwrap_or_default();
+    // Groups: key -> (series if per series, tags, buckets).
+    let mut groups: BTreeMap<Vec<String>, Group> = BTreeMap::new();
+    for &s in series {
+        let buckets = series_buckets(db, s, &needed, q.t0, q.t1, width)?;
+        if buckets.is_empty() {
+            continue;
+        }
+        let tags = tags_of(s);
+        match group_by {
+            GroupBy::Series => {
+                groups.insert(vec![format!("{s:020}")], (Some(s), tags, buckets));
+            }
+            GroupBy::Tags(_) | GroupBy::All => {
+                let keys: &[String] = match group_by {
+                    GroupBy::Tags(k) => k,
+                    _ => &[],
+                };
+                let values: Vec<String> = keys
+                    .iter()
+                    .map(|k| {
+                        tags.iter()
+                            .find(|(tk, _)| tk == k)
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                let gtags = keys.iter().cloned().zip(values.iter().cloned()).collect();
+                let g = groups
+                    .entry(values)
+                    .or_insert_with(|| (None, gtags, Buckets::new()));
+                for (b, sums) in buckets {
+                    let acc = g.2.entry(b).or_insert_with(|| {
+                        needed.iter().map(|&(_, ty)| Summary::empty(ty)).collect()
+                    });
+                    for (a, s) in acc.iter_mut().zip(&sums) {
+                        a.combine(s);
+                    }
+                }
+            }
+        }
+    }
+    groups
+        .into_values()
+        .map(|(series, tags, buckets)| emit(&plan, series, tags, &buckets, q, width, fill))
+        .collect()
+}
+
+/// The start of the bucket of `ts` (`t0` without buckets).
+fn bucket_of(ts: i64, width: Option<i64>, t0: i64) -> i64 {
+    match width {
+        Some(w) => ts.div_euclid(w).saturating_mul(w),
+        None => t0,
+    }
+}
+
+/// One series' summaries per bucket, from time-ordered, non-overlapping pieces.
+fn series_buckets<I: Io, C: Clock>(
+    db: &Db<I, C>,
+    s: SeriesId,
+    fields: &[(usize, ColumnType)],
+    t0: i64,
+    t1: i64,
+    width: Option<i64>,
+) -> Result<Buckets> {
+    let bucket = |ts: i64| bucket_of(ts, width, t0);
+    let src = db.sources(s, t0, t1)?;
+    let alone = standalone(&src, t0, t1, |a, b| bucket(a) == bucket(b));
+    // (start, bucket, summaries)
+    let mut pieces: Vec<(i64, i64, Vec<Summary>)> = Vec::new();
+    let mut rest: Vec<IndexEntry> = Vec::new();
+    let mut boundaries: Vec<i64> = Vec::new();
+    for (e, &a) in src.blocks.iter().zip(&alone) {
+        if a {
+            let sums = fields
+                .iter()
+                .map(|&(f, ty)| {
+                    e.meta
+                        .columns
+                        .iter()
+                        .find(|c| usize::from(c.field_id) == f)
+                        .map_or_else(|| Summary::empty(ty), |c| c.summary)
+                })
+                .collect();
+            pieces.push((e.meta.t_min, bucket(e.meta.t_min), sums));
+            boundaries.push(e.meta.t_min);
+        } else {
+            rest.push(e.clone());
+        }
+    }
+    boundaries.sort_unstable();
+    let rows = db.merge_rows(s, &rest, src.head, t0, t1)?;
+    // Cut the merged rows into runs within one bucket that no standalone block interrupts.
+    let (mut start, mut cb) = (0, 0);
+    for i in 0..=rows.len() {
+        let cut = match rows.get(i) {
+            None => true,
+            Some(r) => {
+                let mut crossed = false;
+                while cb < boundaries.len() && boundaries[cb] < r.ts {
+                    crossed = true;
+                    cb += 1;
+                }
+                i > start && (crossed || bucket(r.ts) != bucket(rows[start].ts))
+            }
+        };
+        if cut && i > start {
+            let run = &rows[start..i];
+            let sums = fields
+                .iter()
+                .map(|&(f, ty)| summarize(run, f, ty))
+                .collect();
+            pieces.push((run[0].ts, bucket(run[0].ts), sums));
+            start = i;
+        }
+    }
+    pieces.sort_by_key(|p| p.0);
+    let mut out = Buckets::new();
+    for (_, b, sums) in pieces {
+        let acc = out
+            .entry(b)
+            .or_insert_with(|| fields.iter().map(|&(_, ty)| Summary::empty(ty)).collect());
+        for (a, s) in acc.iter_mut().zip(&sums) {
+            a.append(s);
+        }
+    }
+    out.retain(|_, sums| sums.iter().any(|s| s.count > 0));
+    Ok(out)
+}
+
+/// The summary of field `f` over merged rows.
+fn summarize(rows: &[Row], f: usize, ty: ColumnType) -> Summary {
+    let mut ts = Vec::new();
+    macro_rules! collect {
+        ($variant:ident, $values:ident) => {{
+            let mut v = Vec::new();
+            for r in rows {
+                if let Some(Some(Value::$variant(x))) = r.values.get(f) {
+                    ts.push(r.ts);
+                    v.push(x.clone());
+                }
+            }
+            Values::$values(v)
+        }};
+    }
+    let values = match ty {
+        ColumnType::F64 => collect!(F64, F64),
+        ColumnType::I64 => collect!(I64, I64),
+        ColumnType::Bool => collect!(Bool, Bool),
+        ColumnType::Str => collect!(Str, Str),
+    };
+    Summary::compute(&ts, &values)
+}
+
+/// Output column names and types of one aggregate.
+fn columns_of(a: &Agg, ty: ColumnType) -> Vec<(String, ColumnType)> {
+    let f = &a.field;
+    let one = |kind: &str, t| vec![(format!("{kind}({f})"), t)];
+    match a.kind {
+        AggKind::Count => one("count", ColumnType::I64),
+        AggKind::Avg | AggKind::TimeWeightedAvg => one(a.kind.name(), ColumnType::F64),
+        AggKind::Sum | AggKind::Min | AggKind::Max | AggKind::First | AggKind::Last => {
+            one(a.kind.name(), ty)
+        }
+        AggKind::M4 => ["first", "last", "min", "max"]
+            .iter()
+            .map(|k| (format!("{k}({f})"), ty))
+            .chain(
+                ["time_first", "time_last", "time_min", "time_max"]
+                    .iter()
+                    .map(|k| (format!("{k}({f})"), ColumnType::I64)),
+            )
+            .collect(),
+    }
+}
+
+/// The values of one aggregate for one bucket (one per output column).
+fn values_of(kind: AggKind, s: &Summary) -> Result<Vec<Option<Value>>> {
+    let none = s.count == 0;
+    let ts = |t: i64| (!none).then_some(Value::I64(t));
+    let span = s.t_last.wrapping_sub(s.t_first) as u64 as f64;
+    Ok(match (kind, s.stats) {
+        (AggKind::Count, _) => vec![Some(Value::I64(i64::from(s.count)))],
+        (
+            _,
+            Stats::F64 {
+                nans,
+                sum,
+                min,
+                max,
+                first,
+                last,
+                t_min,
+                t_max,
+                integral,
+            },
+        ) => {
+            let real = s.count - nans;
+            let f = |x: f64| (!none).then_some(Value::F64(x));
+            let finite = |x: f64| (!x.is_nan()).then_some(Value::F64(x));
+            match kind {
+                AggKind::Sum => vec![(real > 0).then_some(Value::F64(sum))],
+                AggKind::Avg => vec![(real > 0).then(|| Value::F64(sum / f64::from(real)))],
+                AggKind::Min => vec![finite(min)],
+                AggKind::Max => vec![finite(max)],
+                AggKind::First => vec![f(first)],
+                AggKind::Last => vec![f(last)],
+                AggKind::TimeWeightedAvg => {
+                    vec![(real > 0 && span > 0.0).then(|| Value::F64(integral / span))]
+                }
+                AggKind::M4 => vec![
+                    f(first),
+                    f(last),
+                    finite(min),
+                    finite(max),
+                    ts(s.t_first),
+                    ts(s.t_last),
+                    (!min.is_nan()).then_some(Value::I64(t_min)),
+                    (!max.is_nan()).then_some(Value::I64(t_max)),
+                ],
+                AggKind::Count => unreachable!(),
+            }
+        }
+        (
+            _,
+            Stats::I64 {
+                sum,
+                min,
+                max,
+                first,
+                last,
+                t_min,
+                t_max,
+                integral,
+            },
+        ) => {
+            let i = |x: i64| (!none).then_some(Value::I64(x));
+            match kind {
+                AggKind::Sum if none => vec![None],
+                AggKind::Sum => vec![Some(Value::I64(
+                    i64::try_from(sum).map_err(|_| invalid("integer sum overflows i64"))?,
+                ))],
+                AggKind::Avg => vec![(!none).then(|| Value::F64(sum as f64 / f64::from(s.count)))],
+                AggKind::Min => vec![i(min)],
+                AggKind::Max => vec![i(max)],
+                AggKind::First => vec![i(first)],
+                AggKind::Last => vec![i(last)],
+                AggKind::TimeWeightedAvg => {
+                    vec![(!none && span > 0.0).then(|| Value::F64(integral / span))]
+                }
+                AggKind::M4 => vec![
+                    i(first),
+                    i(last),
+                    i(min),
+                    i(max),
+                    ts(s.t_first),
+                    ts(s.t_last),
+                    ts(t_min),
+                    ts(t_max),
+                ],
+                AggKind::Count => unreachable!(),
+            }
+        }
+        (AggKind::First, Stats::Bool { first, .. }) => vec![(!none).then_some(Value::Bool(first))],
+        (AggKind::Last, Stats::Bool { last, .. }) => vec![(!none).then_some(Value::Bool(last))],
+        (kind, _) => return Err(invalid(format!("{} is not defined here", kind.name()))),
+    })
+}
+
+/// One group's batch.
+fn emit(
+    plan: &[(&Agg, usize, ColumnType)],
+    series: Option<SeriesId>,
+    tags: Vec<(String, String)>,
+    buckets: &Buckets,
+    q: &Query,
+    width: Option<i64>,
+    fill: Fill,
+) -> Result<RecordBatch> {
+    let starts: Vec<i64> = match (fill, width) {
+        (Fill::None, _) | (_, None) => buckets.keys().copied().collect(),
+        (_, Some(w)) => {
+            let (b0, b1) = (bucket_of(q.t0, Some(w), 0), bucket_of(q.t1, Some(w), 0));
+            let n = (b1 - b0) / w + 1;
+            (0..n).map(|k| b0 + k * w).collect()
+        }
+    };
+    let present: Vec<bool> = starts.iter().map(|b| buckets.contains_key(b)).collect();
+    let (mut names, mut columns) = (Vec::new(), Vec::new());
+    for &(a, k, ty) in plan {
+        let cols = columns_of(a, ty);
+        let mut arrays: Vec<Array> = cols.iter().map(|&(_, t)| Array::new(t)).collect();
+        for b in &starts {
+            match buckets.get(b) {
+                Some(sums) => {
+                    for (arr, v) in arrays.iter_mut().zip(values_of(a.kind, &sums[k])?) {
+                        arr.push(v);
+                    }
+                }
+                None => arrays.iter_mut().for_each(|arr| arr.push(None)),
+            }
+        }
+        for ((name, _), arr) in cols.into_iter().zip(arrays) {
+            names.push(name);
+            columns.push(fill_gaps(arr, &starts, &present, fill));
+        }
+    }
+    Ok(RecordBatch {
+        series,
+        tags,
+        ts: starts,
+        names,
+        columns,
+    })
+}
+
+/// Fills the rows of buckets without data.
+fn fill_gaps(arr: Array, starts: &[i64], present: &[bool], fill: Fill) -> Array {
+    if matches!(fill, Fill::None | Fill::Null) || present.iter().all(|&p| p) {
+        return arr;
+    }
+    let n = starts.len();
+    let mut out = Array::new(match &arr.values {
+        Values::F64(_) => ColumnType::F64,
+        Values::I64(_) => ColumnType::I64,
+        Values::Bool(_) => ColumnType::Bool,
+        Values::Str(_) => ColumnType::Str,
+    });
+    match fill {
+        Fill::Locf => {
+            let mut prev = None;
+            for (i, &here) in present.iter().enumerate() {
+                let v = if here { arr.get(i) } else { prev.clone() };
+                prev = v.clone();
+                out.push(v);
+            }
+        }
+        Fill::Linear => {
+            let num = |i: usize| match arr.get(i) {
+                Some(Value::F64(x)) if present[i] && !x.is_nan() => Some(x),
+                _ => None,
+            };
+            let is_float = matches!(arr.values, Values::F64(_));
+            // next[i]: the first bucket at or after i with a value.
+            let mut next = vec![None; n + 1];
+            for i in (0..n).rev() {
+                next[i] = if num(i).is_some() {
+                    Some(i)
+                } else {
+                    next[i + 1]
+                };
+            }
+            let mut last: Option<usize> = None;
+            for i in 0..n {
+                if present[i] || !is_float {
+                    out.push(if present[i] { arr.get(i) } else { None });
+                    if num(i).is_some() {
+                        last = Some(i);
+                    }
+                    continue;
+                }
+                let v = match (last, next[i]) {
+                    (Some(a), Some(b)) => {
+                        let (xa, xb) = (num(a).unwrap_or(0.0), num(b).unwrap_or(0.0));
+                        let f = (starts[i] - starts[a]) as f64 / (starts[b] - starts[a]) as f64;
+                        Some(Value::F64(xa + (xb - xa) * f))
+                    }
+                    _ => None,
+                };
+                out.push(v);
+            }
+        }
+        Fill::None | Fill::Null => unreachable!(),
+    }
+    out
+}
