@@ -102,3 +102,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2026-12-29] benchmark | Sanity check against VictoriaMetrics
 - Same 1.8M-point line-protocol file (`bench/`). TritanDB (embedded): 1.8M points/s, 6.4 B/point, 80 MB peak RSS. VictoriaMetrics v1.159.0 (HTTP): 0.6M points/s, 9.9 B/point, 430 MB RSS. Sanity aggregates are identical. Queries are not comparable until the M5 server exists. [[victoriametrics]] and [[rebuild-plan]] are updated.
+
+## [2026-12-29] decision | Python and Node bindings (M5b)
+- Owner's decision: in-process Python (PyO3 + maturin) then Node (napi-rs) bindings in separate crates, after the M5 server so the API has settled. Arrow results cross without copying; no hand-written C ABI until a Go or C# user asks. Until then, both languages use the M5 server APIs with existing clients. [[rebuild-plan]] gains milestone M5b.

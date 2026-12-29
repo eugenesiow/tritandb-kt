@@ -3,7 +3,7 @@ title: TritanDB rebuild plan (Rust, embedded-first)
 type: synthesis
 tags: [plan, roadmap, rust, architecture, engineering-charter]
 sources: [lightweight-tsdb-blueprint, storage-engine-landscape, compression-landscape, query-and-indexing-landscape, lightweight-systems-landscape, query-wire-format-recommendation, tritandb-code-map]
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 
 # TritanDB rebuild plan
@@ -22,6 +22,7 @@ updated: 2026-12-28
 | Legacy code | **No replication or legacy baseline.** The Kotlin code is removed from the rebuild branch (it stays in git history on `master`). Benchmarks compare against today's leading TSDBs, not the 2017 code. | Decided 2026-12-28; supersedes the "reference oracle" role below |
 | Ambition | State-of-the-art algorithms and implementations; complete, thorough wire formats; still minimal and efficient | — |
 | Target | **Runs anywhere on ARM or x86** (64-bit Linux and macOS first); a solid library *and* server. Not edge-specific: no Pi or SD-card gates | Decided 2026-12-28 |
+| Language bindings | **Python, then Node**, as in-process wrappers over the `tritan` crate (PyO3 + maturin, napi-rs), after M5 so the API has settled. No hand-written C ABI until a Go or C# user asks for one | Decided 2026-12-29; milestone M5b |
 
 ## 2. Engineering charter: what "minimal, fast, efficient, best practice" means here
 1. **Dependency budget.** Core crates (`codec`, `format`, `storage`, `query`) depend only on `std` plus a short allow-list: `crc32c`, and later `roaring`, with `zstd` and `lz4_flex` behind features. Every new dependency needs a one-line justification in `DEPENDENCIES.md`. Server-only dependencies never leak into the core.
@@ -43,6 +44,8 @@ updated: 2026-12-28
     tritan-query/         logical plan, vectorized operators, time-series functions (time_bucket, first/last, time_weight, M4, SMA, fill)
     tritan/               public embedded API (facade): Db, Writer, Scan
     tritan-server/        (M5) HTTP/1.1: line protocol, remote write, Prometheus API, SQL endpoint (json/jsonl/csv/arrow)
+    tritan-py/            (M5b) Python bindings: PyO3 + maturin, Arrow C Data Interface results
+    tritan-node/          (M5b) Node bindings: napi-rs, async queries off the event loop
     tritan-sim/           deterministic simulation harness (simulated disk, clock, crashes)
   bench/                  codec lab + storage/query benches; dataset fetchers (SRBench, Shelburne, GreenTaxi, TSBS)
   paper/  wiki/           unchanged
@@ -199,6 +202,19 @@ Wire formats must be *complete and thorough* (owner's decision): full Prometheus
   - TSBS IoT and devops load and queries run end to end.
   - Grafana works with its built-in Prometheus data source.
   - Benchmarks against QuestDB, InfluxDB 3 Core, VictoriaMetrics and SQLite/DuckDB at **equal durability** on ARM and x86 machines ([[benchmarking-methodology]]).
+
+### M5b: Python and Node bindings, **v0.2.x**
+Until now, other languages reach TritanDB only through the server: Python and Node use the M5 Prometheus and InfluxDB APIs with existing clients, and `/api/v1/sql?format=arrow` with pyarrow, polars or `apache-arrow`. M5b adds **in-process** use, the way DuckDB and SQLite are used. It comes after M5 because M5 is expected to change the `tritan` API (streaming results), and bindings would freeze it too early.
+
+- **Separate crates** (`crates/tritan-py`, `crates/tritan-node`). PyO3 and napi-rs are binding-only dependencies; they never enter the core crates (charter rule 1).
+- **Python first (PyO3 + maturin).** Results cross as Arrow through the Arrow C Data Interface / PyCapsule, so pyarrow, pandas and polars receive them without a copy (results are already Arrow-shaped `RecordBatch`es, M4). `Db` is `Send + Sync`, so writes and queries release the GIL.
+- **Node second (napi-rs).** The same API shape; queries and commits run as async tasks off the event loop; results are Arrow IPC or Arrow JS tables.
+- **No hand-written C ABI** for now: PyO3 and napi-rs bind the Rust API directly. Revisit if a Go, C# or other C-FFI user appears.
+- **Gate (per binding):**
+  - Round-trip tests in the host language (write, commit, reopen, query, every aggregate and fill) that match the Rust results.
+  - Zero copy verified: Arrow buffers handed over are not copied (checked by buffer address or allocation count).
+  - Prebuilt wheels / npm binaries for Linux (x86_64, aarch64; glibc and musl) and macOS (x86_64, arm64), built and tested in CI.
+  - Binding overhead measured against the Rust API on the M4 cold-query and ingest benchmarks.
 
 ### M6: Tiering and operations, **v0.3**
 - Day close: fold the late overlays into the partition, and optionally re-sort the segment.
