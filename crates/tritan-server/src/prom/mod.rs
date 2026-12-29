@@ -4,6 +4,7 @@
 //!   `Content-Type: application/x-protobuf;proto=io.prometheus.write.v2.Request` (2.0) or
 //!   otherwise 1.0. `__name__` becomes the table, other labels the tags, and the sample the
 //!   float field `value`.
+//! - `POST /api/v1/read`: remote read, sample responses (snappy, not compressed).
 //! - `GET|POST /api/v1/query`, `/api/v1/query_range`: PromQL ([`parse`], [`eval`]).
 //! - `/api/v1/series`, `/api/v1/labels`, `/api/v1/label/<name>/values`: from the catalog (the
 //!   time range is not applied: every matching series is listed).
@@ -91,6 +92,7 @@ pub(crate) fn route(req: &Request, st: &State, cancel: &dyn Fn() -> bool) -> Opt
     let get_or_post = req.method == "GET" || req.method == "POST";
     Some(match path {
         "/api/v1/write" if req.method == "POST" => remote_write(req, st),
+        "/api/v1/read" if req.method == "POST" => remote_read(req, st, cancel),
         "/api/v1/query" if get_or_post => query(req, st, false, cancel),
         "/api/v1/query_range" if get_or_post => query(req, st, true, cancel),
         "/api/v1/series" if get_or_post => series(req, st),
@@ -183,6 +185,65 @@ fn remote_write(req: &Request, st: &State) -> Response {
         Err(WriteError::Invalid(m)) => Response::text(400, m + "\n"),
         Err(WriteError::Internal(m)) => Response::text(500, m + "\n"),
     }
+}
+
+fn remote_read(req: &Request, st: &State, cancel: &dyn Fn() -> bool) -> Response {
+    let raw = match remote::snappy_decode(&req.body, st.max_body) {
+        Ok(b) => b,
+        Err(e) => return Response::text(400, e + "\n"),
+    };
+    let (queries, accepted) = match remote::decode_read_request(&raw) {
+        Ok(x) => x,
+        Err(e) => return Response::text(400, e + "\n"),
+    };
+    if !accepted.is_empty() && !accepted.contains(&0) {
+        return Response::text(400, "only the SAMPLES response type is supported\n");
+    }
+    let mut results = Vec::with_capacity(queries.len());
+    for q in queries {
+        let mut matchers = Vec::new();
+        for (t, n, v) in q.matchers {
+            let op = [
+                parse::MatchOp::Eq,
+                parse::MatchOp::Ne,
+                parse::MatchOp::Re,
+                parse::MatchOp::Nre,
+            ][usize::from(t)];
+            match parse::matcher(n, op, v) {
+                Ok(m) => matchers.push(m),
+                Err(e) => return Response::text(400, e + "\n"),
+            }
+        }
+        let sel = parse::Selector {
+            matchers,
+            offset_ms: 0,
+        };
+        let ctx = Ctx {
+            db: &st.db,
+            per_second: st.precision.per_second(),
+            start: q.start,
+            step: 1,
+            steps: 1,
+            lookback: 0,
+            cancel,
+        };
+        match ctx.select(&sel, q.start, q.end) {
+            Ok(series) => results.push(
+                series
+                    .into_iter()
+                    .map(|(labels, samples)| remote::Series { labels, samples })
+                    .collect::<Vec<_>>(),
+            ),
+            Err(e) => return Response::text(422, e + "\n"),
+        }
+    }
+    st.metrics.inc(&st.metrics.queries);
+    Response::new(
+        200,
+        "application/x-protobuf",
+        remote::snappy_frame(&remote::encode_read_response(&results)),
+    )
+    .with("Content-Encoding", "snappy")
 }
 
 fn query(req: &Request, st: &State, range: bool, cancel: &dyn Fn() -> bool) -> Response {

@@ -323,19 +323,137 @@ fn pb_sample(t: i64, v: f64) -> Vec<u8> {
 pub fn encode_v1(series: &[Series]) -> Vec<u8> {
     let mut out = Vec::new();
     for s in series {
-        let mut ts = Vec::new();
-        for (k, v) in &s.labels {
-            let mut l = Vec::new();
-            pb_bytes(&mut l, 1, k.as_bytes());
-            pb_bytes(&mut l, 2, v.as_bytes());
-            pb_bytes(&mut ts, 1, &l);
-        }
-        for &(t, v) in &s.samples {
-            pb_bytes(&mut ts, 2, &pb_sample(t, v));
-        }
-        pb_bytes(&mut out, 1, &ts);
+        encode_series(&mut out, 1, s);
     }
     out
+}
+
+/// A remote read query: time range (ms, inclusive) and matchers as (type, name, value) with
+/// type 0 `=`, 1 `!=`, 2 `=~`, 3 `!~`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadQuery {
+    /// Start, ms.
+    pub start: i64,
+    /// End, ms.
+    pub end: i64,
+    /// Matchers.
+    pub matchers: Vec<(u8, String, String)>,
+}
+
+/// Decodes a remote read `ReadRequest`: its queries and accepted response types
+/// (0 samples, 1 streamed chunks).
+pub fn decode_read_request(b: &[u8]) -> Result<(Vec<ReadQuery>, Vec<u64>), String> {
+    let (mut queries, mut accepted) = (Vec::new(), Vec::new());
+    for f in fields(b) {
+        match f? {
+            (1, Field::Bytes(q)) => {
+                let mut rq = ReadQuery {
+                    start: 0,
+                    end: 0,
+                    matchers: Vec::new(),
+                };
+                for f in fields(q) {
+                    match f? {
+                        (1, Field::Varint(v)) => rq.start = v as i64,
+                        (2, Field::Varint(v)) => rq.end = v as i64,
+                        (3, Field::Bytes(m)) => {
+                            let (mut t, mut n, mut v) = (0u8, String::new(), String::new());
+                            for f in fields(m) {
+                                match f? {
+                                    (1, Field::Varint(x)) => {
+                                        t = u8::try_from(x)
+                                            .ok()
+                                            .filter(|t| *t <= 3)
+                                            .ok_or("remote read: bad matcher type")?
+                                    }
+                                    (2, Field::Bytes(x)) => n = utf8(x)?,
+                                    (3, Field::Bytes(x)) => v = utf8(x)?,
+                                    _ => {}
+                                }
+                            }
+                            rq.matchers.push((t, n, v));
+                        }
+                        _ => {}
+                    }
+                }
+                queries.push(rq);
+            }
+            (2, Field::Varint(t)) => accepted.push(t),
+            (2, Field::Bytes(packed)) => {
+                let mut i = 0;
+                while i < packed.len() {
+                    let (v, j) = varint(packed, i).ok_or("protobuf: bad packed varint")?;
+                    accepted.push(v);
+                    i = j;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((queries, accepted))
+}
+
+fn encode_series(out: &mut Vec<u8>, field: u64, s: &Series) {
+    let mut ts = Vec::new();
+    for (k, v) in &s.labels {
+        let mut l = Vec::new();
+        pb_bytes(&mut l, 1, k.as_bytes());
+        pb_bytes(&mut l, 2, v.as_bytes());
+        pb_bytes(&mut ts, 1, &l);
+    }
+    for &(t, v) in &s.samples {
+        pb_bytes(&mut ts, 2, &pb_sample(t, v));
+    }
+    pb_bytes(out, field, &ts);
+}
+
+/// Encodes a remote read `ReadResponse` (sample format): one result per query.
+pub fn encode_read_response(results: &[Vec<Series>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for r in results {
+        let mut qr = Vec::new();
+        for s in r {
+            encode_series(&mut qr, 1, s);
+        }
+        pb_bytes(&mut out, 1, &qr);
+    }
+    out
+}
+
+/// Encodes a remote read `ReadRequest` (for clients and tests).
+pub fn encode_read_request(queries: &[ReadQuery]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for q in queries {
+        let mut b = Vec::new();
+        pb_varint(&mut b, 1 << 3);
+        pb_varint(&mut b, q.start as u64);
+        pb_varint(&mut b, 2 << 3);
+        pb_varint(&mut b, q.end as u64);
+        for (t, n, v) in &q.matchers {
+            let mut m = Vec::new();
+            pb_varint(&mut m, 1 << 3);
+            pb_varint(&mut m, u64::from(*t));
+            pb_bytes(&mut m, 2, n.as_bytes());
+            pb_bytes(&mut m, 3, v.as_bytes());
+            pb_bytes(&mut b, 3, &m);
+        }
+        pb_bytes(&mut out, 1, &b);
+    }
+    pb_varint(&mut out, 2 << 3);
+    pb_varint(&mut out, 0); // samples
+    out
+}
+
+/// Decodes a `ReadResponse` (for clients and tests): per query, its series.
+pub fn decode_read_response(b: &[u8]) -> Result<Vec<Vec<Series>>, String> {
+    let mut out = Vec::new();
+    for f in fields(b) {
+        if let (1, Field::Bytes(qr)) = f? {
+            // A QueryResult has the layout of a WriteRequest.
+            out.push(decode_v1(qr)?);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

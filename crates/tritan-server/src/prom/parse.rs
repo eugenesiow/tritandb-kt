@@ -690,7 +690,8 @@ impl P {
     }
 }
 
-fn matcher(label: String, op: MatchOp, value: String) -> Result<Matcher, String> {
+/// A matcher (compiles the anchored regex for `=~` and `!~`).
+pub fn matcher(label: String, op: MatchOp, value: String) -> Result<Matcher, String> {
     let re = match op {
         MatchOp::Re | MatchOp::Nre => Some(
             Regex::new(&format!("^(?:{value})$"))

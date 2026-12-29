@@ -6,7 +6,10 @@ mod common;
 
 use common::TestServer;
 use tritan_server::json::{self, Json};
-use tritan_server::prom::remote::{Series, encode_v1, snappy_frame};
+use tritan_server::prom::remote::{
+    ReadQuery, Series, decode_read_response, encode_read_request, encode_v1, snappy_decode,
+    snappy_frame,
+};
 
 const T0: i64 = 1_767_225_600_000; // 2026-01-01T00:00:00Z, ms
 
@@ -455,5 +458,49 @@ fn line_protocol_metrics_are_table_underscore_field() {
             Json::Str("cpu_usage_system".into()),
             Json::Str("cpu_usage_user".into())
         ])
+    );
+}
+
+#[test]
+fn remote_read_returns_samples() {
+    let ts = TestServer::new();
+    load(&ts);
+    let q = ReadQuery {
+        start: T0 + 100_000,
+        end: T0 + 120_000,
+        matchers: vec![
+            (0, "__name__".into(), "http_requests_total".into()),
+            (2, "job".into(), "a.i".into()),
+        ],
+    };
+    let r = ts.req(
+        "POST",
+        "/api/v1/read",
+        &[
+            ("Content-Encoding", "snappy"),
+            ("Content-Type", "application/x-protobuf"),
+        ],
+        &snappy_frame(&encode_read_request(&[q])),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.header("Content-Encoding"), Some("snappy"));
+    let res = decode_read_response(&snappy_decode(&r.body, 1 << 20).unwrap()).unwrap();
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].len(), 1);
+    assert_eq!(
+        res[0][0].labels,
+        labels(&[
+            ("__name__", "http_requests_total"),
+            ("instance", "i1"),
+            ("job", "api")
+        ])
+    );
+    assert_eq!(
+        res[0][0].samples,
+        [
+            (T0 + 100_000, 100.0),
+            (T0 + 110_000, 110.0),
+            (T0 + 120_000, 120.0)
+        ]
     );
 }
