@@ -22,11 +22,33 @@
 //! every tag key), or overall.
 
 use crate::timefmt::{ns_to_units, parse_duration, parse_rfc3339};
+use regex_lite::Regex;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use tritan::{Agg, AggKind, ColumnType, FieldDef, Fill, GroupBy, Query, TagFilter, Window};
 
-/// Looks up a table: its fields and the tag keys of its series.
-pub type TableOf<'a> = dyn Fn(&str) -> Result<(Vec<FieldDef>, Vec<String>), String> + 'a;
+/// What a statement needs to know about its table.
+#[derive(Debug, Clone, Default)]
+pub struct TableInfo {
+    /// Fields, in order.
+    pub fields: Vec<FieldDef>,
+    /// Tag key -> the values its series have.
+    pub tags: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Looks up a table.
+pub type TableOf<'a> = dyn Fn(&str) -> Result<TableInfo, String> + 'a;
+
+/// The query language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    /// The SQL subset above.
+    Sql,
+    /// InfluxQL (InfluxDB 1.x): `GROUP BY time(1m)`, `GROUP BY *`, `fill(...)` defaulting to
+    /// null, nanosecond integer times, duration literals (`now() - 1h`), `/regex/` matchers,
+    /// raw queries grouped by tags, and LIMIT/OFFSET per series.
+    InfluxQl,
+}
 
 /// A compiled statement: the query plus how its batches become output rows.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +63,60 @@ pub struct Plan {
     pub limit: Option<usize>,
     /// `OFFSET`.
     pub offset: usize,
+    /// The table.
+    pub table: String,
+    /// InfluxQL: tags that split the output into series (`GROUP BY` tags).
+    pub group_tags: Vec<String>,
+    /// InfluxQL: the time to report for aggregates without `GROUP BY time` (the range start).
+    pub fixed_time: Option<i64>,
+}
+
+/// An InfluxQL statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Statement {
+    /// A query.
+    Select(Box<Plan>),
+    /// `SHOW DATABASES`.
+    ShowDatabases,
+    /// `SHOW MEASUREMENTS`, with an optional `LIMIT`.
+    ShowMeasurements(Option<usize>),
+    /// `SHOW TAG KEYS [FROM m]`.
+    ShowTagKeys(Option<String>),
+    /// `SHOW TAG VALUES [FROM m] WITH KEY ...`: the keys selected by `=`, `IN` or a regex.
+    ShowTagValues(Option<String>, KeySel),
+    /// `SHOW FIELD KEYS [FROM m]`.
+    ShowFieldKeys(Option<String>),
+    /// `SHOW RETENTION POLICIES`.
+    ShowRetentionPolicies,
+}
+
+/// The tag keys of `SHOW TAG VALUES ... WITH KEY`.
+#[derive(Debug, Clone)]
+pub enum KeySel {
+    /// `= "k"` or `IN ("a", "b")`.
+    Keys(Vec<String>),
+    /// `=~ /re/`.
+    Regex(Regex),
+}
+
+impl PartialEq for KeySel {
+    fn eq(&self, o: &KeySel) -> bool {
+        match (self, o) {
+            (KeySel::Keys(a), KeySel::Keys(b)) => a == b,
+            (KeySel::Regex(a), KeySel::Regex(b)) => a.as_str() == b.as_str(),
+            _ => false,
+        }
+    }
+}
+
+impl KeySel {
+    /// True if the key is selected.
+    pub fn matches(&self, k: &str) -> bool {
+        match self {
+            KeySel::Keys(v) => v.iter().any(|x| x == k),
+            KeySel::Regex(r) => r.is_match(k),
+        }
+    }
 }
 
 /// An output column.
@@ -80,6 +156,10 @@ enum Tok {
     Ident(String, bool), // name, quoted
     Str(String),
     Num(String),
+    /// A number directly followed by letters: an InfluxQL duration (`5m`, `100ms`).
+    Dur(String),
+    /// An InfluxQL `/regex/` (after `=~` or `!~`).
+    Regex(String),
     Sym(&'static str),
 }
 
@@ -116,13 +196,40 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
                     Tok::Str(v)
                 });
             }
+            b'/' if matches!(out.last(), Some(Tok::Sym("=~" | "!~"))) => {
+                let mut v = String::new();
+                let mut j = i + 1;
+                loop {
+                    let c = *b.get(j).ok_or("unterminated regex")?;
+                    if c == b'\\' && b.get(j + 1) == Some(&b'/') {
+                        v.push('/');
+                        j += 2;
+                    } else if c == b'/' {
+                        break;
+                    } else {
+                        let ch = s[j..].chars().next().ok_or("unterminated regex")?;
+                        v.push(ch);
+                        j += ch.len_utf8();
+                    }
+                }
+                out.push(Tok::Regex(v));
+                i = j + 1;
+            }
             b'0'..=b'9' => {
                 let n = b[i..]
                     .iter()
                     .take_while(|b| b.is_ascii_digit() || **b == b'.')
                     .count();
-                out.push(Tok::Num(s[i..i + n].to_owned()));
-                i += n;
+                let letters = b[i + n..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_alphabetic() || **b == 0xC2 || **b == 0xB5)
+                    .count();
+                if letters > 0 {
+                    out.push(Tok::Dur(s[i..i + n + letters].to_owned()));
+                } else {
+                    out.push(Tok::Num(s[i..i + n].to_owned()));
+                }
+                i += n + letters;
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let n = b[i..]
@@ -140,6 +247,8 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
                     "!=" => "!=",
                     "<>" => "!=",
                     "::" => "::",
+                    "=~" => "=~",
+                    "!~" => "!~",
                     _ => match c {
                         b'(' => "(",
                         b')' => ")",
@@ -151,6 +260,7 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
                         b'+' => "+",
                         b'-' => "-",
                         b';' => ";",
+                        b'.' => ".",
                         _ => return Err(format!("unexpected character {:?}", c as char)),
                     },
                 };
@@ -167,8 +277,69 @@ struct P<'a> {
     at: usize,
     fields: &'a [FieldDef],
     tag_keys: &'a [String],
+    tags: &'a BTreeMap<String, BTreeSet<String>>,
     per_second: i64,
     now: i64,
+    dialect: Dialect,
+}
+
+/// A WHERE condition.
+enum Cond {
+    /// `t0 <= time <= t1`.
+    Time(i64, i64),
+    /// The tag has one of these values.
+    In(String, Vec<String>),
+    /// Filters that must all hold.
+    Tags(Vec<TagFilter>),
+    And(Vec<Cond>),
+    Or(Vec<Cond>),
+}
+
+/// Adds a condition's filters and narrows the time range. An OR must be of equalities (or
+/// IN lists) on one tag, which becomes one IN filter.
+fn apply(c: Cond, filters: &mut Vec<TagFilter>, t0: &mut i64, t1: &mut i64) -> Result<(), String> {
+    match c {
+        Cond::Time(a, b) => {
+            *t0 = (*t0).max(a);
+            *t1 = (*t1).min(b);
+        }
+        Cond::In(k, mut vs) => {
+            if vs.len() == 1 {
+                filters.push(TagFilter::Eq(k, vs.remove(0)));
+            } else {
+                filters.push(TagFilter::In(k, vs));
+            }
+        }
+        Cond::Tags(f) => filters.extend(f),
+        Cond::And(v) => {
+            for c in v {
+                apply(c, filters, t0, t1)?;
+            }
+        }
+        Cond::Or(v) => {
+            let mut key: Option<String> = None;
+            let mut values = Vec::new();
+            let mut stack = v;
+            while let Some(c) = stack.pop() {
+                match c {
+                    Cond::Or(more) => stack.extend(more),
+                    Cond::In(k, vs) if key.as_ref().is_none_or(|x| *x == k) => {
+                        key = Some(k);
+                        values.extend(vs);
+                    }
+                    _ => {
+                        return Err(
+                            "OR is supported between equalities on the same tag only".into()
+                        );
+                    }
+                }
+            }
+            values.sort();
+            values.dedup();
+            filters.push(TagFilter::In(key.unwrap_or_default(), values));
+        }
+    }
+    Ok(())
 }
 
 /// A SELECT item before planning.
@@ -222,6 +393,7 @@ impl P<'_> {
                 "-" => "-",
                 "::" => "::",
                 ";" => ";",
+                "." => ".",
                 _ => return false,
             }))
         {
@@ -245,7 +417,8 @@ impl P<'_> {
             None => "end of query".into(),
             Some(Tok::Ident(s, _)) => format!("{s:?}"),
             Some(Tok::Str(s)) => format!("'{s}'"),
-            Some(Tok::Num(s)) => s.clone(),
+            Some(Tok::Num(s)) | Some(Tok::Dur(s)) => s.clone(),
+            Some(Tok::Regex(s)) => format!("/{s}/"),
             Some(Tok::Sym(s)) => format!("{s:?}"),
         }
     }
@@ -292,10 +465,25 @@ impl P<'_> {
 
     /// A time expression, in database units.
     fn time_expr(&mut self) -> Result<i64, String> {
+        let influx = self.dialect == Dialect::InfluxQl;
+        // InfluxQL integers are nanoseconds; a duration literal is an absolute time too.
+        let int = |n: &str, neg: bool, ps: i64| -> Result<i64, String> {
+            let v = n.parse::<i64>().map_err(|_| format!("bad time {n}"))?;
+            let v = if neg { -v } else { v };
+            Ok(if influx {
+                ns_to_units(i128::from(v), ps)
+            } else {
+                v
+            })
+        };
         let mut t = match self.next() {
-            Some(Tok::Num(n)) => n.parse::<i64>().map_err(|_| format!("bad time {n}"))?,
+            Some(Tok::Num(n)) => int(&n, false, self.per_second)?,
+            Some(Tok::Dur(d)) if influx => ns_to_units(
+                parse_duration(&d).ok_or_else(|| format!("bad time {d}"))?,
+                self.per_second,
+            ),
             Some(Tok::Sym("-")) => match self.next() {
-                Some(Tok::Num(n)) => -n.parse::<i64>().map_err(|_| format!("bad time -{n}"))?,
+                Some(Tok::Num(n)) => int(&n, true, self.per_second)?,
                 _ => return Err("bad time".into()),
             },
             Some(Tok::Str(s)) => {
@@ -331,10 +519,133 @@ impl P<'_> {
             } else {
                 break;
             };
-            let d = ns_to_units(self.interval()?, self.per_second);
+            let ns = match self.peek() {
+                Some(Tok::Dur(d)) if influx => {
+                    let ns = parse_duration(d).ok_or_else(|| format!("bad duration {d}"))?;
+                    self.at += 1;
+                    ns
+                }
+                _ => self.interval()?,
+            };
+            let d = ns_to_units(ns, self.per_second);
             t = t.saturating_add(sign * d);
         }
         Ok(t)
+    }
+
+    fn or_expr(&mut self) -> Result<Cond, String> {
+        let mut alts = vec![self.and_expr()?];
+        while self.kw("or") {
+            alts.push(self.and_expr()?);
+        }
+        Ok(if alts.len() == 1 {
+            alts.remove(0)
+        } else {
+            Cond::Or(alts)
+        })
+    }
+
+    fn and_expr(&mut self) -> Result<Cond, String> {
+        let mut all = vec![self.unary_cond()?];
+        while self.kw("and") {
+            all.push(self.unary_cond()?);
+        }
+        Ok(if all.len() == 1 {
+            all.remove(0)
+        } else {
+            Cond::And(all)
+        })
+    }
+
+    fn unary_cond(&mut self) -> Result<Cond, String> {
+        if self.sym("(") {
+            let c = self.or_expr()?;
+            self.expect(")")?;
+            return Ok(c);
+        }
+        self.atom()
+    }
+
+    /// One predicate on time or a tag.
+    fn atom(&mut self) -> Result<Cond, String> {
+        let col = self.ident()?;
+        if col.eq_ignore_ascii_case("time") && self.is_field(&col).is_none() {
+            if self.kw("between") {
+                let a = self.time_expr()?;
+                self.expect_kw("and")?;
+                let b = self.time_expr()?;
+                return Ok(Cond::Time(a, b));
+            }
+            let op = match self.next() {
+                Some(Tok::Sym(s)) if matches!(s, "=" | "<" | "<=" | ">" | ">=") => s,
+                _ => return Err("expected a comparison after time".into()),
+            };
+            let t = self.time_expr()?;
+            return Ok(match op {
+                "=" => Cond::Time(t, t),
+                "<" => Cond::Time(i64::MIN, t.saturating_sub(1)),
+                "<=" => Cond::Time(i64::MIN, t),
+                ">" => Cond::Time(t.saturating_add(1), i64::MAX),
+                _ => Cond::Time(t, i64::MAX),
+            });
+        }
+        if self.is_field(&col).is_some() {
+            return Err(format!(
+                "WHERE on the field {col:?}: only time and tag predicates are supported"
+            ));
+        }
+        let not = self.kw("not");
+        if self.kw("in") {
+            self.expect("(")?;
+            let mut vs = Vec::new();
+            loop {
+                vs.push(self.string()?);
+                if !self.sym(",") {
+                    break;
+                }
+            }
+            self.expect(")")?;
+            return Ok(if not {
+                Cond::Tags(
+                    vs.into_iter()
+                        .map(|v| TagFilter::Ne(col.clone(), v))
+                        .collect(),
+                )
+            } else {
+                Cond::In(col, vs)
+            });
+        }
+        if not {
+            return Err("expected IN after NOT".into());
+        }
+        match self.next() {
+            Some(Tok::Sym("=")) => Ok(Cond::In(col, vec![self.string()?])),
+            Some(Tok::Sym("!=")) => Ok(Cond::Tags(vec![TagFilter::Ne(col, self.string()?)])),
+            Some(Tok::Sym(op @ ("=~" | "!~"))) => {
+                let src = match self.next() {
+                    Some(Tok::Regex(r)) => r,
+                    _ => return Err(format!("expected /regex/ after {op}")),
+                };
+                // InfluxQL regexes are unanchored.
+                let re = Regex::new(&src).map_err(|e| format!("bad regex /{src}/: {e}"))?;
+                let values = self.tags.get(&col).cloned().unwrap_or_default();
+                let (hit, miss): (Vec<String>, Vec<String>) =
+                    values.into_iter().partition(|v| re.is_match(v));
+                // A series without the tag has the value "": keep the filter exact for it.
+                let empty_hits = re.is_match("") == (op == "=~");
+                let (keep, drop) = if op == "=~" { (hit, miss) } else { (miss, hit) };
+                Ok(if empty_hits {
+                    Cond::Tags(
+                        drop.into_iter()
+                            .map(|v| TagFilter::Ne(col.clone(), v))
+                            .collect(),
+                    )
+                } else {
+                    Cond::In(col, keep)
+                })
+            }
+            _ => Err(format!("expected = or != after {col:?}")),
+        }
     }
 
     fn agg_kind(name: &str) -> Option<AggKind> {
@@ -427,32 +738,173 @@ impl P<'_> {
     }
 }
 
-/// Compiles `sql` for a table with `fields` whose series have `tag_keys`. `table_of` is called
-/// first with the table name to look those up.
+/// Compiles a SQL query; `table_of` looks up the table it names.
 pub fn compile(
     sql: &str,
     table_of: &TableOf<'_>,
     per_second: i64,
     now: i64,
 ) -> Result<Plan, String> {
-    let toks = lex(sql)?;
+    compile_select(lex(sql)?, table_of, per_second, now, Dialect::Sql)
+}
+
+/// Splits InfluxQL text into statements at top-level `;`.
+pub fn split_statements(q: &str) -> Vec<&str> {
+    let (mut out, mut start, mut quote) = (Vec::new(), 0, None::<u8>);
+    let b = q.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match (quote, b[i]) {
+            (Some(c), x) if x == c => quote = None,
+            (Some(_), b'\\') => i += 1,
+            (None, c @ (b'\'' | b'"')) => quote = Some(c),
+            (None, b';') => {
+                out.push(&q[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&q[start..]);
+    out.into_iter().filter(|s| !s.trim().is_empty()).collect()
+}
+
+/// Compiles one InfluxQL statement.
+pub fn compile_influxql(
+    stmt: &str,
+    table_of: &TableOf<'_>,
+    per_second: i64,
+    now: i64,
+) -> Result<Statement, String> {
+    let toks = lex(stmt)?;
+    let word = |i: usize| match toks.get(i) {
+        Some(Tok::Ident(s, false)) => s.to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    if word(0) != "show" {
+        return compile_select(toks, table_of, per_second, now, Dialect::InfluxQl)
+            .map(|p| Statement::Select(Box::new(p)));
+    }
+    let empty = BTreeMap::new();
+    let mut p = P {
+        toks: toks.clone(),
+        at: 1,
+        fields: &[],
+        tag_keys: &[],
+        tags: &empty,
+        per_second,
+        now,
+        dialect: Dialect::InfluxQl,
+    };
+    let from = |p: &mut P<'_>| -> Result<Option<String>, String> {
+        if p.kw("from") {
+            p.ident().map(Some)
+        } else {
+            Ok(None)
+        }
+    };
+    let stmt = match (word(1).as_str(), word(2).as_str()) {
+        ("databases", _) => {
+            p.at = 2;
+            Statement::ShowDatabases
+        }
+        ("retention", "policies") => {
+            p.at = 3;
+            if p.kw("on") {
+                p.ident()?;
+            }
+            Statement::ShowRetentionPolicies
+        }
+        ("measurements", _) => {
+            p.at = 2;
+            let limit = if p.kw("limit") {
+                match p.next() {
+                    Some(Tok::Num(n)) => Some(n.parse().map_err(|_| "bad LIMIT")?),
+                    _ => return Err("bad LIMIT".into()),
+                }
+            } else {
+                None
+            };
+            Statement::ShowMeasurements(limit)
+        }
+        ("tag", "keys") => {
+            p.at = 3;
+            Statement::ShowTagKeys(from(&mut p)?)
+        }
+        ("field", "keys") => {
+            p.at = 3;
+            Statement::ShowFieldKeys(from(&mut p)?)
+        }
+        ("tag", "values") => {
+            p.at = 3;
+            let m = from(&mut p)?;
+            p.expect_kw("with")?;
+            p.expect_kw("key")?;
+            let sel = match p.next() {
+                Some(Tok::Sym("=")) => KeySel::Keys(vec![p.ident()?]),
+                Some(Tok::Ident(k, false)) if k.eq_ignore_ascii_case("in") => {
+                    p.expect("(")?;
+                    let mut v = vec![p.ident()?];
+                    while p.sym(",") {
+                        v.push(p.ident()?);
+                    }
+                    p.expect(")")?;
+                    KeySel::Keys(v)
+                }
+                Some(Tok::Sym("=~")) => match p.next() {
+                    Some(Tok::Regex(r)) => {
+                        KeySel::Regex(Regex::new(&r).map_err(|e| format!("bad regex: {e}"))?)
+                    }
+                    _ => return Err("expected /regex/".into()),
+                },
+                _ => return Err("expected = \"key\", IN (...) or =~ /regex/ after WITH KEY".into()),
+            };
+            Statement::ShowTagValues(m, sel)
+        }
+        _ => return Err(format!("unsupported statement {:?}", stmt.trim())),
+    };
+    // A trailing WHERE or LIMIT on SHOW is ignored only if absent: refuse the rest.
+    if p.at < p.toks.len() {
+        return Err(format!("unsupported clause {}", p.here()));
+    }
+    Ok(stmt)
+}
+
+fn compile_select(
+    toks: Vec<Tok>,
+    table_of: &TableOf<'_>,
+    per_second: i64,
+    now: i64,
+    dialect: Dialect,
+) -> Result<Plan, String> {
+    let influx = dialect == Dialect::InfluxQl;
     // The table name first: the items need the schema.
     let from = toks
         .iter()
         .position(|t| matches!(t, Tok::Ident(s, false) if s.eq_ignore_ascii_case("from")))
         .ok_or("expected FROM")?;
-    let table = match toks.get(from + 1) {
+    // InfluxQL may qualify the measurement: "db"."rp"."m" or "rp"."m".
+    let mut k = from + 1;
+    while matches!(toks.get(k + 1), Some(Tok::Sym("."))) {
+        k += 2;
+    }
+    let table = match toks.get(k) {
         Some(Tok::Ident(s, _)) => s.clone(),
         _ => return Err("expected a table after FROM".into()),
     };
-    let (fields, tag_keys) = table_of(&table)?;
+    let info = table_of(&table)?;
+    let fields = info.fields;
+    let tag_keys: Vec<String> = info.tags.keys().cloned().collect();
     let mut p = P {
         toks,
         at: 0,
         fields: &fields,
         tag_keys: &tag_keys,
+        tags: &info.tags,
         per_second,
         now,
+        dialect,
     };
     p.expect_kw("select")?;
     let mut items = Vec::new();
@@ -466,79 +918,17 @@ pub fn compile(
     }
     p.expect_kw("from")?;
     p.ident()?;
+    while p.sym(".") {
+        p.ident()?;
+    }
     let mut q = Query::table(&table);
     let (mut t0, mut t1) = (i64::MIN, i64::MAX);
     if p.kw("where") {
-        loop {
-            let col = p.ident()?;
-            if col.eq_ignore_ascii_case("time") && p.is_field(&col).is_none() {
-                if p.kw("between") {
-                    let a = p.time_expr()?;
-                    p.expect_kw("and")?;
-                    let b = p.time_expr()?;
-                    t0 = t0.max(a);
-                    t1 = t1.min(b);
-                } else {
-                    let op = match p.next() {
-                        Some(Tok::Sym(s)) if matches!(s, "=" | "<" | "<=" | ">" | ">=") => s,
-                        _ => return Err("expected a comparison after time".into()),
-                    };
-                    let t = p.time_expr()?;
-                    match op {
-                        "=" => {
-                            t0 = t0.max(t);
-                            t1 = t1.min(t);
-                        }
-                        "<" => t1 = t1.min(t.saturating_sub(1)),
-                        "<=" => t1 = t1.min(t),
-                        ">" => t0 = t0.max(t.saturating_add(1)),
-                        _ => t0 = t0.max(t),
-                    }
-                }
-            } else {
-                if p.is_field(&col).is_some() {
-                    return Err(format!(
-                        "WHERE on the field {col:?}: only time and tag predicates are supported"
-                    ));
-                }
-                let not = p.kw("not");
-                if p.kw("in") {
-                    p.expect("(")?;
-                    let mut vs = Vec::new();
-                    loop {
-                        vs.push(p.string()?);
-                        if !p.sym(",") {
-                            break;
-                        }
-                    }
-                    p.expect(")")?;
-                    if not {
-                        for v in vs {
-                            q = q.filter(TagFilter::Ne(col.clone(), v));
-                        }
-                    } else {
-                        q = q.filter(TagFilter::In(col, vs));
-                    }
-                } else {
-                    if not {
-                        return Err("expected IN after NOT".into());
-                    }
-                    let ne = match p.next() {
-                        Some(Tok::Sym("=")) => false,
-                        Some(Tok::Sym("!=")) => true,
-                        _ => return Err(format!("expected = or != after {col:?}")),
-                    };
-                    let v = p.string()?;
-                    q = q.filter(if ne {
-                        TagFilter::Ne(col, v)
-                    } else {
-                        TagFilter::Eq(col, v)
-                    });
-                }
-            }
-            if !p.kw("and") {
-                break;
-            }
+        let cond = p.or_expr()?;
+        let mut filters = Vec::new();
+        apply(cond, &mut filters, &mut t0, &mut t1)?;
+        for f in filters {
+            q = q.filter(f);
         }
     }
     q = q.time(t0..=t1);
@@ -549,6 +939,38 @@ pub fn compile(
         p.expect_kw("by")?;
         loop {
             let start = p.at;
+            if influx
+                && matches!(p.peek(), Some(Tok::Ident(t, false)) if t.eq_ignore_ascii_case("time"))
+                && matches!(p.toks.get(p.at + 1), Some(Tok::Sym("(")))
+            {
+                p.at += 2;
+                let d = match p.next() {
+                    Some(Tok::Dur(d)) => {
+                        parse_duration(&d).ok_or_else(|| format!("bad duration {d}"))?
+                    }
+                    _ => return Err("expected a duration in time(...)".into()),
+                };
+                if p.sym(",") {
+                    return Err("GROUP BY time offsets are not supported".into());
+                }
+                p.expect(")")?;
+                let ns = u64::try_from(d)
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("bad GROUP BY time interval")?;
+                group_bucket = Some(Duration::from_nanos(ns));
+                if !p.sym(",") {
+                    break;
+                }
+                continue;
+            }
+            if influx && p.sym("*") {
+                group_tags.extend(tag_keys.iter().cloned());
+                if !p.sym(",") {
+                    break;
+                }
+                continue;
+            }
             match p.item()? {
                 Item::Bucket(d) => group_bucket = Some(d),
                 Item::Name(n) if p.at == start + 1 => {
@@ -571,8 +993,13 @@ pub fn compile(
         }
     }
     let mut fill = Fill::None;
+    let mut fill_given = false;
     if p.kw("fill") {
+        fill_given = true;
         p.expect("(")?;
+        if matches!(p.peek(), Some(Tok::Num(_)) | Some(Tok::Sym("-"))) {
+            return Err("fill with a number is not supported".into());
+        }
         let f = p.ident()?;
         fill = match f.to_ascii_lowercase().as_str() {
             "none" => Fill::None,
@@ -615,12 +1042,29 @@ pub fn compile(
             };
         }
     }
+    if influx && p.kw("slimit") {
+        return Err("SLIMIT is not supported".into());
+    }
     p.sym(";");
     if p.peek().is_some() {
         return Err(format!("unexpected {}", p.here()));
     }
+    let mut fixed_time = None;
+    if influx && group_bucket.is_some() {
+        // InfluxQL: GROUP BY time ends at now without an upper bound, and fills with null.
+        if t1 == i64::MAX {
+            t1 = now;
+            q = q.time(t0..=t1);
+        }
+        if !fill_given && t0 != i64::MIN {
+            fill = Fill::Null;
+        }
+    }
 
     let aggregate = items.iter().any(|(it, _)| matches!(it, Item::Agg(..)));
+    if influx && aggregate && group_bucket.is_none() {
+        fixed_time = Some(if t0 == i64::MIN { 0 } else { t0 });
+    }
     let mut columns = Vec::new();
     if aggregate {
         let bucket = group_bucket.or_else(|| {
@@ -655,6 +1099,13 @@ pub fn compile(
                     let names = agg_columns(&agg, ty);
                     let multi = names.len() > 1;
                     for (n, t) in names {
+                        let n = if influx {
+                            // InfluxQL names a column after its function.
+                            let f = n.split('(').next().unwrap_or("").to_owned();
+                            if f == "avg" { "mean".to_owned() } else { f }
+                        } else {
+                            n
+                        };
                         let name = match alias {
                             Some(a) if multi => {
                                 format!("{a}_{}", n.split('(').next().unwrap_or(""))
@@ -680,6 +1131,7 @@ pub fn compile(
                     });
                 }
                 Item::Star => return Err("* cannot be mixed with aggregates".into()),
+                Item::Time if influx => {}
                 Item::Time => return Err("time must be aggregated: use time_bucket(...)".into()),
                 Item::Win(_) => return Err("sma/ema cannot be mixed with aggregates".into()),
             }
@@ -713,14 +1165,54 @@ pub fn compile(
         .group_by(group_by)
         .fill(fill);
     } else {
-        if !group_tags.is_empty() || group_bucket.is_some() || fill != Fill::None {
-            return Err("GROUP BY and FILL need aggregates".into());
+        if (!influx && !group_tags.is_empty()) || group_bucket.is_some() || fill_given {
+            return Err("GROUP BY time and FILL need aggregates".into());
         }
         let mut selected: Vec<String> = Vec::new();
         let mut windows = Vec::new();
         let mut pending: Vec<(OutCol, Option<usize>)> = Vec::new(); // (column, selected field idx)
         for (it, alias) in &items {
             match it {
+                Item::Star if influx => {
+                    // InfluxQL: fields and tags, by name.
+                    let mut names: Vec<(&str, bool)> = fields
+                        .iter()
+                        .map(|f| (f.name.as_str(), true))
+                        .chain(
+                            tag_keys
+                                .iter()
+                                .filter(|k| !group_tags.contains(k))
+                                .map(|k| (k.as_str(), false)),
+                        )
+                        .collect();
+                    names.sort();
+                    for (n, is_field) in names {
+                        if is_field {
+                            let f = fields
+                                .iter()
+                                .find(|f| f.name == n)
+                                .ok_or("schema out of step")?;
+                            selected.push(f.name.clone());
+                            let i = selected.len() - 1;
+                            pending.push((
+                                OutCol::Value {
+                                    name: f.name.clone(),
+                                    index: i,
+                                    ty: f.column_type,
+                                },
+                                Some(i),
+                            ));
+                        } else {
+                            pending.push((
+                                OutCol::Tag {
+                                    name: n.to_owned(),
+                                    key: n.to_owned(),
+                                },
+                                None,
+                            ));
+                        }
+                    }
+                }
                 Item::Star => {
                     pending.push((OutCol::Time("time".into()), None));
                     for k in tag_keys.iter() {
@@ -745,6 +1237,7 @@ pub fn compile(
                         ));
                     }
                 }
+                Item::Time if influx => {}
                 Item::Time => pending.push((
                     OutCol::Time(alias.clone().unwrap_or_else(|| "time".into())),
                     None,
@@ -807,12 +1300,34 @@ pub fn compile(
             q = q.window(w);
         }
     }
+    if influx {
+        // InfluxQL always reports time first; duplicate names get _1, _2, ...
+        columns.retain(|c| !matches!(c, OutCol::Time(_)));
+        columns.insert(0, OutCol::Time("time".into()));
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        for c in &mut columns {
+            let n = c.name().to_owned();
+            let k = seen.entry(n.clone()).or_insert(0);
+            if *k > 0 {
+                let new = format!("{n}_{k}");
+                match c {
+                    OutCol::Time(x)
+                    | OutCol::Tag { name: x, .. }
+                    | OutCol::Value { name: x, .. } => *x = new,
+                }
+            }
+            *k += 1;
+        }
+    }
     Ok(Plan {
         query: q,
         columns,
         order,
         limit,
         offset,
+        table,
+        group_tags: if influx { group_tags } else { Vec::new() },
+        fixed_time,
     })
 }
 
@@ -839,9 +1354,18 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
 
-    fn schema(_: &str) -> Result<(Vec<FieldDef>, Vec<String>), String> {
-        Ok((
-            vec![
+    fn schema(_: &str) -> Result<TableInfo, String> {
+        let mut tags = BTreeMap::new();
+        tags.insert(
+            "host".to_owned(),
+            ["a", "b", "c"].iter().map(|s| (*s).to_owned()).collect(),
+        );
+        tags.insert(
+            "region".to_owned(),
+            ["eu", "us"].iter().map(|s| (*s).to_owned()).collect(),
+        );
+        Ok(TableInfo {
+            fields: vec![
                 FieldDef {
                     name: "usage".into(),
                     column_type: ColumnType::F64,
@@ -851,8 +1375,8 @@ mod tests {
                     column_type: ColumnType::I64,
                 },
             ],
-            vec!["host".into(), "region".into()],
-        ))
+            tags,
+        })
     }
 
     fn c(sql: &str) -> Result<Plan, String> {
@@ -967,5 +1491,76 @@ mod tests {
         ] {
             assert!(c(bad).is_err(), "accepted {bad:?}");
         }
+    }
+
+    fn iq(q: &str) -> Result<Plan, String> {
+        match compile_influxql(q, &schema, 1000, 1_000_000)? {
+            Statement::Select(p) => Ok(*p),
+            other => panic!("not a select: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn influxql_filters() {
+        // OR of one tag's equalities is IN.
+        let p = iq("SELECT max(usage) FROM cpu WHERE (host = 'a' OR host = 'b') AND time > now() - 1m GROUP BY time(10s)").unwrap();
+        assert_eq!(
+            p.query.filters,
+            [TagFilter::In("host".into(), vec!["a".into(), "b".into()])]
+        );
+        assert_eq!(p.query.t0, 1_000_000 - 60_000 + 1);
+        // No upper bound with GROUP BY time: up to now.
+        assert_eq!(p.query.t1, 1_000_000);
+        assert_eq!(p.fixed_time, None);
+        // A regex resolves against the tag's values: IN, or NOT IN when "" matches.
+        let p = iq("SELECT usage FROM cpu WHERE host =~ /^[ab]/").unwrap();
+        assert_eq!(
+            p.query.filters,
+            [TagFilter::In("host".into(), vec!["a".into(), "b".into()])]
+        );
+        assert_eq!(p.fixed_time, None);
+        let p = iq("SELECT mean(usage) FROM cpu WHERE host !~ /c/ GROUP BY host").unwrap();
+        assert_eq!(p.group_tags, ["host"]);
+        assert_eq!(p.fixed_time, Some(0));
+        let names: Vec<&str> = p.columns.iter().map(OutCol::name).collect();
+        assert_eq!(names, ["time", "mean"]);
+        for bad in [
+            "SELECT usage FROM cpu WHERE host = 'a' OR region = 'eu'",
+            "SELECT usage FROM cpu WHERE host = 'a' OR time > 0",
+            "SELECT mean(usage) FROM cpu GROUP BY time(1m, 10s)",
+            "SELECT mean(usage) FROM cpu GROUP BY time(1m) fill(5)",
+            "SELECT usage FROM cpu SLIMIT 1",
+            "SELECT usage FROM cpu WHERE host =~ /(/",
+        ] {
+            assert!(
+                compile_influxql(bad, &schema, 1000, 1_000_000).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn influxql_show() {
+        let s = |q: &str| compile_influxql(q, &schema, 1000, 0).unwrap();
+        assert_eq!(s("SHOW DATABASES"), Statement::ShowDatabases);
+        assert_eq!(
+            s("show measurements limit 3"),
+            Statement::ShowMeasurements(Some(3))
+        );
+        assert_eq!(
+            s("SHOW TAG KEYS FROM cpu"),
+            Statement::ShowTagKeys(Some("cpu".into()))
+        );
+        match s(r#"SHOW TAG VALUES FROM "cpu" WITH KEY =~ /^h/"#) {
+            Statement::ShowTagValues(Some(m), sel) => {
+                assert_eq!(m, "cpu");
+                assert!(sel.matches("host") && !sel.matches("region"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            split_statements("SHOW DATABASES; SELECT ';' FROM x;").len(),
+            2
+        );
     }
 }

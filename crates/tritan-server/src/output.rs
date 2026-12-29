@@ -92,9 +92,11 @@ pub fn row_order(plan: &Plan, batches: &[RecordBatch]) -> Vec<(usize, usize)> {
     rows
 }
 
-fn cell(c: &OutCol, batch: &RecordBatch, r: usize) -> Cell {
+/// Row `r`'s value of column `c`; `fixed` replaces the time (InfluxQL aggregates without
+/// `GROUP BY time` report the range start).
+pub(crate) fn cell(c: &OutCol, batch: &RecordBatch, r: usize, fixed: Option<i64>) -> Cell {
     match c {
-        OutCol::Time(_) => Cell::Time(batch.ts[r]),
+        OutCol::Time(_) => Cell::Time(fixed.unwrap_or(batch.ts[r])),
         OutCol::Tag { key, .. } => match batch.tags.iter().find(|(k, _)| k == key) {
             Some((_, v)) => Cell::V(Value::Str(v.clone())),
             None => Cell::Null,
@@ -106,9 +108,13 @@ fn cell(c: &OutCol, batch: &RecordBatch, r: usize) -> Cell {
     }
 }
 
-enum Cell {
+/// One output value.
+pub(crate) enum Cell {
+    /// A timestamp.
     Time(i64),
+    /// A value.
     V(Value),
+    /// Null.
     Null,
 }
 
@@ -199,7 +205,7 @@ pub fn write(
                     }
                     s.push_str(&keys[j]);
                     s.push(':');
-                    json_cell(&mut s, cell(c, &batches[b], r), per_second);
+                    json_cell(&mut s, cell(c, &batches[b], r, plan.fixed_time), per_second);
                 }
                 s.push('}');
                 if format == Format::Jsonl {
@@ -230,7 +236,7 @@ pub fn write(
                     if j > 0 {
                         s.push(',');
                     }
-                    csv_cell(&mut s, cell(c, &batches[b], r), per_second);
+                    csv_cell(&mut s, cell(c, &batches[b], r, plan.fixed_time), per_second);
                 }
                 s.push_str("\r\n");
                 if s.len() >= 64 << 10 {
@@ -255,7 +261,7 @@ pub fn write(
                 for (c, col) in cols.iter().zip(&mut builders) {
                     col.clear();
                     for &(b, r) in chunk {
-                        push_arrow(col, cell(c, &batches[b], r));
+                        push_arrow(col, cell(c, &batches[b], r, plan.fixed_time));
                     }
                 }
                 arrow::batch_message(&builders, out.buf());

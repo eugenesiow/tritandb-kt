@@ -14,6 +14,10 @@
 //!   body. Results stream in chunks of about 1 MB ([`output`]); a client that disconnects
 //!   cancels the query.
 //!
+//! - InfluxQL ([`influx`]) on `GET|POST /query` (InfluxDB 1.x JSON, `epoch`, several
+//!   statements, `SHOW` metadata) and, for one `SELECT`, `/api/v3/query_influxql` with the SQL
+//!   endpoint's formats.
+//!
 //! Prometheus: remote write 1.0 and 2.0 on `POST /api/v1/write`, and the query API
 //! (`/api/v1/query`, `query_range`, `series`, `labels`, `label/<name>/values`) over a PromQL
 //! subset; see [`prom`].
@@ -26,6 +30,7 @@
 
 pub mod arrow;
 pub mod http;
+pub mod influx;
 pub mod ingest;
 pub mod json;
 pub mod lp;
@@ -209,7 +214,17 @@ enum Handled {
 
 fn route(req: &Request, st: &State, conn: &mut Conn, keep: bool) -> Handled {
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET" | "POST", "/api/v1/sql" | "/api/v3/query_sql") => sql_query(req, st, conn, keep),
+        ("GET" | "POST", "/api/v1/sql" | "/api/v3/query_sql" | "/api/v3/query_influxql") => {
+            sql_query(req, st, conn, keep)
+        }
+        ("GET" | "POST", "/query") => {
+            let polls = std::cell::Cell::new(0u32);
+            let cancel = || {
+                polls.set(polls.get().wrapping_add(1));
+                polls.get() % 16 == 0 && conn.peer_closed()
+            };
+            Handled::Whole(influx::query_v1(req, st, &cancel))
+        }
         (_, p) if p.starts_with("/api/v1/") => {
             let polls = std::cell::Cell::new(0u32);
             let cancel = || {
@@ -382,6 +397,25 @@ fn write_lp(req: &Request, st: &State, api: Api) -> Response {
     }
 }
 
+/// A table's fields and its series' tag keys and values.
+pub(crate) fn table_info(db: &Db, name: &str) -> Result<sql::TableInfo, String> {
+    let def = db
+        .table(name)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no table {name:?}"))?;
+    let mut tags: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for (_, t) in db.series_list(name, &[]).map_err(|e| e.to_string())? {
+        for (k, v) in t {
+            tags.entry(k).or_default().insert(v);
+        }
+    }
+    Ok(sql::TableInfo {
+        fields: def.fields,
+        tags,
+    })
+}
+
 fn query_error(st: &State, status: u16, msg: &str) -> Handled {
     st.metrics.inc(&st.metrics.query_errors);
     Handled::Whole(Response::json(
@@ -437,22 +471,17 @@ fn sql_query(req: &Request, st: &State, conn: &mut Conn, keep: bool) -> Handled 
     let ps = st.precision.per_second();
     let now = convert_ts(now_ns(), 1_000_000_000, ps).unwrap_or(0);
     let db = &st.db;
-    let table_of = |name: &str| -> Result<(Vec<tritan::FieldDef>, Vec<String>), String> {
-        let def = db
-            .table(name)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("no table {name:?}"))?;
-        let mut keys: Vec<String> = db
-            .series_list(name, &[])
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .flat_map(|(_, tags)| tags.into_iter().map(|(k, _)| k))
-            .collect();
-        keys.sort();
-        keys.dedup();
-        Ok((def.fields, keys))
+    let table_of = |name: &str| table_info(db, name);
+    let compiled = if req.path == "/api/v3/query_influxql" {
+        match sql::compile_influxql(&q, &table_of, ps, now) {
+            Ok(sql::Statement::Select(p)) => Ok(*p),
+            Ok(_) => Err("only SELECT is served here; use /query for SHOW".to_owned()),
+            Err(e) => Err(e),
+        }
+    } else {
+        sql::compile(&q, &table_of, ps, now)
     };
-    let plan = match sql::compile(&q, &table_of, ps, now) {
+    let plan = match compiled {
         Ok(p) => p,
         Err(e) => return query_error(st, 400, &e),
     };
