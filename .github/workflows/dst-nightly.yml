@@ -1,0 +1,43 @@
+name: dst-nightly
+
+# Long deterministic simulation: fresh seeds every night, in parallel shards. Each shard
+# simulates for `hours` (default 5.5, under GitHub's 6 h job limit), so the default run covers
+# about 22 hours of simulation. A failure prints its seed; reproduce it locally with
+#   TRITAN_DST_SEED=<seed> TRITAN_DST_SEEDS=1 cargo test --release -p tritan-storage --test dst
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: Simulation hours per shard
+        default: "5.5"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  dst:
+    name: dst shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      - run: cargo test --release -p tritan-storage --test dst --no-run
+      - name: simulate
+        run: |
+          # Seeds no earlier run used: day number and shard pick a disjoint 2^32-seed range.
+          day=$(( $(date -u +%s) / 86400 ))
+          export TRITAN_DST_SEED=$(( (day * 4 + ${{ matrix.shard }}) << 32 ))
+          export TRITAN_DST_SECONDS=$(awk "BEGIN { print int(${HOURS:-5.5} * 3600) }")
+          export TRITAN_DST_SEEDS=4294967296
+          echo "seeds from $TRITAN_DST_SEED for $TRITAN_DST_SECONDS s"
+          cargo test --release -p tritan-storage --test dst -- --nocapture
+        env:
+          HOURS: ${{ inputs.hours }}

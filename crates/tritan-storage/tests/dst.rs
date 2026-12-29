@@ -11,6 +11,7 @@
 //! and between crashes every scan must match the model.
 //!
 //! Seeds: `TRITAN_DST_SEEDS` (default 300), starting at `TRITAN_DST_SEED` (default 0).
+//! With `TRITAN_DST_SECONDS` it also stops starting new seeds after that long (nightly runs).
 //! A failure prints the seed; rerun it alone with `TRITAN_DST_SEED=<seed> TRITAN_DST_SEEDS=1`.
 
 #![allow(clippy::unwrap_used, clippy::panic, missing_docs)]
@@ -534,13 +535,20 @@ fn simulation() {
     };
     let first = env("TRITAN_DST_SEED", 0);
     let n = env("TRITAN_DST_SEEDS", 300);
-    let mut crashes = 0;
-    for seed in first..first + n {
+    // Wall time only decides when to stop starting seeds; each seed itself stays deterministic.
+    let budget = std::time::Duration::from_secs(env("TRITAN_DST_SECONDS", u64::MAX / 4));
+    let start = std::time::Instant::now();
+    let (mut ran, mut crashes) = (0u64, 0);
+    for seed in first..first.saturating_add(n) {
+        if start.elapsed() >= budget {
+            break;
+        }
         let mut sim = Sim::new(seed);
         let steps = 100 + sim.rng.below(300) as usize;
         sim.run(steps);
         crashes += sim.crashes;
+        ran += 1;
     }
-    assert!(n == 0 || crashes > 0);
-    println!("{n} seeds, {crashes} crashes");
+    assert!(ran == 0 || crashes > 0);
+    println!("{ran} seeds from {first}, {crashes} crashes");
 }

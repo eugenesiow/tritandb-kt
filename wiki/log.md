@@ -86,3 +86,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2026-12-29] build | Compact WAL write records
 - Rows now use delta varints for series and timestamps, varint integers, and exact short-decimal floats. WAL 72 → 21.8 B/point; unsynced ingest 5.3 → 9.4 M points/s. Tests cover edge floats (-0.0, NaN payloads, ±∞, 2^53 + 1), varint overflow and damaged records. DST passed 10k seeds. [[rebuild-plan]] M3 follow-ups are updated.
+
+## [2026-12-29] build | Nightly DST workflow
+- 4 shards × 5.5 h on fresh, disjoint seed ranges each night (`dst-nightly.yml`). `TRITAN_DST_SECONDS` bounds the run by wall time; every seed stays reproducible on its own.
