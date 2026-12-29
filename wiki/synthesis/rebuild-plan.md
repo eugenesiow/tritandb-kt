@@ -186,6 +186,7 @@ Each milestone can be released on its own and ends with a **gate**. Scope stays 
       | Whole-hour aggregate | 12 µs | 31 µs |
 
       Gate: < 10 ms. **x86 numbers pending.**
+    - **First benchmark sanity check (owner's choice: the smallest leading TSDB):** VictoriaMetrics single-node, on the same 1.8M-point line-protocol file. TritanDB is 35% smaller on disk (6.4 vs 9.9 B/point) and ingests about 3× faster embedded (1.8M vs 0.6M points/s over HTTP), with identical sanity aggregates. Query latency waits for M5's HTTP server. Details in [[victoriametrics]]; the harness is in `bench/`.
     - **Publishing to crates.io is pending the owner's go-ahead.** The `tritan` crate has package metadata. Publishing also needs the internal crates published, or vendored.
 
 ### M5: Server (`tritan-server`), **v0.2**

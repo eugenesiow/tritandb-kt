@@ -3,7 +3,7 @@ title: VictoriaMetrics
 type: system
 tags: [storage-engine, lsm, mergetree, mergeset, compression, low-memory, metrics]
 sources: [https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/, https://victoriametrics.com/blog/vmstorage-retention-merging-deduplication/, https://blog.elest.io/inside-victoriametrics-why-it-needs-less-ram-than-prometheus/]
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 
 # VictoriaMetrics
@@ -41,6 +41,28 @@ No checksums on data blocks. Corruption makes the process panic, with no repair.
 
 ## Query interface
 Prometheus query API (drop-in for Grafana). Bulk export: `/api/v1/export` JSON lines (one series per line with `values[]` and `timestamps[]`), `/export/csv`, and `/export/native` ("the most efficient format for data export"). See [[prometheus-query-api]], [[query-wire-formats]].
+
+## Our measurement: sanity check against TritanDB (2026-12-29)
+*Our measurement*, not a vendor benchmark. Setup:
+- **Machine:** Apple M-series laptop, NVMe.
+- **Version:** VictoriaMetrics v1.159.0 single-node (darwin-arm64 release, SHA-256 checked).
+- **Data:** the same line-protocol file for both, from `bench/gen_line_protocol.py`: 500 devices × 3,600 s × 6 float fields with 1–2 decimals, so 1.8M points and 10.8M values.
+- **Harness:** `bench/victoriametrics.sh`.
+- **TritanDB:** the embedded API through `crates/tritan/examples/line_protocol.rs`, using `SyncMode::Interval(1 s)`. VictoriaMetrics has no WAL and buffers about 1 s in memory, so this is the closest durability match.
+
+| | VictoriaMetrics | TritanDB (embedded) |
+|---|---|---|
+| Ingest | 0.62M points/s (4 HTTP clients; 8 clients: 0.53M) | 1.7–1.9M points/s (one writer, parsing included) |
+| Disk after flush and merge, or checkpoint | 17.8 MB, 9.9 B/point, 1.65 B/value | 11.6 MB, 6.4 B/point, 1.07 B/value (**35% smaller**) |
+| Memory | 430 MB RSS after ingest | 80 MB peak RSS (process total) |
+| Binary | 26 MB server | 0.77 MB (the example binary, engine linked in) |
+| Sanity: `dev-00042` count and sum over the hour | 3600, 65528.69999999999 | 3600, 65528.69999999999 (identical) |
+| 1 h of 1-min averages, one device | 0 ms server-side; 1.9 ms HTTP round trip | 0.18 ms in-process |
+
+Caveats:
+- VictoriaMetrics pays for HTTP and parsing on ingest and queries, so the query numbers are not comparable until TritanDB's M5 server can be measured over HTTP too.
+- Disk size is the fairest comparison. Part of TritanDB's lead comes from storing one shared timestamp column per wide row, where VictoriaMetrics stores six single-value series (one per field), each with its own timestamps.
+- Both used defaults. VictoriaMetrics' in-memory caches explain much of its RSS, and it can be tuned down.
 
 ## Relevance to a lightweight TSDB
 - **Adopt:** separate timestamp and value streams; blocks of one series, sorted by series then time; atomic part publish via fsync + manifest rename; keep only a tiny metaindex in RAM; monthly or daily partition directories; **zstd over already-delta-encoded blocks** (see [[chimp-compression]], [[alp-compression]] for float codecs).
