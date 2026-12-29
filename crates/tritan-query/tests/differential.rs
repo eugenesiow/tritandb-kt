@@ -661,3 +661,74 @@ fn aligned_aggregates_read_no_block() {
         Some(Value::F64(299.5))
     );
 }
+
+/// The paper's aggregation workload on default options: blocks never span an hour, so hourly
+/// (and coarser, hour-aligned) resampling is answered from summaries alone, and an aggregate over
+/// an arbitrary range decodes only its two edge blocks per series.
+#[test]
+fn paper_aggregations_use_summaries() {
+    let io = SimIo::new(2);
+    let mut db = Db::open(
+        io.clone(),
+        SimClock::new(T0 + 3 * 86_400_000),
+        "db",
+        Options::default(),
+    )
+    .unwrap();
+    db.create_table("m", &FIELDS).unwrap();
+    let ids: Vec<u64> = (0..4)
+        .map(|h| db.series("m", &[("host", &format!("h{h}"))]).unwrap())
+        .collect();
+    let mut rng = Rng::new(5);
+    let mut b = Batch::new();
+    for i in 0..2 * 8640 {
+        for &s in &ids {
+            let ts = T0 + i * 10_000 + rng.below(5000) as i64; // jittered, unevenly spaced
+            b.push(
+                s,
+                ts,
+                &[
+                    Some(Value::F64(rng.below(400) as f64 / 10.0)),
+                    Some(Value::I64(i)),
+                    None,
+                    None,
+                ],
+            );
+        }
+        if b.len() >= 5000 {
+            db.write(&b).unwrap();
+            b.clear();
+        }
+    }
+    db.write(&b).unwrap();
+    db.checkpoint().unwrap();
+    let reads = |q: &Query| {
+        let before = io.stats().ops;
+        let out = execute(&db, q).unwrap().collect();
+        assert!(!out.is_empty());
+        io.stats().ops - before
+    };
+    let aggs = [
+        Agg::avg("f"),
+        Agg::min("f"),
+        Agg::max("i"),
+        Agg::count("f"),
+        Agg::time_weighted_avg("f"),
+    ];
+    for width in [3_600, 6 * 3_600, 86_400] {
+        let q = Query::table("m")
+            .time(T0..T0 + 2 * 86_400_000)
+            .bucket(Duration::from_secs(width), aggs.clone());
+        assert_eq!(reads(&q), 0, "{width} s buckets: summaries only");
+    }
+    let whole_days = Query::table("m")
+        .time(T0..T0 + 2 * 86_400_000)
+        .aggregate(aggs.clone());
+    assert_eq!(reads(&whole_days), 0);
+    // An arbitrary range: only the first and last hour's blocks are read, per series.
+    let odd = Query::table("m")
+        .time(T0 + 1_234_567..T0 + 86_400_000 + 7_654_321)
+        .aggregate(aggs.clone());
+    let edge = reads(&odd);
+    assert!(edge > 0 && edge <= 2 * ids.len() as u64, "{edge} reads");
+}
