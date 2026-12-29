@@ -83,3 +83,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 ## [2026-12-29] build | Compressed head buffers
 - Unsealed buffers now encode every `head_chunk_rows` rows (default 1024) into a chunk with the sealed-block codecs. Head memory drops from 62 to 24 B/point at no throughput cost, or to 12 B/point with 256-row chunks at about 35% slower ingest. [[rebuild-plan]] M3 follow-ups are updated.
 - ALP exponent search now uses top-5 selection with early exit, and still picks the same exponents (a test checks this). Unsynced ingest: 4.3 → 5.3 M points/s. Recovery: 0.15 → 0.10 s for 72 MB. DST passed 10k seeds.
+
+## [2026-12-29] build | Compact WAL write records
+- Rows now use delta varints for series and timestamps, varint integers, and exact short-decimal floats. WAL 72 → 21.8 B/point; unsynced ingest 5.3 → 9.4 M points/s. Tests cover edge floats (-0.0, NaN payloads, ±∞, 2^53 + 1), varint overflow and damaged records. DST passed 10k seeds. [[rebuild-plan]] M3 follow-ups are updated.
