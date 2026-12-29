@@ -41,7 +41,7 @@ pub mod sql;
 pub mod timefmt;
 
 use http::{Conn, ReadError, Request, Response};
-use ingest::{Ingest, WriteError, WritePoint};
+use ingest::{Ingest, Points, WriteError};
 use metrics::Metrics;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
@@ -351,17 +351,10 @@ fn write_lp(req: &Request, st: &State, api: Api) -> Response {
     let Some(per_second) = precision_per_second(api, p) else {
         return write_error(api, 400, &format!("bad precision {:?}", p.unwrap_or("")));
     };
-    let points = match lp::parse(&req.body) {
-        Ok(p) => p,
-        Err(e) => {
-            st.metrics.inc(&st.metrics.ingest_rejected_invalid);
-            return write_error(api, 400, &e.to_string());
-        }
-    };
     let db_ps = st.precision.per_second();
     let now = convert_ts(now_ns(), 1_000_000_000, db_ps).unwrap_or(0);
-    let mut out = Vec::with_capacity(points.len());
-    for (i, p) in points.into_iter().enumerate() {
+    let mut out = Points::new();
+    let parsed = lp::parse_each(&req.body, |p| {
         let ts = match p.ts {
             None => now,
             Some(t) => {
@@ -370,24 +363,20 @@ fn write_lp(req: &Request, st: &State, api: Api) -> Response {
                 } else {
                     per_second
                 };
-                match convert_ts(t, ps, db_ps) {
-                    Some(t) => t,
-                    None => {
-                        return write_error(
-                            api,
-                            400,
-                            &format!("point {}: timestamp out of range", i + 1),
-                        );
-                    }
-                }
+                convert_ts(t, ps, db_ps).ok_or("timestamp out of range")?
             }
         };
-        out.push(WritePoint {
-            table: p.measurement,
-            tags: p.tags,
+        out.push(
+            &p.measurement,
+            p.tags.iter().map(|(k, v)| (k.as_ref(), v.as_ref())),
             ts,
-            fields: p.fields,
-        });
+            p.fields.iter().map(|(k, v)| (k.as_ref(), v.clone())),
+        );
+        Ok(())
+    });
+    if let Err(e) = parsed {
+        st.metrics.inc(&st.metrics.ingest_rejected_invalid);
+        return write_error(api, 400, &e.to_string());
     }
     match st.ingest.write(out) {
         Ok(()) => Response::empty(204),

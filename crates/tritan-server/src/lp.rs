@@ -10,6 +10,8 @@
 //! escaping `"` and `\`). The timestamp is optional (the server's clock is used); lines starting
 //! with `#` and empty lines are skipped. A repeated field keeps its last value.
 
+use std::borrow::Cow;
+
 /// A field value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldValue {
@@ -25,15 +27,15 @@ pub enum FieldValue {
     Str(String),
 }
 
-/// One parsed line.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Point {
+/// One parsed line. Names borrow from the body unless they held escapes.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Point<'a> {
     /// Measurement (table).
-    pub measurement: String,
+    pub measurement: Cow<'a, str>,
     /// Tags as written.
-    pub tags: Vec<(String, String)>,
+    pub tags: Vec<(Cow<'a, str>, Cow<'a, str>)>,
     /// Fields, each name once (the last value wins).
-    pub fields: Vec<(String, FieldValue)>,
+    pub fields: Vec<(Cow<'a, str>, FieldValue)>,
     /// Timestamp in the request's precision, if given.
     pub ts: Option<i64>,
 }
@@ -53,8 +55,22 @@ impl std::fmt::Display for ParseError {
     }
 }
 
-/// Parses a request body. Fails on the first bad line (nothing is written for the request).
-pub fn parse(body: &[u8]) -> Result<Vec<Point>, ParseError> {
+/// Parses a request body into points. Fails on the first bad line.
+pub fn parse(body: &[u8]) -> Result<Vec<Point<'_>>, ParseError> {
+    let mut out = Vec::new();
+    parse_each(body, |p| {
+        out.push(p.clone());
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Parses a request body, handing each point to `f` (one buffer, reused for every line).
+/// Stops at the first bad line, or the first error from `f`, reported at that line.
+pub fn parse_each<'a>(
+    body: &'a [u8],
+    mut f: impl FnMut(&Point<'a>) -> Result<(), String>,
+) -> Result<(), ParseError> {
     let text = std::str::from_utf8(body).map_err(|e| {
         let line = 1 + body[..e.valid_up_to()]
             .iter()
@@ -65,21 +81,23 @@ pub fn parse(body: &[u8]) -> Result<Vec<Point>, ParseError> {
             msg: "not UTF-8".into(),
         }
     })?;
-    let mut out = Vec::new();
+    let mut p = Point::default();
     for (i, line) in text.split('\n').enumerate() {
         let line = line.strip_suffix('\r').unwrap_or(line);
         let trimmed = line.trim_start();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        out.push(parse_line(trimmed).map_err(|msg| ParseError { line: i + 1, msg })?);
+        parse_line(trimmed, &mut p)
+            .and_then(|()| f(&p))
+            .map_err(|msg| ParseError { line: i + 1, msg })?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Splits off a token ending at an unescaped byte in `stops` (or the end); returns it unescaped
 /// (`\` before any of `escapes` drops; other backslashes stay) and the rest from the stop byte.
-fn token<'a>(s: &'a str, stops: &[u8], escapes: &[u8]) -> (String, &'a str) {
+fn token<'a>(s: &'a str, stops: &[u8], escapes: &[u8]) -> (Cow<'a, str>, &'a str) {
     let b = s.as_bytes();
     let mut i = 0;
     let mut escaped = false;
@@ -110,19 +128,22 @@ fn token<'a>(s: &'a str, stops: &[u8], escapes: &[u8]) -> (String, &'a str) {
             }
             out.push(c);
         }
-        out
+        Cow::Owned(out)
     } else {
-        raw.to_owned()
+        Cow::Borrowed(raw)
     };
     (tok, &s[i..])
 }
 
-fn parse_line(line: &str) -> Result<Point, String> {
+/// Parses one line into `p`, reusing its buffers.
+fn parse_line<'a>(line: &'a str, p: &mut Point<'a>) -> Result<(), String> {
     let (measurement, mut rest) = token(line, b", ", b", \\");
     if measurement.is_empty() {
         return Err("missing measurement".into());
     }
-    let mut tags = Vec::new();
+    p.measurement = measurement;
+    let tags = &mut p.tags;
+    tags.clear();
     while let Some(r) = rest.strip_prefix(',') {
         let (k, r) = token(r, b"=, ", b",= \\");
         let r = r
@@ -139,7 +160,8 @@ fn parse_line(line: &str) -> Result<Point, String> {
         .strip_prefix(' ')
         .ok_or("missing fields")?
         .trim_start_matches(' ');
-    let mut fields: Vec<(String, FieldValue)> = Vec::new();
+    let fields = &mut p.fields;
+    fields.clear();
     loop {
         let (k, r) = token(rest, b"=, ", b",= \\");
         let r = r
@@ -162,7 +184,7 @@ fn parse_line(line: &str) -> Result<Point, String> {
         }
     }
     let rest = rest.trim_matches(' ');
-    let ts = if rest.is_empty() {
+    p.ts = if rest.is_empty() {
         None
     } else {
         Some(
@@ -170,12 +192,7 @@ fn parse_line(line: &str) -> Result<Point, String> {
                 .map_err(|_| format!("bad timestamp {rest:?}"))?,
         )
     };
-    Ok(Point {
-        measurement,
-        tags,
-        fields,
-        ts,
-    })
+    Ok(())
 }
 
 fn field_value(s: &str) -> Result<(FieldValue, &str), String> {
@@ -233,7 +250,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    fn one(s: &str) -> Point {
+    fn one(s: &str) -> Point<'_> {
         let mut v = parse(s.as_bytes()).unwrap();
         assert_eq!(v.len(), 1);
         v.remove(0)

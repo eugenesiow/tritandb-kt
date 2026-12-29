@@ -16,7 +16,7 @@ pub mod parse;
 pub mod remote;
 
 use crate::http::{Request, Response};
-use crate::ingest::{WriteError, WritePoint};
+use crate::ingest::{Points, WriteError};
 use crate::lp::FieldValue;
 use crate::timefmt::{parse_duration, parse_rfc3339};
 use crate::{State, json_str};
@@ -140,7 +140,7 @@ fn remote_write(req: &Request, st: &State) -> Response {
         }
     };
     let ps = st.precision.per_second();
-    let mut points = Vec::new();
+    let mut points = Points::new();
     for s in series {
         let mut name = None;
         let mut tags = Vec::with_capacity(s.labels.len());
@@ -159,12 +159,12 @@ fn remote_write(req: &Request, st: &State) -> Response {
             let Some(ts) = crate::convert_ts(t, 1000, ps) else {
                 return Response::text(400, "timestamp out of range\n");
             };
-            points.push(WritePoint {
-                table: table.clone(),
-                tags: tags.clone(),
+            points.push(
+                &table,
+                tags.iter().map(|(k, v)| (k.as_str(), v.as_str())),
                 ts,
-                fields: vec![("value".into(), FieldValue::F64(v))],
-            });
+                [("value", FieldValue::F64(v))],
+            );
         }
     }
     let n = points.len();

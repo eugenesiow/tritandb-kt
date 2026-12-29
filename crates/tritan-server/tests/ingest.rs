@@ -108,6 +108,37 @@ fn schema_on_write() {
     assert_eq!(count(&ts, "m", "f"), 2);
 }
 
+fn sum(ts: &TestServer, table: &str, field: &str) -> f64 {
+    let q = Query::table(table)
+        .aggregate([Agg::sum(field)])
+        .group_by(GroupBy::All);
+    let b = ts.db.query(&q).unwrap().collect();
+    match b[0].column(&format!("sum({field})")).unwrap().get(0) {
+        Some(Value::F64(x)) => x,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn several_tables_in_one_request() {
+    let ts = TestServer::new();
+    // The same field names sit at different positions in each table, and table x gains a
+    // field part-way through the request.
+    let body = b"x a=1,b=10 1000000
+y b=100,a=1000 1000000
+x b=20,a=2,c=5 2000000
+y a=3000 2000000
+x,t=q b=30 3000000
+";
+    let r = ts.req("POST", "/write", &[], body);
+    assert_eq!(r.status, 204, "{}", r.text());
+    assert_eq!(sum(&ts, "x", "a"), 3.0);
+    assert_eq!(sum(&ts, "x", "b"), 60.0);
+    assert_eq!(sum(&ts, "x", "c"), 5.0);
+    assert_eq!(sum(&ts, "y", "a"), 4000.0);
+    assert_eq!(sum(&ts, "y", "b"), 100.0);
+}
+
 #[test]
 fn requests_are_atomic() {
     let ts = TestServer::new();

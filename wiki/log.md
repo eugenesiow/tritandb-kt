@@ -115,3 +115,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2026-12-29] decision | Bindings API decisions
 - Owner's decisions on [[language-bindings-api]]: package name `tritandb` on PyPI and npm (import `tritan`); results stay valid after `close()`; the DB-API 2.0 module and Node synchronous calls are deferred to the next bindings version. To keep DB-API cheap later, v1 gains PEP 249 parent classes for its errors and bound SQL parameters (also an M5 server item).
+
+## [2026-12-29] build | Server ingest memory
+- Each write request is now one compact batch: names and tag values are interned per request and points refer to them by id. The line-protocol parser borrows from the body. Peak RSS for the 1.8M-point HTTP load: 168 → 113–117 MB with an fsync per commit, 152 → 100 MB with 1 s sync. Unsynced ingest is about 10% faster. Shrinking each batch before queueing was tried and made it worse (about 270 MB, allocator fragmentation), so it was dropped. The release binary is 1.3 MB, not the 768 KB logged before the query surfaces were added. [[rebuild-plan]] is updated.
