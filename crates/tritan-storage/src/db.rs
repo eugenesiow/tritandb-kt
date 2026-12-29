@@ -813,8 +813,9 @@ impl<I: Io, C: Clock> Db<I, C> {
         }
     }
 
-    /// Every point of `series` with `t0 <= ts <= t1`, sorted by timestamp. Points with equal
-    /// timestamps are all kept (writes append; they do not overwrite).
+    /// Every point of `series` with `t0 <= ts <= t1`, sorted by timestamp, one per timestamp.
+    /// Writes to an existing timestamp merge field by field: the last non-null value written
+    /// wins (a null does not erase).
     pub fn scan(&self, series: SeriesId, t0: i64, t1: i64) -> Result<Vec<Row>> {
         self.check()?;
         let n_fields = self
@@ -823,7 +824,11 @@ impl<I: Io, C: Clock> Db<I, C> {
             .ok_or_else(|| Error::Invalid(format!("no series {series}")))?
             .len();
         let mut rows = Vec::new();
-        for e in self.index.query(series, t0, t1) {
+        // Oldest first, so the stable sort below keeps equal timestamps in write order: file ids
+        // only grow, a segment appends, and the head is newer than every sealed block.
+        let mut entries: Vec<_> = self.index.query(series, t0, t1).collect();
+        entries.sort_by_key(|e| (e.file_id, e.offset));
+        for e in entries {
             let (_, reader) = self
                 .readers
                 .get(&e.file_id)
@@ -835,8 +840,27 @@ impl<I: Io, C: Clock> Db<I, C> {
         }
         self.head.scan(series, t0, t1, &mut rows)?;
         rows.sort_by_key(|r| r.ts);
-        Ok(rows)
+        Ok(merge_equal_timestamps(rows))
     }
+}
+
+/// Merges runs of equal timestamps in `rows` (sorted, oldest write first): per field, the last
+/// non-null value wins.
+fn merge_equal_timestamps(rows: Vec<Row>) -> Vec<Row> {
+    let mut out: Vec<Row> = Vec::with_capacity(rows.len());
+    for row in rows {
+        match out.last_mut() {
+            Some(last) if last.ts == row.ts => {
+                for (old, new) in last.values.iter_mut().zip(row.values) {
+                    if new.is_some() {
+                        *old = new;
+                    }
+                }
+            }
+            _ => out.push(row),
+        }
+    }
+    out
 }
 
 /// Appends the rows of `block` within `[t0, t1]` to `out`.

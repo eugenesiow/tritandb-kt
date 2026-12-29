@@ -54,6 +54,7 @@ fn expect(ts: &[i64]) -> Vec<Row> {
         })
         .collect();
     v.sort_by_key(|r| r.ts);
+    v.dedup_by_key(|r| r.ts); // a rewrite of the same values leaves one row
     v
 }
 
@@ -126,7 +127,7 @@ fn late_data_and_partitions() {
     let mut batch = Batch::new();
     for i in 0..300 {
         ts.push(T0 + i * 60_000);
-        // A straggler from two days ago every 10 points, and duplicates.
+        // A straggler from two days ago every 10 points, and rewrites of a timestamp.
         if i % 10 == 0 {
             ts.push(T0 - 2 * DAY + i);
             ts.push(T0 + i * 60_000);
@@ -137,7 +138,7 @@ fn late_data_and_partitions() {
     }
     db.write(&batch).unwrap();
     let got = db.scan(a, i64::MIN, i64::MAX).unwrap();
-    assert_eq!(got.len(), ts.len(), "duplicates are kept");
+    assert_eq!(got.len(), ts.len() - 30, "rewrites merge");
     assert_eq!(got, expect(&ts));
     db.checkpoint().unwrap();
     assert_eq!(db.scan(a, i64::MIN, i64::MAX).unwrap(), expect(&ts));
@@ -158,6 +159,67 @@ fn late_data_and_partitions() {
     drop(db);
     let db = open(&io, &clock, opts);
     assert_eq!(db.scan(a, i64::MIN, i64::MAX).unwrap(), expect(&kept));
+}
+
+#[test]
+fn last_write_wins_per_field() {
+    let (io, clock) = (SimIo::new(7), SimClock::new(T0));
+    let opts = Options {
+        block_rows: 4,
+        head_chunk_rows: 2,
+        ..Options::default()
+    };
+    let mut db = open(&io, &clock, opts);
+    let (a, _) = weather(&mut db);
+    let f = |x: f64| Some(Value::F64(x));
+    let i = |x: i64| Some(Value::I64(x));
+    let at = |db: &SimDb, t: i64| {
+        let rows = db.scan(a, t, t).unwrap();
+        assert_eq!(rows.len(), 1, "one row per timestamp");
+        rows.into_iter().next().unwrap().values
+    };
+    let mut b = Batch::new();
+    // Within one batch: the later value wins, and a null does not erase.
+    b.push(a, T0, &[f(1.0), i(1), None, None]);
+    b.push(a, T0, &[f(2.0), None, Some(Value::Bool(true)), None]);
+    db.write(&b).unwrap();
+    assert_eq!(
+        at(&db, T0),
+        vec![f(2.0), i(1), Some(Value::Bool(true)), None]
+    );
+
+    // Fill and seal blocks (block_rows 4), then rewrite T0 from the head over sealed data.
+    for k in 1..12 {
+        b.clear();
+        b.push(a, T0 + k, &[f(k as f64), i(k), None, None]);
+        db.write(&b).unwrap();
+    }
+    assert!(db.stats().segment_bytes_written > 0, "blocks were sealed");
+    b.clear();
+    b.push(a, T0, &[None, i(9), None, Some(Value::Str("x".into()))]);
+    b.push(a, T0 + 5, &[f(50.0), None, None, None]);
+    db.write(&b).unwrap();
+    let want = vec![
+        f(2.0),
+        i(9),
+        Some(Value::Bool(true)),
+        Some(Value::Str("x".into())),
+    ];
+    assert_eq!(at(&db, T0), want);
+    assert_eq!(at(&db, T0 + 5), vec![f(50.0), i(5), None, None]);
+
+    // Rewrites sealed into later blocks, through a checkpoint, a reopen and WAL replay.
+    db.checkpoint().unwrap();
+    b.clear();
+    b.push(a, T0 + 5, &[None, i(55), None, None]);
+    db.write(&b).unwrap();
+    drop(db);
+    let mut db = open(&io, &clock, opts);
+    assert_eq!(at(&db, T0), want);
+    assert_eq!(at(&db, T0 + 5), vec![f(50.0), i(55), None, None]);
+    db.checkpoint().unwrap();
+    assert_eq!(at(&db, T0 + 5), vec![f(50.0), i(55), None, None]);
+    assert_eq!(db.scan(a, i64::MIN, i64::MAX).unwrap().len(), 12);
 }
 
 fn io_list(io: &SimIo, dir: &str) -> Vec<String> {

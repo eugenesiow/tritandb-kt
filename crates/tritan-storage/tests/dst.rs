@@ -85,38 +85,51 @@ impl Model {
         if let Some(day) = extra_drop {
             drops.push((upto, day));
         }
-        let apply_drop = |st: &mut State, day: i64| {
-            for pts in st.points.values_mut() {
-                pts.retain(|k| {
-                    i64::from_be_bytes(k[..8].try_into().unwrap()).div_euclid(DAY) >= day
-                });
+        // Per series: timestamp -> merged values (last write wins per field; null keeps).
+        let mut live: BTreeMap<u64, BTreeMap<i64, Vec<Option<Value>>>> = BTreeMap::new();
+        let apply_drop = |live: &mut BTreeMap<u64, BTreeMap<i64, Vec<Option<Value>>>>, day: i64| {
+            for pts in live.values_mut() {
+                pts.retain(|ts, _| ts.div_euclid(DAY) >= day);
             }
         };
         let mut di = 0;
         drops.sort_by_key(|d| d.0);
         for (&lsn, op) in self.ops.range(..=upto) {
             while di < drops.len() && drops[di].0 < lsn {
-                apply_drop(&mut st, drops[di].1);
+                apply_drop(&mut live, drops[di].1);
                 di += 1;
             }
             match op {
                 Op::Table => st.tables += 1,
                 Op::Series => {
-                    st.points.insert(st.series, Vec::new());
+                    live.insert(st.series, BTreeMap::new());
                     st.series += 1;
                 }
                 Op::Write(rows) => {
-                    for (s, p) in rows {
-                        st.points.get_mut(s).unwrap().push(key(p));
+                    for (s, (ts, values)) in rows {
+                        let pts = live.get_mut(s).unwrap();
+                        match pts.get_mut(ts) {
+                            Some(old) => {
+                                for (o, n) in old.iter_mut().zip(values) {
+                                    if n.is_some() {
+                                        *o = n.clone();
+                                    }
+                                }
+                            }
+                            None => {
+                                pts.insert(*ts, values.clone());
+                            }
+                        }
                     }
                 }
             }
         }
         for d in &drops[di..] {
-            apply_drop(&mut st, d.1);
+            apply_drop(&mut live, d.1);
         }
-        for pts in st.points.values_mut() {
-            pts.sort();
+        for (s, pts) in live {
+            let keys = pts.into_iter().map(|p| key(&p)).collect();
+            st.points.insert(s, keys);
         }
         st
     }
@@ -132,8 +145,8 @@ fn db_state(db: &SimDb) -> Result<State, Error> {
             .into_iter()
             .map(|r| key(&(r.ts, r.values)))
             .collect();
-        let sorted = pts.windows(2).all(|w| w[0][..8] <= w[1][..8]);
-        assert!(sorted, "scan is not in timestamp order");
+        let sorted = pts.windows(2).all(|w| w[0][..8] < w[1][..8]);
+        assert!(sorted, "scan is not one row per timestamp in order");
         pts.sort();
         points.insert(s, pts);
     }
@@ -161,6 +174,8 @@ struct Sim {
     crashes: u32,
     /// Injected-fault count when the current operation started.
     mark: u64,
+    /// Recently written (series, timestamp) pairs, for rewrites.
+    written: Vec<(u64, i64)>,
 }
 
 const TYPES: [ColumnType; 4] = [
@@ -211,6 +226,7 @@ impl Sim {
             clock_ts: T0,
             crashes: 0,
             mark: 0,
+            written: Vec::new(),
         }
     }
 
@@ -443,8 +459,23 @@ impl Sim {
                     let mut rows = Vec::new();
                     let bad = self.rng.chance(0.03);
                     for _ in 0..1 + self.rng.below(24) {
-                        let s = self.rng.below(stats.series);
-                        let ts = self.ts();
+                        // Some rows rewrite an earlier point (maybe sealed long ago).
+                        let (s, ts) = match self.written.len() {
+                            // (A crash may have lost the series since: then pick afresh.)
+                            n if n > 0 && self.rng.chance(0.2) => {
+                                match self.written[self.rng.below(n as u64) as usize] {
+                                    (s, ts) if s < stats.series => (s, ts),
+                                    _ => (self.rng.below(stats.series), self.ts()),
+                                }
+                            }
+                            _ => (self.rng.below(stats.series), self.ts()),
+                        };
+                        if self.written.len() < 256 {
+                            self.written.push((s, ts));
+                        } else {
+                            let i = self.rng.below(256) as usize;
+                            self.written[i] = (s, ts);
+                        }
                         let mut v = self.values(&db, s);
                         if bad {
                             v.push(None); // wrong arity: the whole batch is refused

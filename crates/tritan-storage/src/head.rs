@@ -2,7 +2,8 @@
 //!
 //! A point goes to the buffer of its series and hour, so a block never spans an hour (or a day
 //! partition) and rollups and resampling align with blocks. Points may arrive in any order;
-//! a buffer is sorted when it seals. A buffer seals when it is full, when the series' newest
+//! a buffer is sorted when it seals, and points with equal timestamps are merged then: per
+//! field, the last non-null value written wins. A buffer seals when it is full, when the series' newest
 //! point is more than the reorder window past the buffer's hour, or at a checkpoint. A buffer
 //! created for an hour already behind the window is "late": it collects stragglers and seals
 //! only when full or at a checkpoint, so late data does not produce a stream of tiny blocks.
@@ -117,16 +118,18 @@ impl Buffer {
         self.frozen_bytes + self.bytes
     }
 
-    /// Encodes the raw tail into a frozen chunk. On failure (impossible for validated rows)
-    /// the tail simply stays raw.
-    fn freeze(&mut self) {
+    /// Encodes the raw tail into a frozen chunk, merging equal timestamps. Returns how many
+    /// rows merging removed. On failure (impossible for validated rows) the tail stays raw.
+    fn freeze(&mut self) -> usize {
         let mut out = Vec::new();
-        if self.tail_block(0).encode(&mut out).is_err() {
-            return;
+        let block = self.tail_block(0);
+        if block.encode(&mut out).is_err() {
+            return 0;
         }
+        let merged = self.ts.len() - block.timestamps.len();
         out.shrink_to_fit();
         self.frozen_bytes += out.len();
-        self.frozen_rows += self.ts.len();
+        self.frozen_rows += block.timestamps.len();
         self.frozen.push(out);
         self.ts.clear();
         for c in &mut self.cols {
@@ -141,6 +144,7 @@ impl Buffer {
         }
         self.bytes = 0;
         self.sorted = true;
+        merged
     }
 
     /// Appends the rows of a decoded block (columns missing from it are null).
@@ -245,8 +249,8 @@ impl Buffer {
         }
     }
 
-    /// The buffer as a block, rows sorted by time (stable: equal timestamps keep arrival
-    /// order). Fields that are null in every row are omitted.
+    /// The buffer as a block: rows sorted by time, equal timestamps merged (last write wins,
+    /// per field). Fields that are null in every row are omitted.
     pub(crate) fn to_block(&self, series_id: SeriesId) -> Result<Block, FormatError> {
         if self.frozen.is_empty() {
             Ok(self.tail_block(series_id))
@@ -255,30 +259,58 @@ impl Buffer {
         }
     }
 
-    /// The raw tail as a block (sorted, stable).
+    /// The raw tail as a block: rows sorted by time, and rows with equal timestamps merged
+    /// field by field, the last non-null value in arrival order winning (last write wins).
     fn tail_block(&self, series_id: SeriesId) -> Block {
         let n = self.ts.len();
         let perm: Vec<usize> = if self.sorted {
             (0..n).collect()
         } else {
             let mut p: Vec<usize> = (0..n).collect();
-            p.sort_by_key(|&i| self.ts[i]);
+            p.sort_by_key(|&i| self.ts[i]); // stable: equal timestamps stay in arrival order
             p
         };
-        let timestamps = perm.iter().map(|&i| self.ts[i]).collect();
+        // Runs of equal timestamps in `perm`: `starts[g]..starts[g + 1]` is run `g`.
+        let mut timestamps: Vec<i64> = Vec::with_capacity(n);
+        let mut starts = Vec::with_capacity(n + 1);
+        for (k, &i) in perm.iter().enumerate() {
+            if timestamps.last() != Some(&self.ts[i]) {
+                timestamps.push(self.ts[i]);
+                starts.push(k);
+            }
+        }
+        starts.push(n);
+        let groups = timestamps.len();
         let mut columns = Vec::new();
         for (field_id, c) in self.cols.iter().enumerate() {
             if c.nulls == n {
                 continue;
             }
-            let rows = || perm.iter().copied().filter(|&i| c.valid[i]);
+            // The row whose value each output row takes: the run's last non-null, if any.
+            let pick: Vec<Option<usize>> = if groups == n {
+                perm.iter().map(|&i| c.valid[i].then_some(i)).collect()
+            } else {
+                (0..groups)
+                    .map(|g| {
+                        perm[starts[g]..starts[g + 1]]
+                            .iter()
+                            .rev()
+                            .copied()
+                            .find(|&i| c.valid[i])
+                    })
+                    .collect()
+            };
+            let rows = || pick.iter().flatten().copied();
             let values = match &c.data {
                 ColData::F64(d) => Values::F64(rows().map(|i| d[i]).collect()),
                 ColData::I64(d) => Values::I64(rows().map(|i| d[i]).collect()),
                 ColData::Bool(d) => Values::Bool(rows().map(|i| d[i]).collect()),
                 ColData::Str(d) => Values::Str(rows().map(|i| d[i].clone()).collect()),
             };
-            let validity = (c.nulls > 0).then(|| perm.iter().map(|&i| c.valid[i]).collect());
+            let validity = pick
+                .iter()
+                .any(Option::is_none)
+                .then(|| pick.iter().map(Option::is_some).collect());
             columns.push(Column {
                 field_id: field_id as u16,
                 validity,
@@ -362,7 +394,7 @@ impl Head {
         buf.push(ts, values);
         self.rows += 1;
         if buf.ts.len() >= policy.chunk_rows && buf.len() < policy.block_rows {
-            buf.freeze();
+            self.rows -= buf.freeze();
         }
         if buf.len() >= policy.block_rows || buf.bytes() >= MAX_BUFFER_BYTES {
             if let Some(b) = sh.buffers.remove(&hour) {

@@ -92,3 +92,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2026-12-29] build | ALP encode tuning
 - Top-5 selection with early exit, a branch-free encode loop, and candidates reused across a column's vectors (a fresh search when one of the column's vectors no longer fits them). ALP encode 96 → 406 M values/s for block columns, with the same ratio. DST passed 10k seeds. [[rebuild-plan]] is updated.
+
+## [2026-12-29] decision+build | Last write wins, per field
+- Owner's decision: duplicate (series, timestamp) writes merge field by field, and the last non-null value wins. They are merged at freeze, seal and scan time. The DST model and workload now cover rewrites (planted ordering bugs are caught at seed 0). DST passed 10k seeds; ingest speed is unchanged. [[rebuild-plan]] is updated.
