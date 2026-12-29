@@ -16,4 +16,7 @@ Pre-approved for later milestones: `roaring` (postings),
 ## Dev-dependencies (tests and benches only; never shipped)
 | Crate | Used by | Why |
 |---|---|---|
-| `tritan-sim` (in-repo) | `tritan-storage` tests | Deterministic crash simulation. No external dev-dependencies. |
+| `tritan-sim` (in-repo) | `tritan-storage`, `tritan-query`, `tritan` tests | Deterministic crash simulation and simulated disks. No external dev-dependencies. |
+
+`tritan-query` and `tritan` (M4) add no external dependencies: postings are sorted id lists
+(`roaring` stays pre-approved until a measured need).

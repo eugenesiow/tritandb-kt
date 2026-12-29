@@ -21,11 +21,34 @@ algorithms. It runs anywhere on ARM or x86, as an embedded library or as a serve
 | `crates/tritan-codec` | Codecs: ALP / ALP-RD floats, FOR / delta integers with FastLanes bit-packing (sealed vectors); delta-of-delta and Chimp (streaming head) |
 | `crates/tritan-format` | On-disk format: columnar blocks with per-field summaries, segment files, per-segment index files, atomic manifest, LRU block cache; the `Io`/`Clock` environment boundary |
 | `crates/tritan-storage` | Storage engine: WAL, catalog, per-series hourly head buffers, sealing into day partitions, checkpoints, retention, crash recovery |
+| `crates/tritan-query` | Query engine: tag filters over postings, raw scans, aggregates (count, sum, avg, min, max, first, last, time-weighted average, M4) per `time_bucket` answered from block summaries, fill, Eckner SMA/EMA |
+| `crates/tritan` | The embedded API: a thread-safe `Db` handle, `Writer` batches, `Query` builder, columnar `RecordBatch` results |
 | `crates/tritan-sim` | Deterministic simulation: fault-injecting file system (torn and lost writes, fsync errors, power loss, process crashes) and a manual clock |
 | `wiki/` | LLM-maintained research wiki ([index](wiki/index.md)) |
 | `paper/` | The TritanDB paper |
 
-More crates arrive with each milestone (`query`, `server`).
+The server (`tritan-server`) arrives in M5.
+
+## Use it as a library
+
+```rust
+use std::time::Duration;
+use tritan::{Agg, ColumnType, Db, Options, Query, Value};
+
+let db = Db::open("data/", Options::default())?;
+db.create_table("weather", &[("temp", ColumnType::F64), ("wind", ColumnType::F64)])?;
+let mut w = db.writer();
+w.append("weather", &[("station", "KLAS")], ts_ms, &[Value::F64(23.4), Value::F64(5.1)])?;
+w.commit()?; // one atomic batch
+let q = Query::table("weather")
+    .filter_tag("station", "KLAS")
+    .time(t0..t1)
+    .bucket(Duration::from_secs(3600), [Agg::avg("temp"), Agg::max("wind")]);
+let mut rows = db.query(&q)?;
+while let Some(batch) = rows.next_batch()? { /* batch.ts, batch.column("avg(temp)") */ }
+```
+
+Writes to an existing timestamp merge field by field: the last non-null value wins.
 
 ## Build
 
@@ -33,12 +56,14 @@ More crates arrive with each milestone (`query`, `server`).
 cargo run --release -p tritan-codec --example throughput   # codec ratio and speed on synthetic data
 cargo run --release -p tritan-format --example block_sweep  # block size sweep: size, write, scan, query
 cargo run --release -p tritan-storage --example ingest      # durable ingest, write amplification, recovery
+cargo run --release -p tritan --example cold_query          # 1-hour query latency, cold block cache
 ```
 
 
 ```sh
 cargo test --workspace
 TRITAN_DST_SEEDS=10000 cargo test --release -p tritan-storage --test dst   # crash simulation
+TRITAN_QUERY_SEEDS=3000 cargo test --release -p tritan-query --test differential  # queries vs oracle
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 

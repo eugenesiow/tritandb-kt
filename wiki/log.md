@@ -95,3 +95,7 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2026-12-29] decision+build | Last write wins, per field
 - Owner's decision: duplicate (series, timestamp) writes merge field by field, and the last non-null value wins. They are merged at freeze, seal and scan time. The DST model and workload now cover rewrites (planted ordering bugs are caught at seed 0). DST passed 10k seeds; ingest speed is unchanged. [[rebuild-plan]] is updated.
+
+## [2026-12-29] build | M4 query core and embedded API (`tritan-query`, `tritan`)
+- Postings in the catalog. Aggregates answered from block summaries wherever last-write-wins merging cannot change a block. Time-series functions (`time_bucket`, M4, time-weighted average, fill, Eckner SMA/EMA, latest). Columnar results. A thread-safe `Db` handle with parallel queries. [[rebuild-plan]] M4 is updated.
+- Gate: 60k random queries match the naive oracle, and planted bugs are caught. Hour-aligned resampling does no I/O. Cold 1 h queries take 12–278 µs at p50 (gate: 10 ms). Pending: DuckDB differential, x86 numbers, publishing (owner's call).

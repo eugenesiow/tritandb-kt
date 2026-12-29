@@ -168,6 +168,25 @@ Each milestone can be released on its own and ends with a **gate**. Scope stays 
   - The paper's aggregation queries are answered from summaries alone.
   - Cold query < 10 ms for a 1 h range of one series (ARM and x86).
   - Publish the crate.
+- **Done (2026-12-29), except the DuckDB differential, x86 numbers and publishing:** `crates/tritan-query` and `crates/tritan`.
+  - **Postings:** sorted series-id lists per table and per tag (key, value), in the catalog, rebuilt on open from the snapshot and the WAL. Filters are Eq, In and Ne; Ne matches a missing tag. One catalog-wide index replaces per-partition postings until churn calls for them.
+  - **Aggregates on summaries:** each series becomes time-ordered, non-overlapping pieces, each a summary per field. A sealed block that lies inside one bucket and the query range, and overlaps no other block or head point, contributes its stored summary without being read. Under last write wins, no other condition is needed. Everything else is decoded, merged and summarised. Pieces join with `Summary::append`, which bridges the LOCF integral and is property-tested against `compute` over the whole. Tag groups use `Summary::combine`. Head buffers are per hour, so blocks never span an hour: **hour-aligned resampling of checkpointed data does no I/O.** This fixes the paper's limitation that size-based blocks forced resampling to scan every block.
+  - **Functions:** `time_bucket` (epoch-aligned); count, sum, avg, min, max, first, last, time-weighted average and M4 (8 columns); group per series, per tag values or overall; fill none, null, LOCF or linear; Eckner last-point SMA and EMA on raw scans; `Query::latest`.
+  - **Results:** `RecordBatch`es, one per group, of dense typed arrays with validity, which map one to one onto Arrow arrays. Results are materialised per query; streaming waits for M5.
+  - **Concurrency:** the `tritan::Db` handle is `Send + Sync`, with a `RwLock` around the engine. Queries run in parallel on a consistent state, and a commit waits for running queries. Lock-free snapshot readers are deferred until profiles show writers waiting on long queries.
+  - **Gate results** (our measurements, Apple M-series, ARM):
+    - Differential test against a naive oracle that computes from `Db::scan`: 60k random queries match (random filters, ranges, buckets, aggregates, groups and fills, over data with rewrites, stragglers, NaNs and checkpoints). Planting a bug in each of the 9 exactness conditions makes it fail. **DuckDB differential pending** (DuckDB is not installed here).
+    - The paper's aggregations: on default options, hourly, 6-hourly and daily buckets and whole-day aggregates do **zero I/O**; an arbitrary range reads at most its two edge blocks per series (`paper_aggregations_use_summaries`).
+    - Cold query over 1 h of one series (`examples/cold_query`, cold block cache, warm OS cache), on 50 series × 2 days at 1 s (8.6M points):
+
+      | Query | p50 | p99 |
+      |---|---|---|
+      | Raw | 51 µs | 108 µs |
+      | 1-min buckets | 278 µs | 412 µs |
+      | Whole-hour aggregate | 12 µs | 31 µs |
+
+      Gate: < 10 ms. **x86 numbers pending.**
+    - **Publishing to crates.io is pending the owner's go-ahead.** The `tritan` crate has package metadata. Publishing also needs the internal crates published, or vendored.
 
 ### M5: Server (`tritan-server`), **v0.2**
 Wire formats must be *complete and thorough* (owner's decision): full Prometheus HTTP API, remote write (1.0 and 2.0) and remote read; the InfluxDB v1/v2/v3 write and query HTTP APIs, including line protocol; OTLP metrics; and Arrow IPC streams. pgwire and Flight SQL follow in M7 ([[query-wire-format-recommendation]], [[ingestion-protocols]]).
