@@ -26,6 +26,10 @@ jobs:
         run: cargo test --release -p tritan-storage --test dst
         env:
           TRITAN_DST_SEEDS: "10000"
+      - name: query differential test (3k databases, 60k queries)
+        run: cargo test --release -p tritan-query --test differential
+        env:
+          TRITAN_QUERY_SEEDS: "3000"
 
   cross:
     name: cross test (${{ matrix.target }})
