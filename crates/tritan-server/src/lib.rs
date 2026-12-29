@@ -1,0 +1,349 @@
+//! TritanDB server: an HTTP/1.1 front end over the embedded database.
+//!
+//! Ingest:
+//! - InfluxDB line protocol: `POST /write` (v1), `/api/v2/write` (v2) and
+//!   `/api/v3/write_lp` (v3), with `precision` (`ns`/`n`, `us`/`u`, `ms`, `s`, `m`, `h`;
+//!   v3 also `nanosecond`, `microsecond`, `millisecond`, `second`) and gzip bodies. Measurements
+//!   become tables, tags become series tags and fields become typed columns, created on first
+//!   write.
+//!
+//! Operations: `GET /ping`, `/health`, `/metrics`.
+//!
+//! The server is one process over one database directory. Connections are served one thread
+//! each, up to a limit (then 503); writes go through a bounded queue to one writer thread
+//! (then 429), see [`ingest`].
+
+pub mod http;
+pub mod ingest;
+pub mod lp;
+pub mod metrics;
+
+use http::{Conn, ReadError, Request, Response};
+use ingest::{Ingest, WriteError, WritePoint};
+use metrics::Metrics;
+use std::io;
+use std::net::{SocketAddr, TcpListener};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tritan::{Db, Precision};
+
+/// Server settings.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Address to listen on.
+    pub listen: SocketAddr,
+    /// Most open connections; more are answered 503.
+    pub max_connections: usize,
+    /// Write requests queued before 429.
+    pub queue: usize,
+    /// Largest request body (after gzip), in bytes.
+    pub max_body: usize,
+    /// Idle time before a persistent connection is closed.
+    pub idle_timeout: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            listen: SocketAddr::from(([127, 0, 0, 1], 8086)),
+            max_connections: 512,
+            queue: 64,
+            max_body: 64 << 20,
+            idle_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Shared state of the request handlers.
+struct State {
+    db: Db,
+    ingest: Ingest,
+    metrics: Arc<Metrics>,
+    precision: Precision,
+}
+
+/// A running server.
+pub struct Server {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    accept: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<()>>,
+    db: Db,
+}
+
+impl Server {
+    /// Binds and starts serving `db`.
+    pub fn start(db: Db, cfg: Config) -> io::Result<Server> {
+        let listener = TcpListener::bind(cfg.listen)?;
+        let addr = listener.local_addr()?;
+        let metrics = Arc::new(Metrics::default());
+        let (ingest, writer) = Ingest::start(db.clone(), cfg.queue, Arc::clone(&metrics));
+        let precision = db.precision().map_err(io::Error::other)?;
+        let state = Arc::new(State {
+            db: db.clone(),
+            ingest,
+            metrics,
+            precision,
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let accept = std::thread::Builder::new()
+            .name("tritan-accept".into())
+            .spawn(move || accept_loop(listener, state, cfg, stop2))?;
+        Ok(Server {
+            addr,
+            stop,
+            accept: Some(accept),
+            writer: Some(writer),
+            db,
+        })
+    }
+
+    /// The bound address (useful with port 0).
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Stops accepting, waits for the writer to drain, and closes the database (a checkpoint).
+    /// Open connections are not waited for.
+    pub fn shutdown(mut self) -> tritan::Result<()> {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.addr); // wake the accept loop
+        if let Some(h) = self.accept.take() {
+            let _ = h.join();
+        }
+        // The accept loop held the last state (and so the last queue sender) it owned; handler
+        // threads still running keep theirs until they finish.
+        if let Some(h) = self.writer.take() {
+            drop(h); // detached: it ends when every sender is gone
+        }
+        self.db.close()
+    }
+}
+
+fn accept_loop(listener: TcpListener, state: Arc<State>, cfg: Config, stop: Arc<AtomicBool>) {
+    for stream in listener.incoming() {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let Ok(stream) = stream else { continue };
+        let m = &state.metrics;
+        if m.http_open.load(Ordering::Relaxed) as usize >= cfg.max_connections {
+            m.inc(&m.http_refused);
+            let mut s = stream;
+            let _ = Response::text(503, "too many connections\n").write_to(&mut s, false);
+            continue;
+        }
+        m.inc(&m.http_open);
+        let st = Arc::clone(&state);
+        let (max_body, idle) = (cfg.max_body, cfg.idle_timeout);
+        let spawned = std::thread::Builder::new()
+            .name("tritan-conn".into())
+            .spawn(move || {
+                if let Ok(conn) = Conn::new(stream, max_body, idle) {
+                    serve(conn, &st);
+                }
+                st.metrics.http_open.fetch_sub(1, Ordering::Relaxed);
+            });
+        if spawned.is_err() {
+            state.metrics.http_open.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn serve(mut conn: Conn, st: &State) {
+    loop {
+        let req = match conn.read_request() {
+            Ok(r) => r,
+            Err(ReadError::Bad(status, msg)) => {
+                let _ = Response::text(status, msg + "\n").write_to(conn.stream(), false);
+                return;
+            }
+            Err(ReadError::Closed | ReadError::Io(_)) => return,
+        };
+        st.metrics.inc(&st.metrics.http_requests);
+        let keep = http::keep_alive(&req);
+        let resp = route(&req, st);
+        if resp.write_to(conn.stream(), keep).is_err() || !keep {
+            return;
+        }
+    }
+}
+
+fn route(req: &Request, st: &State) -> Response {
+    let m = req.method.as_str();
+    match (m, req.path.as_str()) {
+        ("POST", "/write") => write_lp(req, st, Api::V1),
+        ("POST", "/api/v2/write") => write_lp(req, st, Api::V2),
+        ("POST", "/api/v3/write_lp") => write_lp(req, st, Api::V3),
+        ("GET" | "HEAD", "/ping") => Response::empty(204)
+            .with(
+                "X-Influxdb-Version",
+                "tritan-".to_owned() + env!("CARGO_PKG_VERSION"),
+            )
+            .with("X-Influxdb-Build", "TritanDB"),
+        ("GET" | "HEAD", "/health") => Response::json(200, r#"{"status":"pass"}"#),
+        ("GET", "/metrics") => Response::new(
+            200,
+            "text/plain; version=0.0.4; charset=utf-8",
+            st.metrics.render(st.db.stats().ok()),
+        ),
+        (_, "/write" | "/api/v2/write" | "/api/v3/write_lp") => {
+            Response::text(405, "use POST\n").with("Allow", "POST")
+        }
+        _ => Response::text(404, "not found\n"),
+    }
+}
+
+/// Which InfluxDB API a write came through (error bodies differ).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Api {
+    V1,
+    V2,
+    V3,
+}
+
+fn write_error(api: Api, status: u16, msg: &str) -> Response {
+    let msg = json_str(msg);
+    let body = match api {
+        Api::V1 => format!(r#"{{"error":{msg}}}"#),
+        Api::V2 => {
+            let code = match status {
+                400 => "invalid",
+                413 => "request too large",
+                429 => "too many requests",
+                _ => "internal error",
+            };
+            format!(r#"{{"code":"{code}","message":{msg}}}"#)
+        }
+        Api::V3 => format!(r#"{{"error":{msg}}}"#),
+    };
+    let r = Response::json(status, body);
+    if status == 429 {
+        r.with("Retry-After", "1")
+    } else {
+        r
+    }
+}
+
+/// Units per second of a `precision` parameter.
+fn precision_per_second(api: Api, p: Option<&str>) -> Option<i64> {
+    Some(match p {
+        None => 1_000_000_000,
+        Some("ns" | "n") => 1_000_000_000,
+        Some("us" | "u" | "µ") => 1_000_000,
+        Some("ms") => 1_000,
+        Some("s") => 1,
+        Some("nanosecond") if api == Api::V3 => 1_000_000_000,
+        Some("microsecond") if api == Api::V3 => 1_000_000,
+        Some("millisecond") if api == Api::V3 => 1_000,
+        Some("second") if api == Api::V3 => 1,
+        Some("auto") if api == Api::V3 => 0, // by magnitude, below
+        Some("m") if api == Api::V1 => -60,
+        Some("h") if api == Api::V1 => -3600,
+        _ => return None,
+    })
+}
+
+/// Converts `ts` (in units with `per_second` per second, or `-n` seconds per unit) to the
+/// database's units, flooring. `None` if out of range.
+fn convert_ts(ts: i64, per_second: i64, db_per_second: i64) -> Option<i64> {
+    let (num, den) = if per_second < 0 {
+        (i128::from(-per_second) * i128::from(db_per_second), 1)
+    } else {
+        (i128::from(db_per_second), i128::from(per_second))
+    };
+    i64::try_from((i128::from(ts) * num).div_euclid(den)).ok()
+}
+
+/// v3's `auto` precision: by the magnitude of the timestamp (as InfluxDB 3 does).
+fn auto_per_second(ts: i64) -> i64 {
+    match ts.unsigned_abs() {
+        0..5_000_000_000 => 1,
+        5_000_000_000..5_000_000_000_000 => 1_000,
+        5_000_000_000_000..5_000_000_000_000_000 => 1_000_000,
+        _ => 1_000_000_000,
+    }
+}
+
+fn now_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+}
+
+fn write_lp(req: &Request, st: &State, api: Api) -> Response {
+    let p = if api == Api::V3 {
+        req.param("precision").or(Some("auto"))
+    } else {
+        req.param("precision")
+    };
+    let Some(per_second) = precision_per_second(api, p) else {
+        return write_error(api, 400, &format!("bad precision {:?}", p.unwrap_or("")));
+    };
+    let points = match lp::parse(&req.body) {
+        Ok(p) => p,
+        Err(e) => {
+            st.metrics.inc(&st.metrics.ingest_rejected_invalid);
+            return write_error(api, 400, &e.to_string());
+        }
+    };
+    let db_ps = st.precision.per_second();
+    let now = convert_ts(now_ns(), 1_000_000_000, db_ps).unwrap_or(0);
+    let mut out = Vec::with_capacity(points.len());
+    for (i, p) in points.into_iter().enumerate() {
+        let ts = match p.ts {
+            None => now,
+            Some(t) => {
+                let ps = if per_second == 0 {
+                    auto_per_second(t)
+                } else {
+                    per_second
+                };
+                match convert_ts(t, ps, db_ps) {
+                    Some(t) => t,
+                    None => {
+                        return write_error(
+                            api,
+                            400,
+                            &format!("point {}: timestamp out of range", i + 1),
+                        );
+                    }
+                }
+            }
+        };
+        out.push(WritePoint {
+            table: p.measurement,
+            tags: p.tags,
+            ts,
+            fields: p.fields,
+        });
+    }
+    match st.ingest.write(out) {
+        Ok(()) => Response::empty(204),
+        Err(WriteError::Busy) => write_error(api, 429, "write queue full, retry later"),
+        Err(WriteError::Invalid(m)) => write_error(api, 400, &m),
+        Err(WriteError::Internal(m)) => write_error(api, 500, &m),
+    }
+}
+
+/// A JSON string literal.
+pub fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}

@@ -1,0 +1,22 @@
+[package]
+name = "tritan-server"
+description = "TritanDB server: InfluxDB line protocol, Prometheus remote write and query API, SQL over HTTP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["time-series", "database", "tsdb", "prometheus", "influxdb"]
+categories = ["database-implementations", "web-programming::http-server"]
+
+[[bin]]
+name = "tritan-server"
+path = "src/main.rs"
+
+[dependencies]
+tritan = { path = "../tritan" }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+
+[lints]
+workspace = true

@@ -110,6 +110,11 @@ impl<I: Io, C: Clock> Db<I, C> {
         self.write()?.db().add_fields(table, fields)
     }
 
+    /// The database's timestamp unit (fixed when it was created).
+    pub fn precision(&self) -> Result<Precision> {
+        Ok(self.read()?.db().precision())
+    }
+
     /// Every table, in creation order.
     pub fn tables(&self) -> Result<Vec<TableDef>> {
         Ok(self.read()?.db().tables().to_vec())
