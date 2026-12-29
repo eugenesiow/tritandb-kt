@@ -22,21 +22,81 @@ fn invalid(why: impl Into<String>) -> Error {
 
 /// Runs `q` against `db`.
 pub fn execute<I: Io, C: Clock>(db: &Db<I, C>, q: &Query) -> Result<Rows> {
+    execute_with(db, q, &|| false)
+}
+
+/// Runs `q`, calling `cancel` before each series; once it returns true the query stops with
+/// [`Error::Invalid`] ("query cancelled"), e.g. when the client has gone away.
+pub fn execute_with<I: Io, C: Clock>(
+    db: &Db<I, C>,
+    q: &Query,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Rows> {
     let table = db
         .table(&q.table)
         .ok_or_else(|| invalid(format!("no table {:?}", q.table)))?
         .clone();
     let series = db.find_series(&q.table, &q.filters)?;
     let batches = match &q.select {
-        Select::Raw { fields, windows } => raw(db, &table, &series, q, fields.as_deref(), windows)?,
+        Select::Raw { fields, windows } => {
+            raw(db, &table, &series, q, fields.as_deref(), windows, cancel)?
+        }
         Select::Aggregate {
             bucket,
             aggs,
             group_by,
             fill,
-        } => aggregate(db, &table, &series, q, *bucket, aggs, group_by, *fill)?,
+        } => aggregate(
+            db, &table, &series, q, *bucket, aggs, group_by, *fill, cancel,
+        )?,
     };
     Ok(Rows::new(batches))
+}
+
+/// The columns a query returns (after the timestamp), with their types, as every batch of
+/// [`execute`] names them; checks the query as `execute` would.
+pub fn schema(table: &TableDef, select: &Select) -> Result<Vec<(String, ColumnType)>> {
+    match select {
+        Select::Raw { fields, windows } => {
+            let mut out: Vec<(String, ColumnType)> = match fields {
+                None => table
+                    .fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.column_type))
+                    .collect(),
+                Some(names) => names
+                    .iter()
+                    .map(|n| resolve(table, n).map(|(_, t)| (n.clone(), t)))
+                    .collect::<Result<_>>()?,
+            };
+            for w in windows {
+                let (label, name) = match w {
+                    Window::Sma { field, .. } => ("sma", field),
+                    Window::Ema { field, .. } => ("ema", field),
+                };
+                let (_, ty) = resolve(table, name)?;
+                if !matches!(ty, ColumnType::F64 | ColumnType::I64) {
+                    return Err(invalid(format!(
+                        "moving average of the {ty:?} field {name:?}"
+                    )));
+                }
+                out.push((format!("{label}({name})"), ColumnType::F64));
+            }
+            Ok(out)
+        }
+        Select::Aggregate { aggs, .. } => {
+            let mut out = Vec::new();
+            for a in aggs {
+                let (_, ty) = resolve(table, &a.field)?;
+                out.extend(columns_of(a, ty));
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn cancelled() -> Error {
+    invalid("query cancelled")
 }
 
 /// A field's id and type.
@@ -111,6 +171,7 @@ fn raw<I: Io, C: Clock>(
     q: &Query,
     fields: Option<&[String]>,
     windows: &[Window],
+    cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<RecordBatch>> {
     let projected: Vec<(usize, ColumnType)> = match fields {
         None => table
@@ -153,6 +214,9 @@ fn raw<I: Io, C: Clock>(
         return Ok(out);
     }
     for &s in series {
+        if cancel() {
+            return Err(cancelled());
+        }
         let (ts, mut arrays) = raw_series(db, s, &needed, q.t0, q.t1)?;
         if ts.is_empty() {
             continue;
@@ -298,6 +362,7 @@ fn aggregate<I: Io, C: Clock>(
     aggs: &[Agg],
     group_by: &GroupBy,
     fill: Fill,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<RecordBatch>> {
     let width = bucket.map(|d| units(db, d)).transpose()?;
     // The distinct fields the aggregates read, and each aggregate's index among them.
@@ -349,6 +414,9 @@ fn aggregate<I: Io, C: Clock>(
     // Groups: key -> (series if per series, tags, buckets).
     let mut groups: BTreeMap<Vec<String>, Group> = BTreeMap::new();
     for &s in series {
+        if cancel() {
+            return Err(cancelled());
+        }
         let buckets = series_buckets(db, s, &needed, q.t0, q.t1, width)?;
         if buckets.is_empty() {
             continue;

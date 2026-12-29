@@ -7,16 +7,28 @@
 //!   become tables, tags become series tags and fields become typed columns, created on first
 //!   write.
 //!
+//! Query:
+//! - SQL ([`sql`] subset) on `GET|POST /api/v1/sql` and `/api/v3/query_sql` (InfluxDB 3), with
+//!   `q` and `format` (`json`, `jsonl`, `csv`, `arrow`; or by `Accept`) as parameters, form
+//!   fields, a JSON body (`{"q": ..., "format": ...}`) or, for `/api/v1/sql`, a plain-text
+//!   body. Results stream in chunks of about 1 MB ([`output`]); a client that disconnects
+//!   cancels the query.
+//!
 //! Operations: `GET /ping`, `/health`, `/metrics`.
 //!
 //! The server is one process over one database directory. Connections are served one thread
 //! each, up to a limit (then 503); writes go through a bounded queue to one writer thread
 //! (then 429), see [`ingest`].
 
+pub mod arrow;
 pub mod http;
 pub mod ingest;
+pub mod json;
 pub mod lp;
 pub mod metrics;
+pub mod output;
+pub mod sql;
+pub mod timefmt;
 
 use http::{Conn, ReadError, Request, Response};
 use ingest::{Ingest, WriteError, WritePoint};
@@ -165,14 +177,37 @@ fn serve(mut conn: Conn, st: &State) {
         };
         st.metrics.inc(&st.metrics.http_requests);
         let keep = http::keep_alive(&req);
-        let resp = route(&req, st);
-        if resp.write_to(conn.stream(), keep).is_err() || !keep {
-            return;
+        match route(&req, st, &mut conn, keep) {
+            Handled::Whole(resp) => {
+                if resp.write_to(conn.stream(), keep).is_err() || !keep {
+                    return;
+                }
+            }
+            Handled::Streamed(ok) => {
+                if !ok || !keep {
+                    return;
+                }
+            }
         }
     }
 }
 
-fn route(req: &Request, st: &State) -> Response {
+/// How a request was answered.
+enum Handled {
+    /// A whole response, still to write.
+    Whole(Response),
+    /// Streamed already; false if the stream failed (the connection must close).
+    Streamed(bool),
+}
+
+fn route(req: &Request, st: &State, conn: &mut Conn, keep: bool) -> Handled {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET" | "POST", "/api/v1/sql" | "/api/v3/query_sql") => sql_query(req, st, conn, keep),
+        _ => Handled::Whole(route_whole(req, st)),
+    }
+}
+
+fn route_whole(req: &Request, st: &State) -> Response {
     let m = req.method.as_str();
     match (m, req.path.as_str()) {
         ("POST", "/write") => write_lp(req, st, Api::V1),
@@ -327,6 +362,101 @@ fn write_lp(req: &Request, st: &State, api: Api) -> Response {
         Err(WriteError::Invalid(m)) => write_error(api, 400, &m),
         Err(WriteError::Internal(m)) => write_error(api, 500, &m),
     }
+}
+
+fn query_error(st: &State, status: u16, msg: &str) -> Handled {
+    st.metrics.inc(&st.metrics.query_errors);
+    Handled::Whole(Response::json(
+        status,
+        format!(r#"{{"error":{}}}"#, json_str(msg)),
+    ))
+}
+
+/// The SQL text and format of a request.
+fn sql_params(req: &Request) -> Result<(String, Option<String>), String> {
+    let mut q = req.param("q").map(str::to_owned);
+    let mut format = req.param("format").map(str::to_owned);
+    let ctype = req
+        .header("content-type")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if req.method == "POST" && q.is_none() && !req.body.is_empty() {
+        let body = std::str::from_utf8(&req.body).map_err(|_| "the body is not UTF-8")?;
+        if ctype.starts_with("application/json") {
+            let v = json::parse(body).ok_or("the body is not valid JSON")?;
+            q = v.get("q").and_then(json::Json::as_str).map(str::to_owned);
+            if format.is_none() {
+                format = v
+                    .get("format")
+                    .and_then(json::Json::as_str)
+                    .map(str::to_owned);
+            }
+        } else if req.path == "/api/v1/sql"
+            && !ctype.starts_with("application/x-www-form-urlencoded")
+        {
+            q = Some(body.to_owned());
+        }
+    }
+    let q = q.ok_or("missing the query (parameter q)")?;
+    Ok((q, format))
+}
+
+fn sql_query(req: &Request, st: &State, conn: &mut Conn, keep: bool) -> Handled {
+    let (q, format) = match sql_params(req) {
+        Ok(x) => x,
+        Err(e) => return query_error(st, 400, &e),
+    };
+    let format = match format {
+        Some(f) => match output::Format::parse(&f) {
+            Some(f) => f,
+            None => return query_error(st, 400, &format!("unknown format {f:?}")),
+        },
+        None => req
+            .header("accept")
+            .and_then(output::Format::from_accept)
+            .unwrap_or(output::Format::Json),
+    };
+    let ps = st.precision.per_second();
+    let now = convert_ts(now_ns(), 1_000_000_000, ps).unwrap_or(0);
+    let db = &st.db;
+    let table_of = |name: &str| -> Result<(Vec<tritan::FieldDef>, Vec<String>), String> {
+        let def = db
+            .table(name)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no table {name:?}"))?;
+        let mut keys: Vec<String> = db
+            .series_list(name, &[])
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .flat_map(|(_, tags)| tags.into_iter().map(|(k, _)| k))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        Ok((def.fields, keys))
+    };
+    let plan = match sql::compile(&q, &table_of, ps, now) {
+        Ok(p) => p,
+        Err(e) => return query_error(st, 400, &e),
+    };
+    // Cancel when the client has gone away (checked every 16 series).
+    let polls = std::cell::Cell::new(0u32);
+    let cancel = || {
+        polls.set(polls.get().wrapping_add(1));
+        polls.get() % 16 == 0 && conn.peer_closed()
+    };
+    let batches = match db.query_with(&plan.query, &cancel) {
+        Ok(rows) => rows.collect(),
+        Err(tritan::Error::Invalid(e)) => return query_error(st, 400, &e),
+        Err(e) => return query_error(st, 500, &e.to_string()),
+    };
+    st.metrics.inc(&st.metrics.queries);
+    let ok = http::Chunked::start(conn.stream(), format.content_type(), keep)
+        .and_then(|mut out| {
+            output::write(format, &plan, &batches, ps, &mut out)?;
+            out.finish()
+        })
+        .is_ok();
+    Handled::Streamed(ok)
 }
 
 /// A JSON string literal.

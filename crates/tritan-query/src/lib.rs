@@ -30,7 +30,7 @@ mod exec;
 mod window;
 
 pub use batch::{Array, RecordBatch, Rows};
-pub use exec::execute;
+pub use exec::{execute, execute_with, schema};
 pub use tritan_storage::{ColumnType, Error, Result, SeriesId, TagFilter, Value, Values};
 
 use std::ops::{Bound, RangeBounds};

@@ -29,7 +29,7 @@
 //! I/O error poisons the database, which must then be reopened (its log is replayed).
 
 pub use tritan_query::{
-    Agg, AggKind, Array, Fill, GroupBy, Query, RecordBatch, Rows, Select, TagFilter, Window,
+    Agg, AggKind, Array, Fill, GroupBy, Query, RecordBatch, Rows, Select, TagFilter, Window, schema,
 };
 pub use tritan_storage::{
     ColumnType, DbStats, Error, FieldDef, Options, Precision, Result, Row, SeriesId, SyncMode,
@@ -150,6 +150,23 @@ impl<I: Io, C: Clock> Db<I, C> {
     /// Runs a query.
     pub fn query(&self, q: &Query) -> Result<Rows> {
         tritan_query::execute(self.read()?.db(), q)
+    }
+
+    /// Runs a query, calling `cancel` before each series; once it returns true the query
+    /// stops with [`Error::Invalid`] ("query cancelled").
+    pub fn query_with(&self, q: &Query, cancel: &dyn Fn() -> bool) -> Result<Rows> {
+        tritan_query::execute_with(self.read()?.db(), q, cancel)
+    }
+
+    /// The columns `q` returns after the timestamp, with their types (see
+    /// [`tritan_query::schema`]).
+    pub fn schema(&self, q: &Query) -> Result<Vec<(String, ColumnType)>> {
+        let g = self.read()?;
+        let table = g
+            .db()
+            .table(&q.table)
+            .ok_or_else(|| Error::Invalid(format!("no table {:?}", q.table)))?;
+        tritan_query::schema(table, &q.select)
     }
 
     /// Every point of one series in `[t0, t1]` (inclusive), merged and sorted.

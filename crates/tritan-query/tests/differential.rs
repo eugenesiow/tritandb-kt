@@ -8,7 +8,9 @@
 
 use std::collections::BTreeMap;
 use std::time::Duration;
-use tritan_query::{Agg, AggKind, Fill, GroupBy, Query, RecordBatch, Select, TagFilter, execute};
+use tritan_query::{
+    Agg, AggKind, Fill, GroupBy, Query, RecordBatch, Select, TagFilter, execute, schema,
+};
 use tritan_sim::{Rng, SimClock, SimIo};
 use tritan_storage::{Batch, ColumnType, Db, Options, Row, SyncMode, Value};
 
@@ -589,6 +591,17 @@ fn queries_match_the_oracle() {
                 Ok(rows) => rows.collect(),
                 Err(e) => panic!("seed {seed}: {q:?}: {e}"),
             };
+            // `schema` names and types every batch's columns.
+            let cols = schema(db.table("m").unwrap(), &q.select).unwrap();
+            for b in &got {
+                let have: Vec<(String, ColumnType)> = b
+                    .names
+                    .iter()
+                    .zip(&b.columns)
+                    .map(|(n, a)| (n.clone(), a.values.column_type()))
+                    .collect();
+                assert_eq!(have, cols, "seed {seed}: {q:?}");
+            }
             let want = oracle(&db, &q);
             let approx_cols: Vec<bool> = match &q.select {
                 Select::Raw { .. } => vec![false; 4],
