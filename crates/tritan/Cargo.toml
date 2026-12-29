@@ -1,0 +1,22 @@
+[package]
+name = "tritan"
+description = "TritanDB: a minimal, fast, embedded time-series database"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["time-series", "database", "embedded", "tsdb"]
+categories = ["database-implementations"]
+
+[dependencies]
+tritan-format = { path = "../tritan-format" }
+tritan-storage = { path = "../tritan-storage" }
+tritan-query = { path = "../tritan-query" }
+
+[dev-dependencies]
+tritan-sim = { path = "../tritan-sim" }
+
+[lints]
+workspace = true
