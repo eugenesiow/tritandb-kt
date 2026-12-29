@@ -14,6 +14,7 @@ never become reachable from a core crate.
 ### Server-only (`tritan-server`; never reachable from a core crate)
 | Crate | Why |
 |---|---|
+| `regex-lite` | PromQL `=~` / `!~` label matchers (RE2 syntax, fully anchored). From the Rust project, no dependencies, small and with linear-time matching; a regex engine is not worth hand-writing. |
 | `miniz_oxide` (+ `adler2`) | Inflates gzip request bodies (Telegraf and InfluxDB clients send gzip by default). Pure Rust, no `unsafe` in its inflate path, `default-features = false`. Hand-writing inflate is about 400 lines of subtle code for no gain. |
 
 The HTTP/1.1 server, line-protocol parser, gzip framing (RFC 1952 header and CRC-32 trailer),

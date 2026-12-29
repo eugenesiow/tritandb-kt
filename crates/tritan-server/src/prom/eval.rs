@@ -1,0 +1,1168 @@
+//! PromQL evaluation over every step of a range at once.
+//!
+//! Data model: a Prometheus metric is a numeric field of a table. A table with a field named
+//! `value` (as Prometheus remote write creates) gives the metric `<table>`; every other numeric
+//! field gives `<table>_<field>` (as line protocol from Telegraf is usually queried). Series
+//! labels are `__name__` plus the series' tags. Integers and booleans read as floats.
+//!
+//! Semantics follow Prometheus 3: an instant selector takes the newest sample in
+//! `(t - lookback, t]` (a staleness marker ends a series); a range selector `[r]` takes the
+//! samples in `(t - r, t]`; `rate`/`increase`/`delta` extrapolate as Prometheus does;
+//! arithmetic drops the metric name, filtering comparisons keep it.
+
+use super::parse::{AggOp, BinOp, Expr, Grouping, MatchOp, Matcher, Matching, Selector};
+use std::collections::BTreeMap;
+use tritan::{ColumnType, Db, TagFilter, Value};
+
+/// Labels, sorted by name.
+pub type Labels = Vec<(String, String)>;
+
+/// One output series: labels and a value per step.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Series {
+    /// Labels.
+    pub labels: Labels,
+    /// Value per step.
+    pub values: Vec<Option<f64>>,
+}
+
+/// The value of an expression.
+#[derive(Debug, Clone)]
+pub enum Val {
+    /// A scalar per step.
+    Scalar(Vec<f64>),
+    /// An instant vector.
+    Vector(Vec<Series>),
+    /// A string.
+    Str(String),
+}
+
+/// A series' samples: (timestamp ms, value), time-ordered.
+pub type Samples = Vec<(i64, f64)>;
+
+/// A function of a window's samples, its start (exclusive) and end (inclusive).
+type WindowFn<'a> = dyn Fn(&[(i64, f64)], i64, i64) -> Option<f64> + 'a;
+
+/// Prometheus' staleness marker.
+pub const STALE_NAN: u64 = 0x7ff0_0000_0000_0002;
+
+fn is_stale(v: f64) -> bool {
+    v.to_bits() == STALE_NAN
+}
+
+/// Evaluation context. Times are milliseconds since the epoch.
+pub struct Ctx<'a> {
+    /// The database.
+    pub db: &'a Db,
+    /// Database units per second.
+    pub per_second: i64,
+    /// First step.
+    pub start: i64,
+    /// Step width (> 0).
+    pub step: i64,
+    /// Number of steps.
+    pub steps: usize,
+    /// Lookback for instant selectors.
+    pub lookback: i64,
+    /// Polled between series; true stops the query.
+    pub cancel: &'a dyn Fn() -> bool,
+}
+
+/// Most samples a query may load.
+const MAX_SAMPLES: usize = 50_000_000;
+
+impl Ctx<'_> {
+    fn t(&self, i: usize) -> i64 {
+        self.start + self.step * i as i64
+    }
+
+    fn ms_to_units(&self, ms: i64) -> i64 {
+        let u = i128::from(ms) * i128::from(self.per_second) / 1000;
+        i64::try_from(u).unwrap_or(if u < 0 { i64::MIN } else { i64::MAX })
+    }
+
+    fn units_to_ms(&self, u: i64) -> i64 {
+        (i128::from(u) * 1000).div_euclid(i128::from(self.per_second)) as i64
+    }
+
+    /// Evaluates an expression.
+    pub fn eval(&self, e: &Expr) -> Result<Val, String> {
+        match e {
+            Expr::Num(v) => Ok(Val::Scalar(vec![*v; self.steps])),
+            Expr::Str(s) => Ok(Val::Str(s.clone())),
+            Expr::Vector(sel) => self.instant(sel),
+            Expr::Range(..) => {
+                Err("a range vector must be the argument of a function (e.g. rate)".into())
+            }
+            Expr::Neg(e) => Ok(match self.eval(e)? {
+                Val::Scalar(v) => Val::Scalar(v.into_iter().map(|x| -x).collect()),
+                Val::Vector(v) => Val::Vector(
+                    v.into_iter()
+                        .map(|mut s| {
+                            drop_name(&mut s.labels);
+                            s.values.iter_mut().flatten().for_each(|x| *x = -*x);
+                            s
+                        })
+                        .collect(),
+                ),
+                Val::Str(_) => return Err("unary minus on a string".into()),
+            }),
+            Expr::Call(name, args) => self.call(name, args),
+            Expr::Agg {
+                op,
+                param,
+                expr,
+                grouping,
+            } => self.aggregate(*op, param.as_deref(), expr, grouping),
+            Expr::Binary {
+                op,
+                lhs,
+                rhs,
+                return_bool,
+                matching,
+            } => {
+                let l = self.eval(lhs)?;
+                let r = self.eval(rhs)?;
+                self.binary(*op, l, r, *return_bool, matching)
+            }
+        }
+    }
+
+    /// The series of a selector with their samples in `[from, to]` (milliseconds, inclusive),
+    /// time-ordered.
+    pub fn select(
+        &self,
+        sel: &Selector,
+        from: i64,
+        to: i64,
+    ) -> Result<Vec<(Labels, Samples)>, String> {
+        let mut out = Vec::new();
+        let mut loaded = 0usize;
+        for (metric, table, field, ty) in resolve(self.db, &sel.matchers)? {
+            // Push equality matchers on tags down to the catalog.
+            let filters: Vec<TagFilter> = sel
+                .matchers
+                .iter()
+                .filter(|m| m.label != "__name__" && m.op == MatchOp::Eq && !m.value.is_empty())
+                .map(|m| TagFilter::Eq(m.label.clone(), m.value.clone()))
+                .collect();
+            let series = self
+                .db
+                .series_list(&table, &filters)
+                .map_err(|e| e.to_string())?;
+            for (id, tags) in series {
+                if !sel
+                    .matchers
+                    .iter()
+                    .filter(|m| m.label != "__name__")
+                    .all(|m| {
+                        m.matches(
+                            tags.iter()
+                                .find(|(k, _)| *k == m.label)
+                                .map_or("", |(_, v)| v.as_str()),
+                        )
+                    })
+                {
+                    continue;
+                }
+                if (self.cancel)() {
+                    return Err("query cancelled".into());
+                }
+                let rows = self
+                    .db
+                    .scan(id, self.ms_to_units(from), self.ms_to_units(to))
+                    .map_err(|e| e.to_string())?;
+                let mut samples = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let v = match r.values.get(field) {
+                        Some(Some(Value::F64(x))) => *x,
+                        Some(Some(Value::I64(x))) => *x as f64,
+                        Some(Some(Value::Bool(x))) => f64::from(u8::from(*x)),
+                        _ => continue,
+                    };
+                    samples.push((self.units_to_ms(r.ts), v));
+                }
+                let _ = ty;
+                loaded += samples.len();
+                if loaded > MAX_SAMPLES {
+                    return Err(format!("the query would load over {MAX_SAMPLES} samples"));
+                }
+                let mut labels: Labels = tags;
+                labels.push(("__name__".into(), metric.clone()));
+                labels.sort();
+                out.push((labels, samples));
+            }
+        }
+        Ok(out)
+    }
+
+    fn instant(&self, sel: &Selector) -> Result<Val, String> {
+        let from = self.start - sel.offset_ms - self.lookback + 1;
+        let to = self.t(self.steps - 1) - sel.offset_ms;
+        let mut out = Vec::new();
+        for (labels, samples) in self.select(sel, from, to)? {
+            let mut values = Vec::with_capacity(self.steps);
+            let mut hi = 0; // samples[..hi] have ts <= t
+            for i in 0..self.steps {
+                let t = self.t(i) - sel.offset_ms;
+                while hi < samples.len() && samples[hi].0 <= t {
+                    hi += 1;
+                }
+                values.push(match hi.checked_sub(1).map(|k| samples[k]) {
+                    Some((ts, v)) if ts > t - self.lookback && !is_stale(v) => Some(v),
+                    _ => None,
+                });
+            }
+            if values.iter().any(Option::is_some) {
+                out.push(Series { labels, values });
+            }
+        }
+        Ok(Val::Vector(out))
+    }
+
+    /// Applies `f` to the samples of each window `(t - range, t]` of a range selector.
+    fn over_range(&self, e: &Expr, f: &WindowFn<'_>, keep_name: bool) -> Result<Val, String> {
+        let Expr::Range(sel, range) = e else {
+            return Err("expected a range vector (e.g. x[5m])".into());
+        };
+        let from = self.start - sel.offset_ms - range + 1;
+        let to = self.t(self.steps - 1) - sel.offset_ms;
+        let mut out = Vec::new();
+        for (mut labels, samples) in self.select(sel, from, to)? {
+            let samples: Vec<(i64, f64)> = samples.into_iter().filter(|s| !is_stale(s.1)).collect();
+            let mut values = Vec::with_capacity(self.steps);
+            let (mut lo, mut hi) = (0, 0);
+            for i in 0..self.steps {
+                let t = self.t(i) - sel.offset_ms;
+                while hi < samples.len() && samples[hi].0 <= t {
+                    hi += 1;
+                }
+                while lo < hi && samples[lo].0 <= t - range {
+                    lo += 1;
+                }
+                values.push(if lo < hi {
+                    f(&samples[lo..hi], t - range, t)
+                } else {
+                    None
+                });
+            }
+            if values.iter().any(Option::is_some) {
+                if !keep_name {
+                    drop_name(&mut labels);
+                }
+                out.push(Series { labels, values });
+            }
+        }
+        Ok(Val::Vector(out))
+    }
+
+    fn scalar_arg(&self, args: &[Expr], i: usize, f: &str) -> Result<Vec<f64>, String> {
+        match args.get(i).map(|a| self.eval(a)).transpose()? {
+            Some(Val::Scalar(v)) => Ok(v),
+            _ => Err(format!("{f}: argument {} must be a scalar", i + 1)),
+        }
+    }
+
+    fn vector_arg(&self, args: &[Expr], i: usize, f: &str) -> Result<Vec<Series>, String> {
+        match args.get(i).map(|a| self.eval(a)).transpose()? {
+            Some(Val::Vector(v)) => Ok(v),
+            _ => Err(format!("{f}: argument {} must be an instant vector", i + 1)),
+        }
+    }
+
+    fn call(&self, name: &str, args: &[Expr]) -> Result<Val, String> {
+        let n_args = |n: usize| {
+            if args.len() == n {
+                Ok(())
+            } else {
+                Err(format!("{name} takes {n} argument(s)"))
+            }
+        };
+        let range_fn = |f: &WindowFn<'_>, keep: bool| {
+            n_args(1)?;
+            self.over_range(&args[0], f, keep)
+        };
+        match name {
+            "rate" => range_fn(&|s, a, b| extrapolated(s, a, b, true, true), false),
+            "increase" => range_fn(&|s, a, b| extrapolated(s, a, b, true, false), false),
+            "delta" => range_fn(&|s, a, b| extrapolated(s, a, b, false, false), false),
+            "irate" => range_fn(&|s, _, _| instant_delta(s, true), false),
+            "idelta" => range_fn(&|s, _, _| instant_delta(s, false), false),
+            "changes" => range_fn(
+                &|s, _, _| {
+                    Some(
+                        s.windows(2)
+                            .filter(|w| w[0].1 != w[1].1 && !(w[0].1.is_nan() && w[1].1.is_nan()))
+                            .count() as f64,
+                    )
+                },
+                false,
+            ),
+            "resets" => range_fn(
+                &|s, _, _| Some(s.windows(2).filter(|w| w[1].1 < w[0].1).count() as f64),
+                false,
+            ),
+            "avg_over_time" => range_fn(&|s, _, _| Some(mean(s.iter().map(|x| x.1))), false),
+            "sum_over_time" => range_fn(&|s, _, _| Some(s.iter().map(|x| x.1).sum()), false),
+            "min_over_time" => range_fn(&|s, _, _| s.iter().map(|x| x.1).reduce(pmin), false),
+            "max_over_time" => range_fn(&|s, _, _| s.iter().map(|x| x.1).reduce(pmax), false),
+            "count_over_time" => range_fn(&|s, _, _| Some(s.len() as f64), false),
+            "last_over_time" => range_fn(&|s, _, _| s.last().map(|x| x.1), true),
+            "present_over_time" => range_fn(&|_, _, _| Some(1.0), false),
+            "stddev_over_time" => range_fn(
+                &|s, _, _| Some(variance(s.iter().map(|x| x.1)).sqrt()),
+                false,
+            ),
+            "stdvar_over_time" => range_fn(&|s, _, _| Some(variance(s.iter().map(|x| x.1))), false),
+            "quantile_over_time" => {
+                n_args(2)?;
+                let q = self.scalar_arg(args, 0, name)?;
+                // φ varies per step: evaluate per step through the window function.
+                let Expr::Range(..) = &args[1] else {
+                    return Err("quantile_over_time: argument 2 must be a range vector".into());
+                };
+                let phi = q.first().copied().unwrap_or(f64::NAN);
+                if q.iter().any(|x| x.to_bits() != phi.to_bits()) {
+                    return Err("quantile_over_time: φ must be constant".into());
+                }
+                self.over_range(
+                    &args[1],
+                    &|s, _, _| Some(quantile(phi, s.iter().map(|x| x.1).collect())),
+                    false,
+                )
+            }
+            "abs" | "ceil" | "floor" | "exp" | "ln" | "log2" | "log10" | "sqrt" | "sgn" => {
+                n_args(1)?;
+                let f: fn(f64) -> f64 = match name {
+                    "abs" => f64::abs,
+                    "ceil" => f64::ceil,
+                    "floor" => f64::floor,
+                    "exp" => f64::exp,
+                    "ln" => f64::ln,
+                    "log2" => f64::log2,
+                    "log10" => f64::log10,
+                    "sqrt" => f64::sqrt,
+                    _ => |x: f64| {
+                        if x > 0.0 {
+                            1.0
+                        } else if x < 0.0 {
+                            -1.0
+                        } else {
+                            x
+                        }
+                    },
+                };
+                Ok(Val::Vector(map_values(
+                    self.vector_arg(args, 0, name)?,
+                    |x, _| Some(f(x)),
+                )))
+            }
+            "round" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err("round takes 1 or 2 arguments".into());
+                }
+                let to = if args.len() == 2 {
+                    self.scalar_arg(args, 1, name)?
+                } else {
+                    vec![1.0; self.steps]
+                };
+                Ok(Val::Vector(map_values(
+                    self.vector_arg(args, 0, name)?,
+                    |x, i| {
+                        let t = 1.0 / to[i];
+                        Some((x * t + 0.5).floor() / t)
+                    },
+                )))
+            }
+            "clamp" => {
+                n_args(3)?;
+                let (lo, hi) = (
+                    self.scalar_arg(args, 1, name)?,
+                    self.scalar_arg(args, 2, name)?,
+                );
+                Ok(Val::Vector(map_values(
+                    self.vector_arg(args, 0, name)?,
+                    |x, i| (lo[i] <= hi[i]).then(|| x.max(lo[i]).min(hi[i])),
+                )))
+            }
+            "clamp_min" | "clamp_max" => {
+                n_args(2)?;
+                let b = self.scalar_arg(args, 1, name)?;
+                let min = name == "clamp_min";
+                Ok(Val::Vector(map_values(
+                    self.vector_arg(args, 0, name)?,
+                    |x, i| Some(if min { x.max(b[i]) } else { x.min(b[i]) }),
+                )))
+            }
+            "scalar" => {
+                n_args(1)?;
+                let v = self.vector_arg(args, 0, name)?;
+                Ok(Val::Scalar(
+                    (0..self.steps)
+                        .map(|i| {
+                            let mut it = v.iter().filter_map(|s| s.values[i]);
+                            match (it.next(), it.next()) {
+                                (Some(x), None) => x,
+                                _ => f64::NAN,
+                            }
+                        })
+                        .collect(),
+                ))
+            }
+            "vector" => {
+                n_args(1)?;
+                let s = self.scalar_arg(args, 0, name)?;
+                Ok(Val::Vector(vec![Series {
+                    labels: Vec::new(),
+                    values: s.into_iter().map(Some).collect(),
+                }]))
+            }
+            "time" => {
+                n_args(0)?;
+                Ok(Val::Scalar(
+                    (0..self.steps).map(|i| self.t(i) as f64 / 1000.0).collect(),
+                ))
+            }
+            "sort" | "sort_desc" => {
+                n_args(1)?;
+                let mut v = self.vector_arg(args, 0, name)?;
+                let key = |s: &Series| s.values.first().copied().flatten().unwrap_or(f64::NAN);
+                v.sort_by(|a, b| key(a).total_cmp(&key(b)));
+                if name == "sort_desc" {
+                    v.reverse();
+                }
+                Ok(Val::Vector(v))
+            }
+            "absent" => {
+                n_args(1)?;
+                let v = self.vector_arg(args, 0, name)?;
+                let labels: Labels = match &args[0] {
+                    Expr::Vector(sel) => {
+                        let mut l: Labels = sel
+                            .matchers
+                            .iter()
+                            .filter(|m| m.op == MatchOp::Eq && m.label != "__name__")
+                            .map(|m| (m.label.clone(), m.value.clone()))
+                            .collect();
+                        l.sort();
+                        l.dedup_by(|a, b| a.0 == b.0);
+                        l
+                    }
+                    _ => Vec::new(),
+                };
+                let values: Vec<Option<f64>> = (0..self.steps)
+                    .map(|i| (!v.iter().any(|s| s.values[i].is_some())).then_some(1.0))
+                    .collect();
+                Ok(Val::Vector(if values.iter().any(Option::is_some) {
+                    vec![Series { labels, values }]
+                } else {
+                    Vec::new()
+                }))
+            }
+            "histogram_quantile" => {
+                n_args(2)?;
+                let q = self.scalar_arg(args, 0, name)?;
+                let v = self.vector_arg(args, 1, name)?;
+                Ok(Val::Vector(histogram_quantile(&q, v, self.steps)))
+            }
+            _ => Err(format!("unknown or unsupported function {name}")),
+        }
+    }
+
+    fn aggregate(
+        &self,
+        op: AggOp,
+        param: Option<&Expr>,
+        expr: &Expr,
+        grouping: &Grouping,
+    ) -> Result<Val, String> {
+        let Val::Vector(input) = self.eval(expr)? else {
+            return Err("aggregations take an instant vector".into());
+        };
+        let param = match param {
+            Some(p) => match self.eval(p)? {
+                Val::Scalar(v) => Some(v),
+                _ => return Err("the aggregation parameter must be a scalar".into()),
+            },
+            None => None,
+        };
+        let group_of = |l: &Labels| -> Labels {
+            match grouping {
+                Grouping::None => Vec::new(),
+                Grouping::By(keys) => l
+                    .iter()
+                    .filter(|(k, _)| keys.contains(k))
+                    .cloned()
+                    .collect(),
+                Grouping::Without(keys) => l
+                    .iter()
+                    .filter(|(k, _)| k != "__name__" && !keys.contains(k))
+                    .cloned()
+                    .collect(),
+            }
+        };
+        let mut groups: BTreeMap<Labels, Vec<usize>> = BTreeMap::new();
+        for (i, s) in input.iter().enumerate() {
+            groups.entry(group_of(&s.labels)).or_default().push(i);
+        }
+        if matches!(op, AggOp::Topk | AggOp::Bottomk) {
+            let k = param.ok_or("topk/bottomk need k")?;
+            let mut out: Vec<Series> = input
+                .iter()
+                .map(|s| Series {
+                    labels: s.labels.clone(),
+                    values: vec![None; self.steps],
+                })
+                .collect();
+            for members in groups.values() {
+                for step in 0..self.steps {
+                    let kk = k[step];
+                    if kk.is_nan() || kk < 1.0 {
+                        continue;
+                    }
+                    let mut vals: Vec<(f64, usize)> = members
+                        .iter()
+                        .filter_map(|&i| input[i].values[step].map(|v| (v, i)))
+                        .collect();
+                    // NaN sorts last either way.
+                    vals.sort_by(|a, b| {
+                        let o = if op == AggOp::Topk {
+                            b.0.total_cmp(&a.0)
+                        } else {
+                            a.0.total_cmp(&b.0)
+                        };
+                        match (a.0.is_nan(), b.0.is_nan()) {
+                            (true, false) => std::cmp::Ordering::Greater,
+                            (false, true) => std::cmp::Ordering::Less,
+                            _ => o,
+                        }
+                    });
+                    for &(v, i) in vals.iter().take(kk.min(1e9) as usize) {
+                        out[i].values[step] = Some(v);
+                    }
+                }
+            }
+            out.retain(|s| s.values.iter().any(Option::is_some));
+            return Ok(Val::Vector(out));
+        }
+        let mut out = Vec::new();
+        for (labels, members) in groups {
+            let mut values = Vec::with_capacity(self.steps);
+            for step in 0..self.steps {
+                let xs: Vec<f64> = members
+                    .iter()
+                    .filter_map(|&i| input[i].values[step])
+                    .collect();
+                if xs.is_empty() {
+                    values.push(None);
+                    continue;
+                }
+                values.push(Some(match op {
+                    AggOp::Sum => xs.iter().sum(),
+                    AggOp::Avg => mean(xs.iter().copied()),
+                    AggOp::Min => xs.iter().copied().reduce(pmin).unwrap_or(f64::NAN),
+                    AggOp::Max => xs.iter().copied().reduce(pmax).unwrap_or(f64::NAN),
+                    AggOp::Count => xs.len() as f64,
+                    AggOp::Group => 1.0,
+                    AggOp::Stddev => variance(xs.iter().copied()).sqrt(),
+                    AggOp::Stdvar => variance(xs.iter().copied()),
+                    AggOp::Quantile => quantile(param.as_ref().map_or(f64::NAN, |p| p[step]), xs),
+                    AggOp::Topk | AggOp::Bottomk => unreachable!("handled above"),
+                }));
+            }
+            if values.iter().any(Option::is_some) {
+                out.push(Series { labels, values });
+            }
+        }
+        Ok(Val::Vector(out))
+    }
+
+    fn binary(
+        &self,
+        op: BinOp,
+        l: Val,
+        r: Val,
+        return_bool: bool,
+        m: &Matching,
+    ) -> Result<Val, String> {
+        match (l, r) {
+            (Val::Scalar(a), Val::Scalar(b)) => {
+                if op.is_comparison() && !return_bool {
+                    return Err("comparisons between scalars need the bool modifier".into());
+                }
+                if op.is_set() {
+                    return Err("set operators need vectors".into());
+                }
+                Ok(Val::Scalar(
+                    a.iter()
+                        .zip(&b)
+                        .map(|(&x, &y)| arith(op, x, y).unwrap_or(f64::NAN))
+                        .collect(),
+                ))
+            }
+            (Val::Vector(v), Val::Scalar(s)) | (Val::Scalar(s), Val::Vector(v)) if op.is_set() => {
+                let _ = (v, s);
+                Err("set operators need vectors on both sides".into())
+            }
+            (Val::Vector(v), Val::Scalar(s)) => {
+                Ok(Val::Vector(vector_scalar(op, v, &s, return_bool, false)))
+            }
+            (Val::Scalar(s), Val::Vector(v)) => {
+                Ok(Val::Vector(vector_scalar(op, v, &s, return_bool, true)))
+            }
+            (Val::Vector(a), Val::Vector(b)) => {
+                if op.is_set() {
+                    Ok(Val::Vector(set_op(op, a, b, m, self.steps)))
+                } else {
+                    vector_vector(op, a, b, return_bool, m, self.steps).map(Val::Vector)
+                }
+            }
+            _ => Err("operands must be numbers or vectors".into()),
+        }
+    }
+}
+
+/// The (metric name, table, field index, type) pairs a selector's `__name__` matchers select.
+fn resolve(
+    db: &Db,
+    matchers: &[Matcher],
+) -> Result<Vec<(String, String, usize, ColumnType)>, String> {
+    let names: Vec<&Matcher> = matchers.iter().filter(|m| m.label == "__name__").collect();
+    // A plain name: look it up directly.
+    if let Some(m) = names.iter().find(|m| m.op == MatchOp::Eq) {
+        let Some(hit) = resolve_name(db, &m.value)? else {
+            return Ok(Vec::new());
+        };
+        return Ok(if names.iter().all(|m| m.matches(&hit.0)) {
+            vec![hit]
+        } else {
+            Vec::new()
+        });
+    }
+    Ok(metric_names(db)?
+        .into_iter()
+        .filter(|(n, ..)| names.iter().all(|m| m.matches(n)))
+        .collect())
+}
+
+fn numeric(t: ColumnType) -> bool {
+    t != ColumnType::Str
+}
+
+/// Every metric: `(name, table, field, type)`.
+pub fn metric_names(db: &Db) -> Result<Vec<(String, String, usize, ColumnType)>, String> {
+    let mut out = Vec::new();
+    for t in db.tables().map_err(|e| e.to_string())? {
+        for (i, f) in t.fields.iter().enumerate() {
+            if !numeric(f.column_type) {
+                continue;
+            }
+            let name = if f.name == "value" {
+                t.name.clone()
+            } else {
+                format!("{}_{}", t.name, f.name)
+            };
+            out.push((name, t.name.clone(), i, f.column_type));
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_name(
+    db: &Db,
+    name: &str,
+) -> Result<Option<(String, String, usize, ColumnType)>, String> {
+    let field_of = |table: &str, field: &str| -> Result<Option<(usize, ColumnType)>, String> {
+        Ok(db.table(table).map_err(|e| e.to_string())?.and_then(|t| {
+            t.fields
+                .iter()
+                .position(|f| f.name == field && numeric(f.column_type))
+                .map(|i| (i, t.fields[i].column_type))
+        }))
+    };
+    if let Some((i, ty)) = field_of(name, "value")? {
+        return Ok(Some((name.to_owned(), name.to_owned(), i, ty)));
+    }
+    // <table>_<field>: the longest table name first.
+    for (pos, _) in name
+        .match_indices('_')
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let (table, field) = (&name[..pos], &name[pos + 1..]);
+        if field.is_empty() || field == "value" {
+            continue;
+        }
+        if let Some((i, ty)) = field_of(table, field)? {
+            return Ok(Some((name.to_owned(), table.to_owned(), i, ty)));
+        }
+    }
+    Ok(None)
+}
+
+fn drop_name(l: &mut Labels) {
+    l.retain(|(k, _)| k != "__name__");
+}
+
+fn map_values(v: Vec<Series>, f: impl Fn(f64, usize) -> Option<f64>) -> Vec<Series> {
+    v.into_iter()
+        .filter_map(|mut s| {
+            drop_name(&mut s.labels);
+            for (i, x) in s.values.iter_mut().enumerate() {
+                *x = x.and_then(|v| f(v, i));
+            }
+            s.values.iter().any(Option::is_some).then_some(s)
+        })
+        .collect()
+}
+
+fn pmin(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b < a { b } else { a }
+}
+
+fn pmax(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b > a { b } else { a }
+}
+
+fn mean(xs: impl Iterator<Item = f64>) -> f64 {
+    let (mut n, mut m) = (0.0, 0.0);
+    for x in xs {
+        n += 1.0;
+        m += (x - m) / n; // incremental: no overflow for large values
+    }
+    if n == 0.0 { f64::NAN } else { m }
+}
+
+fn variance(xs: impl Iterator<Item = f64>) -> f64 {
+    let (mut n, mut m, mut m2) = (0.0, 0.0, 0.0);
+    for x in xs {
+        n += 1.0;
+        let d = x - m;
+        m += d / n;
+        m2 += d * (x - m);
+    }
+    if n == 0.0 { f64::NAN } else { m2 / n }
+}
+
+/// Prometheus' quantile: linear interpolation between closest ranks.
+fn quantile(q: f64, mut xs: Vec<f64>) -> f64 {
+    if xs.is_empty() || q.is_nan() {
+        return f64::NAN;
+    }
+    if q < 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if q > 1.0 {
+        return f64::INFINITY;
+    }
+    xs.sort_by(f64::total_cmp);
+    let n = xs.len() as f64;
+    let rank = q * (n - 1.0);
+    let lo = rank.floor().max(0.0) as usize;
+    let hi = (lo + 1).min(xs.len() - 1);
+    let w = rank - rank.floor();
+    xs[lo] * (1.0 - w) + xs[hi] * w
+}
+
+/// Prometheus' extrapolatedRate (rate, increase, delta) over `(range_start, range_end]`.
+fn extrapolated(
+    s: &[(i64, f64)],
+    range_start: i64,
+    range_end: i64,
+    counter: bool,
+    rate: bool,
+) -> Option<f64> {
+    if s.len() < 2 {
+        return None;
+    }
+    let (first, last) = (s[0], s[s.len() - 1]);
+    let mut result = last.1 - first.1;
+    if counter {
+        for w in s.windows(2) {
+            if w[1].1 < w[0].1 {
+                result += w[0].1;
+            }
+        }
+    }
+    let secs = |ms: i64| ms as f64 / 1000.0;
+    let mut to_start = secs(first.0 - range_start);
+    let to_end = secs(range_end - last.0);
+    let sampled = secs(last.0 - first.0);
+    let avg = sampled / (s.len() - 1) as f64;
+    if counter && result > 0.0 && first.1 >= 0.0 {
+        let to_zero = sampled * (first.1 / result);
+        if to_zero < to_start {
+            to_start = to_zero;
+        }
+    }
+    let threshold = avg * 1.1;
+    let mut interval = sampled;
+    interval += if to_start < threshold {
+        to_start
+    } else {
+        avg / 2.0
+    };
+    interval += if to_end < threshold {
+        to_end
+    } else {
+        avg / 2.0
+    };
+    let mut factor = interval / sampled;
+    if rate {
+        factor /= secs(range_end - range_start);
+    }
+    Some(result * factor)
+}
+
+/// irate / idelta from the last two samples.
+fn instant_delta(s: &[(i64, f64)], rate: bool) -> Option<f64> {
+    if s.len() < 2 {
+        return None;
+    }
+    let (a, b) = (s[s.len() - 2], s[s.len() - 1]);
+    if !rate {
+        return Some(b.1 - a.1);
+    }
+    let d = if b.1 < a.1 { b.1 } else { b.1 - a.1 };
+    let dt = (b.0 - a.0) as f64 / 1000.0;
+    (dt > 0.0).then(|| d / dt)
+}
+
+/// `a op b`; `None` for a false comparison.
+fn arith(op: BinOp, a: f64, b: f64) -> Option<f64> {
+    Some(match op {
+        BinOp::Add => a + b,
+        BinOp::Sub => a - b,
+        BinOp::Mul => a * b,
+        BinOp::Div => a / b,
+        BinOp::Mod => a % b,
+        BinOp::Pow => a.powf(b),
+        BinOp::Eq => return (a == b).then_some(1.0),
+        BinOp::Ne => return (a != b).then_some(1.0),
+        BinOp::Gt => return (a > b).then_some(1.0),
+        BinOp::Lt => return (a < b).then_some(1.0),
+        BinOp::Ge => return (a >= b).then_some(1.0),
+        BinOp::Le => return (a <= b).then_some(1.0),
+        BinOp::And | BinOp::Or | BinOp::Unless => return None,
+    })
+}
+
+/// A binary operation's result for one pair: `None` = dropped.
+fn combine(op: BinOp, l: f64, r: f64, return_bool: bool) -> Option<f64> {
+    if op.is_comparison() {
+        let hit = arith(op, l, r).is_some();
+        if return_bool {
+            Some(f64::from(u8::from(hit)))
+        } else {
+            hit.then_some(l)
+        }
+    } else {
+        arith(op, l, r)
+    }
+}
+
+fn vector_scalar(
+    op: BinOp,
+    v: Vec<Series>,
+    s: &[f64],
+    return_bool: bool,
+    scalar_left: bool,
+) -> Vec<Series> {
+    v.into_iter()
+        .filter_map(|mut ser| {
+            if !op.is_comparison() || return_bool {
+                drop_name(&mut ser.labels);
+            }
+            for (i, x) in ser.values.iter_mut().enumerate() {
+                *x = x.and_then(|v| {
+                    let (l, r) = if scalar_left { (s[i], v) } else { (v, s[i]) };
+                    // A filtering comparison keeps the vector's value.
+                    if op.is_comparison() && !return_bool {
+                        arith(op, l, r).map(|_| v)
+                    } else {
+                        combine(op, l, r, return_bool)
+                    }
+                });
+            }
+            ser.values.iter().any(Option::is_some).then_some(ser)
+        })
+        .collect()
+}
+
+/// The labels vector matching compares.
+fn signature(l: &Labels, m: &Matching) -> Labels {
+    match &m.on {
+        Some((true, keys)) => l
+            .iter()
+            .filter(|(k, _)| keys.contains(k))
+            .cloned()
+            .collect(),
+        Some((false, keys)) => l
+            .iter()
+            .filter(|(k, _)| k != "__name__" && !keys.contains(k))
+            .cloned()
+            .collect(),
+        None => l.iter().filter(|(k, _)| k != "__name__").cloned().collect(),
+    }
+}
+
+fn set_op(op: BinOp, a: Vec<Series>, b: Vec<Series>, m: &Matching, steps: usize) -> Vec<Series> {
+    let sb: Vec<Labels> = b.iter().map(|s| signature(&s.labels, m)).collect();
+    let sa: Vec<Labels> = a.iter().map(|s| signature(&s.labels, m)).collect();
+    let present = |sigs: &[Labels], v: &[Series], sig: &Labels, step: usize| {
+        sigs.iter()
+            .zip(v)
+            .any(|(s, ser)| s == sig && ser.values[step].is_some())
+    };
+    let mut out = Vec::new();
+    for (i, s) in a.iter().enumerate() {
+        let mut values = s.values.clone();
+        for (step, x) in values.iter_mut().enumerate() {
+            let hit = present(&sb, &b, &sa[i], step);
+            let keep = match op {
+                BinOp::And => hit,
+                BinOp::Unless => !hit,
+                _ => true,
+            };
+            if !keep {
+                *x = None;
+            }
+        }
+        if values.iter().any(Option::is_some) {
+            out.push(Series {
+                labels: s.labels.clone(),
+                values,
+            });
+        }
+    }
+    if op == BinOp::Or {
+        for (j, s) in b.iter().enumerate() {
+            let values: Vec<Option<f64>> = (0..steps)
+                .map(|step| {
+                    if present(&sa, &a, &sb[j], step) {
+                        None
+                    } else {
+                        s.values[step]
+                    }
+                })
+                .collect();
+            if values.iter().any(Option::is_some) {
+                out.push(Series {
+                    labels: s.labels.clone(),
+                    values,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn vector_vector(
+    op: BinOp,
+    a: Vec<Series>,
+    b: Vec<Series>,
+    return_bool: bool,
+    m: &Matching,
+    steps: usize,
+) -> Result<Vec<Series>, String> {
+    // The "many" side and the "one" side; `swap` when group_right.
+    let (many, one, swap) = match &m.group {
+        Some((false, _)) => (b, a, true),
+        _ => (a, b, false),
+    };
+    let sig_one: Vec<Labels> = one.iter().map(|s| signature(&s.labels, m)).collect();
+    let sig_many: Vec<Labels> = many.iter().map(|s| signature(&s.labels, m)).collect();
+    let mut out: BTreeMap<Labels, Vec<Option<f64>>> = BTreeMap::new();
+    for step in 0..steps {
+        // Signature -> the one-side series with a value now.
+        let mut idx: BTreeMap<&Labels, usize> = BTreeMap::new();
+        for (j, s) in one.iter().enumerate() {
+            if s.values[step].is_some() && idx.insert(&sig_one[j], j).is_some() {
+                return Err(format!(
+                    "many-to-many matching not allowed: several series on the {} side match {:?}",
+                    if swap { "left" } else { "right" },
+                    sig_one[j]
+                ));
+            }
+        }
+        let mut seen: BTreeMap<&Labels, usize> = BTreeMap::new();
+        for (i, s) in many.iter().enumerate() {
+            let Some(x) = s.values[step] else { continue };
+            let Some(&j) = idx.get(&sig_many[i]) else {
+                continue;
+            };
+            if m.group.is_none() {
+                let n = seen.entry(&sig_many[i]).or_insert(0);
+                *n += 1;
+                if *n > 1 {
+                    return Err("found duplicate series for the match group; use group_left/group_right for many-to-one matching".into());
+                }
+            }
+            let y = one[j].values[step].unwrap_or(f64::NAN);
+            let (l, r) = if swap { (y, x) } else { (x, y) };
+            let Some(v) = combine(op, l, r, return_bool) else {
+                continue;
+            };
+            // A filtering comparison keeps the left side's value.
+            let v = if op.is_comparison() && !return_bool {
+                l
+            } else {
+                v
+            };
+            let mut labels = s.labels.clone();
+            if !op.is_comparison() || return_bool {
+                drop_name(&mut labels);
+            }
+            match &m.group {
+                None => match &m.on {
+                    Some((true, keys)) => labels.retain(|(k, _)| keys.contains(k)),
+                    Some((false, keys)) => labels.retain(|(k, _)| !keys.contains(k)),
+                    None => {}
+                },
+                Some((_, extra)) => {
+                    for k in extra {
+                        labels.retain(|(n, _)| n != k);
+                        if let Some(p) = one[j].labels.iter().find(|(n, _)| n == k) {
+                            labels.push(p.clone());
+                        }
+                    }
+                    labels.sort();
+                }
+            }
+            out.entry(labels).or_insert_with(|| vec![None; steps])[step] = Some(v);
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|(labels, values)| Series { labels, values })
+        .collect())
+}
+
+/// Classic-histogram quantiles from `_bucket` series with `le` labels.
+fn histogram_quantile(q: &[f64], v: Vec<Series>, steps: usize) -> Vec<Series> {
+    let mut groups: BTreeMap<Labels, Vec<(f64, usize)>> = BTreeMap::new();
+    for (i, s) in v.iter().enumerate() {
+        let Some(le) = s.labels.iter().find(|(k, _)| k == "le").and_then(|(_, v)| {
+            if v == "+Inf" || v == "Inf" {
+                Some(f64::INFINITY)
+            } else {
+                v.parse::<f64>().ok()
+            }
+        }) else {
+            continue;
+        };
+        let key: Labels = s
+            .labels
+            .iter()
+            .filter(|(k, _)| k != "le" && k != "__name__")
+            .cloned()
+            .collect();
+        groups.entry(key).or_default().push((le, i));
+    }
+    let mut out = Vec::new();
+    for (labels, mut buckets) in groups {
+        buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let values: Vec<Option<f64>> = (0..steps)
+            .map(|step| {
+                let bs: Vec<(f64, f64)> = buckets
+                    .iter()
+                    .filter_map(|&(le, i)| v[i].values[step].map(|c| (le, c)))
+                    .collect();
+                bucket_quantile(q[step], &bs)
+            })
+            .collect();
+        if values.iter().any(Option::is_some) {
+            out.push(Series { labels, values });
+        }
+    }
+    out
+}
+
+/// Prometheus' bucketQuantile over (upper bound, cumulative count), sorted by bound.
+fn bucket_quantile(q: f64, b: &[(f64, f64)]) -> Option<f64> {
+    if q.is_nan() {
+        return Some(f64::NAN);
+    }
+    if q < 0.0 {
+        return Some(f64::NEG_INFINITY);
+    }
+    if q > 1.0 {
+        return Some(f64::INFINITY);
+    }
+    if b.len() < 2 || b.last()?.0 != f64::INFINITY {
+        return if b.is_empty() { None } else { Some(f64::NAN) };
+    }
+    // Counts must be monotonic: fix small decreases as Prometheus does.
+    let mut b = b.to_vec();
+    for i in 1..b.len() {
+        if b[i].1 < b[i - 1].1 {
+            b[i].1 = b[i - 1].1;
+        }
+    }
+    let total = b.last()?.1;
+    if total == 0.0 {
+        return Some(f64::NAN);
+    }
+    let rank = q * total;
+    let k = b.iter().position(|x| x.1 >= rank).unwrap_or(b.len() - 1);
+    if k == b.len() - 1 {
+        return Some(b[b.len() - 2].0);
+    }
+    if k == 0 && b[0].0 <= 0.0 {
+        return Some(b[0].0);
+    }
+    let (start, count_start) = if k == 0 {
+        (0.0, 0.0)
+    } else {
+        (b[k - 1].0, b[k - 1].1)
+    };
+    let (end, count_end) = b[k];
+    let in_bucket = count_end - count_start;
+    if in_bucket == 0.0 {
+        return Some(end);
+    }
+    Some(start + (end - start) * ((rank - count_start) / in_bucket))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn rate_extrapolation_matches_prometheus() {
+        // A counter rising 1/s, sampled every 10 s from t=5 s to t=55 s, window (0, 60 s].
+        let s: Vec<(i64, f64)> = (0..6)
+            .map(|i| (5_000 + i * 10_000, (5 + i * 10) as f64))
+            .collect();
+        // sampled 50 s, avg 10 s; to_start 5 s and to_end 5 s are under 11 s: extrapolate to 60 s.
+        let inc = extrapolated(&s, 0, 60_000, true, false).unwrap();
+        assert!((inc - 60.0).abs() < 1e-9, "{inc}");
+        let r = extrapolated(&s, 0, 60_000, true, true).unwrap();
+        assert!((r - 1.0).abs() < 1e-9, "{r}");
+        // A reset: 0..50 then back to 5: increase counts the reset.
+        let s = [(0, 40.0), (10_000, 50.0), (20_000, 5.0)];
+        let inc = extrapolated(&s, -5_000, 25_000, true, false).unwrap();
+        // raw 15 (10 + 5 after reset); interval 20 s + 5 + 5 = 30 s.
+        assert!((inc - 15.0 * 30.0 / 20.0).abs() < 1e-9, "{inc}");
+        assert_eq!(instant_delta(&[(0, 10.0), (2_000, 4.0)], true), Some(2.0));
+    }
+
+    #[test]
+    fn quantiles() {
+        assert_eq!(quantile(0.5, vec![1.0, 2.0, 3.0, 4.0]), 2.5);
+        assert_eq!(quantile(1.0, vec![3.0, 1.0]), 3.0);
+        let b = [
+            (0.1, 10.0),
+            (0.5, 50.0),
+            (1.0, 90.0),
+            (f64::INFINITY, 100.0),
+        ];
+        assert_eq!(bucket_quantile(0.5, &b), Some(0.5));
+        let p9 = bucket_quantile(0.9, &b).unwrap();
+        assert!((p9 - 1.0).abs() < 1e-9);
+        // Rank in the +Inf bucket: the highest finite bound.
+        assert_eq!(bucket_quantile(0.99, &b), Some(1.0));
+    }
+}

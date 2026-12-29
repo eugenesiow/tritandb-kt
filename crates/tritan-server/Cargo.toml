@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 tritan = { path = "../tritan" }
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+regex-lite = "0.1"
 
 [lints]
 workspace = true

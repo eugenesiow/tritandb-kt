@@ -14,6 +14,10 @@
 //!   body. Results stream in chunks of about 1 MB ([`output`]); a client that disconnects
 //!   cancels the query.
 //!
+//! Prometheus: remote write 1.0 and 2.0 on `POST /api/v1/write`, and the query API
+//! (`/api/v1/query`, `query_range`, `series`, `labels`, `label/<name>/values`) over a PromQL
+//! subset; see [`prom`].
+//!
 //! Operations: `GET /ping`, `/health`, `/metrics`.
 //!
 //! The server is one process over one database directory. Connections are served one thread
@@ -27,6 +31,7 @@ pub mod json;
 pub mod lp;
 pub mod metrics;
 pub mod output;
+pub mod prom;
 pub mod sql;
 pub mod timefmt;
 
@@ -69,11 +74,12 @@ impl Default for Config {
 }
 
 /// Shared state of the request handlers.
-struct State {
+pub(crate) struct State {
     db: Db,
     ingest: Ingest,
     metrics: Arc<Metrics>,
     precision: Precision,
+    max_body: usize,
 }
 
 /// A running server.
@@ -98,6 +104,7 @@ impl Server {
             ingest,
             metrics,
             precision,
+            max_body: cfg.max_body,
         });
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = Arc::clone(&stop);
@@ -203,6 +210,17 @@ enum Handled {
 fn route(req: &Request, st: &State, conn: &mut Conn, keep: bool) -> Handled {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET" | "POST", "/api/v1/sql" | "/api/v3/query_sql") => sql_query(req, st, conn, keep),
+        (_, p) if p.starts_with("/api/v1/") => {
+            let polls = std::cell::Cell::new(0u32);
+            let cancel = || {
+                polls.set(polls.get().wrapping_add(1));
+                polls.get() % 16 == 0 && conn.peer_closed()
+            };
+            match prom::route(req, st, &cancel) {
+                Some(r) => Handled::Whole(r),
+                None => Handled::Whole(route_whole(req, st)),
+            }
+        }
         _ => Handled::Whole(route_whole(req, st)),
     }
 }
@@ -284,7 +302,7 @@ fn precision_per_second(api: Api, p: Option<&str>) -> Option<i64> {
 
 /// Converts `ts` (in units with `per_second` per second, or `-n` seconds per unit) to the
 /// database's units, flooring. `None` if out of range.
-fn convert_ts(ts: i64, per_second: i64, db_per_second: i64) -> Option<i64> {
+pub(crate) fn convert_ts(ts: i64, per_second: i64, db_per_second: i64) -> Option<i64> {
     let (num, den) = if per_second < 0 {
         (i128::from(-per_second) * i128::from(db_per_second), 1)
     } else {
@@ -303,7 +321,7 @@ fn auto_per_second(ts: i64) -> i64 {
     }
 }
 
-fn now_ns() -> i64 {
+pub(crate) fn now_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
