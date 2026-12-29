@@ -23,11 +23,11 @@ algorithms. It runs anywhere on ARM or x86, as an embedded library or as a serve
 | `crates/tritan-storage` | Storage engine: WAL, catalog, per-series hourly head buffers, sealing into day partitions, checkpoints, retention, crash recovery |
 | `crates/tritan-query` | Query engine: tag filters over postings, raw scans, aggregates (count, sum, avg, min, max, first, last, time-weighted average, M4) per `time_bucket` answered from block summaries, fill, Eckner SMA/EMA |
 | `crates/tritan` | The embedded API: a thread-safe `Db` handle, `Writer` batches, `Query` builder, columnar `RecordBatch` results |
+| `crates/tritan-server` | The HTTP server: InfluxDB line protocol, Prometheus remote write/read and query API (PromQL), SQL with json/jsonl/csv/Arrow output, InfluxQL |
 | `crates/tritan-sim` | Deterministic simulation: fault-injecting file system (torn and lost writes, fsync errors, power loss, process crashes) and a manual clock |
 | `wiki/` | LLM-maintained research wiki ([index](wiki/index.md)) |
 | `paper/` | The TritanDB paper |
 
-The server (`tritan-server`) arrives in M5.
 
 ## Use it as a library
 
@@ -49,6 +49,20 @@ while let Some(batch) = rows.next_batch()? { /* batch.ts, batch.column("avg(temp
 ```
 
 Writes to an existing timestamp merge field by field: the last non-null value wins.
+
+## Run the server
+
+```sh
+cargo run --release -p tritan-server -- --dir data/ --listen 127.0.0.1:8086
+curl -XPOST 'localhost:8086/write?precision=s' --data-binary 'cpu,host=a usage=12.5 1767225600'
+curl -G localhost:8086/api/v1/sql --data-urlencode "q=SELECT time_bucket('1 hour', time) AS t, avg(usage) FROM cpu GROUP BY t" -d format=csv
+curl -G localhost:8086/query --data-urlencode "q=SELECT mean(usage) FROM cpu WHERE time > now() - 1h GROUP BY time(5m)"
+curl -G localhost:8086/api/v1/query --data-urlencode 'query=rate(cpu_usage[5m])'
+```
+
+Prometheus can use it as a remote-write target (`/api/v1/write`) and Grafana as a Prometheus
+data source. Writes are fsynced before they are acknowledged unless `--sync <secs>` is given;
+`--help` lists the other flags. Metrics for the server itself are on `/metrics`.
 
 ## Build
 

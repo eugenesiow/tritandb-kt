@@ -105,3 +105,7 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2026-12-29] decision | Python and Node bindings (M5b)
 - Owner's decision: in-process Python (PyO3 + maturin) then Node (napi-rs) bindings in separate crates, after the M5 server so the API has settled. Arrow results cross without copying; no hand-written C ABI until a Go or C# user asks. Until then, both languages use the M5 server APIs with existing clients. [[rebuild-plan]] gains milestone M5b.
+
+## [2026-12-29] build | M5 server surfaces (`tritan-server`)
+- Line-protocol ingest (InfluxDB v1/v2/v3), Prometheus remote write 1.0/2.0 and remote read, the Prometheus query API over PromQL, SQL with json/jsonl/csv/Arrow output, and InfluxQL on `/query`. Tables can gain fields (WAL record kind 4); DST and the query differential cover it. All protocols are hand-written; the release binary is 768 KB.
+- HTTP ingest: 0.48M points/s with an fsync per commit, 0.88M with 1 s sync, against VictoriaMetrics' 0.62M. RSS during ingest (160–177 MB) is the next optimisation. TSBS, Grafana and the benchmarks wait on download approval. [[rebuild-plan]] M5 is updated.
