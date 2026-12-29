@@ -213,6 +213,7 @@ Wire formats must be *complete and thorough* (owner's decision): full Prometheus
 ### M5b: Python and Node bindings, **v0.2.x**
 Until now, other languages reach TritanDB only through the server: Python and Node use the M5 Prometheus and InfluxDB APIs with existing clients, and `/api/v1/sql?format=arrow` with pyarrow, polars or `apache-arrow`. M5b adds **in-process** use, the way DuckDB and SQLite are used. It comes after M5 because M5 is expected to change the `tritan` API (streaming results), and bindings would freeze it too early.
 
+- **API design:** [[language-bindings-api]]. Its Rust prerequisites (shared SQL and line-protocol crate, directory lock, Arrow C Data Interface export, columnar write path) land in M5.
 - **Separate crates** (`crates/tritan-py`, `crates/tritan-node`). PyO3 and napi-rs are binding-only dependencies; they never enter the core crates (charter rule 1).
 - **Python first (PyO3 + maturin).** Results cross as Arrow through the Arrow C Data Interface / PyCapsule, so pyarrow, pandas and polars receive them without a copy (results are already Arrow-shaped `RecordBatch`es, M4). `Db` is `Send + Sync`, so writes and queries release the GIL.
 - **Node second (napi-rs).** The same API shape; queries and commits run as async tasks off the event loop; results are Arrow IPC or Arrow JS tables.
