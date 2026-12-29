@@ -413,12 +413,21 @@ fn series_buckets<I: Io, C: Clock>(
     let bucket = |ts: i64| bucket_of(ts, width, t0);
     let src = db.sources(s, t0, t1)?;
     let alone = standalone(&src, t0, t1, |a, b| bucket(a) == bucket(b));
+    // Blocks that overlap no other data but span buckets or the range's edge: decoded once and
+    // summarised per bucket, column by column.
+    let isolated = standalone(&src, i64::MIN, i64::MAX, |_, _| true);
     // (start, bucket, summaries)
     let mut pieces: Vec<(i64, i64, Vec<Summary>)> = Vec::new();
     let mut rest: Vec<IndexEntry> = Vec::new();
     let mut boundaries: Vec<i64> = Vec::new();
-    for (e, &a) in src.blocks.iter().zip(&alone) {
-        if a {
+    for ((e, &a), &iso) in src.blocks.iter().zip(&alone).zip(&isolated) {
+        if iso && !a {
+            let block = db.read_block(e)?;
+            block_pieces(&block, fields, t0, t1, bucket, &mut pieces);
+            // Merged rows cannot lie on both sides of such a block within one bucket (it spans
+            // buckets or the range's edge); the cut is a guard should that rule change.
+            boundaries.push(e.meta.t_min);
+        } else if a {
             let sums = fields
                 .iter()
                 .map(|&(f, ty)| {
@@ -473,6 +482,75 @@ fn series_buckets<I: Io, C: Clock>(
     }
     out.retain(|_, sums| sums.iter().any(|s| s.count > 0));
     Ok(out)
+}
+
+/// Appends the pieces of `block` in `[t0, t1]`: one per bucket, summarised per field straight
+/// from the columns.
+fn block_pieces(
+    block: &Block,
+    fields: &[(usize, ColumnType)],
+    t0: i64,
+    t1: i64,
+    bucket: impl Fn(i64) -> i64,
+    pieces: &mut Vec<(i64, i64, Vec<Summary>)>,
+) {
+    let ts = &block.timestamps;
+    let (lo, hi) = (
+        ts.partition_point(|&t| t < t0),
+        ts.partition_point(|&t| t <= t1),
+    );
+    // Runs of rows in one bucket (`bucket` is monotone, so each run is contiguous).
+    let mut runs = Vec::new();
+    let mut a = lo;
+    while a < hi {
+        let b = bucket(ts[a]);
+        let end = a + ts[a..hi].partition_point(|&t| bucket(t) == b);
+        runs.push((a, end, b));
+        a = end;
+    }
+    let mut sums: Vec<Vec<Summary>> = runs
+        .iter()
+        .map(|_| Vec::with_capacity(fields.len()))
+        .collect();
+    for &(f, ty) in fields {
+        let col = block.columns.iter().find(|c| usize::from(c.field_id) == f);
+        let Some(col) = col else {
+            sums.iter_mut().for_each(|s| s.push(Summary::empty(ty)));
+            continue;
+        };
+        match &col.validity {
+            None => {
+                for (s, &(a, b, _)) in sums.iter_mut().zip(&runs) {
+                    s.push(Summary::compute(&ts[a..b], &slice(&col.values, a..b)));
+                }
+            }
+            Some(valid) => {
+                // Index of row `lo` among the stored (valid) values.
+                let mut k = valid[..lo].iter().filter(|&&v| v).count();
+                for (s, &(a, b, _)) in sums.iter_mut().zip(&runs) {
+                    let vts: Vec<i64> = (a..b).filter(|&i| valid[i]).map(|i| ts[i]).collect();
+                    s.push(Summary::compute(
+                        &vts,
+                        &slice(&col.values, k..k + vts.len()),
+                    ));
+                    k += vts.len();
+                }
+            }
+        }
+    }
+    for ((a, _, b), s) in runs.into_iter().zip(sums) {
+        pieces.push((ts[a], b, s));
+    }
+}
+
+/// A copy of `values[r]`.
+fn slice(values: &Values, r: std::ops::Range<usize>) -> Values {
+    match values {
+        Values::F64(v) => Values::F64(v[r].to_vec()),
+        Values::I64(v) => Values::I64(v[r].to_vec()),
+        Values::Bool(v) => Values::Bool(v[r].to_vec()),
+        Values::Str(v) => Values::Str(v[r].to_vec()),
+    }
 }
 
 /// The summary of field `f` over merged rows.
