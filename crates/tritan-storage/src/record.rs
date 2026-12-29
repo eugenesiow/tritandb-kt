@@ -16,8 +16,8 @@
 //! digits, only when `d / 10^e` gives back exactly the same bits; anything else is stored raw.
 //! A row of 6 such floats takes about 24 bytes instead of 72.
 
-use crate::catalog::{SeriesDef, TableDef};
-use crate::{Error, Result, SeriesId, Value};
+use crate::catalog::{FieldDef, SeriesDef, TableDef};
+use crate::{Error, Result, SeriesId, TableId, Value};
 
 pub(crate) fn put_u16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -179,11 +179,14 @@ pub(crate) enum Record {
     CreateTable(TableDef),
     CreateSeries(SeriesDef),
     Write(Batch),
+    /// Fields appended to a table.
+    AddFields(TableId, Vec<FieldDef>),
 }
 
 const KIND_TABLE: u8 = 1;
 const KIND_SERIES: u8 = 2;
 const KIND_WRITE: u8 = 3;
+const KIND_FIELDS: u8 = 4;
 
 fn header(out: &mut Vec<u8>, lsn: u64, kind: u8) {
     out.clear();
@@ -199,6 +202,17 @@ pub(crate) fn encode_table(out: &mut Vec<u8>, lsn: u64, t: &TableDef) {
 pub(crate) fn encode_series(out: &mut Vec<u8>, lsn: u64, s: &SeriesDef) {
     header(out, lsn, KIND_SERIES);
     s.encode(out);
+}
+
+/// `table u32, n u16, fields: name str, type u8` (the field list of [`TableDef`]).
+pub(crate) fn encode_fields(out: &mut Vec<u8>, lsn: u64, table: TableId, fields: &[FieldDef]) {
+    header(out, lsn, KIND_FIELDS);
+    put_u32(out, table);
+    TableDef {
+        name: String::new(),
+        fields: fields.to_vec(),
+    }
+    .encode_fields(out);
 }
 
 const TAG_NULL: u8 = 0;
@@ -284,6 +298,10 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<(u64, Record)> {
     let rec = match r.u8()? {
         KIND_TABLE => Record::CreateTable(TableDef::decode(&mut r)?),
         KIND_SERIES => Record::CreateSeries(SeriesDef::decode(&mut r)?),
+        KIND_FIELDS => {
+            let table = r.u32()?;
+            Record::AddFields(table, TableDef::decode_fields(&mut r)?)
+        }
         KIND_WRITE => {
             let n = usize::try_from(r.var()?).unwrap_or(usize::MAX);
             let mut b = Batch::new();

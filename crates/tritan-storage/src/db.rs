@@ -412,6 +412,12 @@ impl<I: Io, C: Clock> Db<I, C> {
                 self.catalog.add_series(s).map_err(corrupt)?;
                 self.catalog_dirty = true;
             }
+            Record::AddFields(table, fields) => {
+                self.catalog.add_fields(table, &fields).map_err(corrupt)?;
+                self.head
+                    .add_columns(self.catalog.series_of(table), &fields);
+                self.catalog_dirty = true;
+            }
             Record::Write(b) => {
                 self.validate(&b).map_err(corrupt)?;
                 self.insert(&b)?;
@@ -494,6 +500,29 @@ impl<I: Io, C: Clock> Db<I, C> {
         Ok(id)
     }
 
+    /// Appends fields to a table. Existing points read them as null.
+    pub fn add_fields(&mut self, table: &str, fields: &[(&str, ColumnType)]) -> Result<()> {
+        self.check()?;
+        let id = self
+            .catalog
+            .table_id(table)
+            .ok_or_else(|| Error::Invalid(format!("no table {table:?}")))?;
+        let defs: Vec<FieldDef> = fields
+            .iter()
+            .map(|(n, t)| FieldDef {
+                name: (*n).to_owned(),
+                column_type: *t,
+            })
+            .collect();
+        if defs.is_empty() {
+            return Ok(());
+        }
+        self.catalog.with_fields(id, &defs)?; // validate before logging
+        record::encode_fields(&mut self.buf, self.last_lsn + 1, id, &defs);
+        self.log_and(|db| db.apply(Record::AddFields(id, defs), false))?;
+        Ok(())
+    }
+
     /// The id of the series of `table` with `tags`, creating it if needed.
     pub fn series(&mut self, table: &str, tags: &[(&str, &str)]) -> Result<SeriesId> {
         self.check()?;
@@ -533,6 +562,11 @@ impl<I: Io, C: Clock> Db<I, C> {
         Ok(self.catalog.find(id, filters))
     }
 
+    /// Every table, in creation order.
+    pub fn tables(&self) -> &[TableDef] {
+        self.catalog.tables()
+    }
+
     /// A table's definition.
     pub fn table(&self, name: &str) -> Option<&TableDef> {
         self.catalog.table(self.catalog.table_id(name)?)
@@ -554,7 +588,7 @@ impl<I: Io, C: Clock> Db<I, C> {
                 .catalog
                 .fields_of(series)
                 .ok_or_else(|| Error::Invalid(format!("no series {series}")))?;
-            if values.len() != fields.len() {
+            if values.len() > fields.len() {
                 return Err(Error::Invalid(format!(
                     "series {series}: {} values for {} fields",
                     values.len(),

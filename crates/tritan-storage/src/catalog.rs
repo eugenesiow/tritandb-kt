@@ -59,6 +59,10 @@ fn type_from_u8(b: u8) -> Result<ColumnType> {
 impl TableDef {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         put_str(out, &self.name);
+        self.encode_fields(out);
+    }
+
+    pub(crate) fn encode_fields(&self, out: &mut Vec<u8>) {
         put_u16(out, self.fields.len() as u16);
         for f in &self.fields {
             put_str(out, &f.name);
@@ -68,6 +72,11 @@ impl TableDef {
 
     pub(crate) fn decode(r: &mut Reader<'_>) -> Result<TableDef> {
         let name = r.str()?;
+        let fields = TableDef::decode_fields(r)?;
+        Ok(TableDef { name, fields })
+    }
+
+    pub(crate) fn decode_fields(r: &mut Reader<'_>) -> Result<Vec<FieldDef>> {
         let n = r.u16()?;
         let mut fields = Vec::with_capacity(usize::from(n).min(r.remaining()));
         for _ in 0..n {
@@ -76,7 +85,7 @@ impl TableDef {
                 column_type: type_from_u8(r.u8()?)?,
             });
         }
-        Ok(TableDef { name, fields })
+        Ok(fields)
     }
 }
 
@@ -223,6 +232,10 @@ impl Catalog {
         out.unwrap_or_else(|| all.clone())
     }
 
+    pub(crate) fn tables(&self) -> &[TableDef] {
+        &self.tables
+    }
+
     pub(crate) fn table(&self, id: TableId) -> Option<&TableDef> {
         self.tables.get(id as usize)
     }
@@ -261,19 +274,44 @@ impl Catalog {
         if self.by_name.contains_key(&t.name) {
             return Err(Error::Invalid(format!("table {:?} exists", t.name)));
         }
-        if t.fields.len() > usize::from(u16::MAX) {
-            return Err(Error::Invalid("too many fields".into()));
-        }
-        let mut names: Vec<&str> = t.fields.iter().map(|f| f.name.as_str()).collect();
-        names.sort_unstable();
-        if names.iter().any(|n| n.is_empty()) || names.windows(2).any(|w| w[0] == w[1]) {
-            return Err(Error::Invalid(
-                "field names must be non-empty and unique".into(),
-            ));
-        }
-        Ok(())
+        check_fields(t)
     }
 
+    /// The table with `fields` appended, checked.
+    pub(crate) fn with_fields(&self, table: TableId, fields: &[FieldDef]) -> Result<TableDef> {
+        let mut t = self
+            .table(table)
+            .ok_or_else(|| Error::Invalid(format!("no table {table}")))?
+            .clone();
+        t.fields.extend_from_slice(fields);
+        check_fields(&t)?;
+        Ok(t)
+    }
+
+    /// Appends fields to a table (new field ids follow the existing ones).
+    pub(crate) fn add_fields(&mut self, table: TableId, fields: &[FieldDef]) -> Result<()> {
+        let t = self.with_fields(table, fields)?;
+        self.tables[table as usize] = t;
+        Ok(())
+    }
+}
+
+/// Field names non-empty and unique, at most `u16::MAX` fields.
+fn check_fields(t: &TableDef) -> Result<()> {
+    if t.fields.len() > usize::from(u16::MAX) {
+        return Err(Error::Invalid("too many fields".into()));
+    }
+    let mut names: Vec<&str> = t.fields.iter().map(|f| f.name.as_str()).collect();
+    names.sort_unstable();
+    if names.iter().any(|n| n.is_empty()) || names.windows(2).any(|w| w[0] == w[1]) {
+        return Err(Error::Invalid(
+            "field names must be non-empty and unique".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl Catalog {
     pub(crate) fn add_table(&mut self, t: TableDef) -> Result<TableId> {
         self.check_table(&t)?;
         let id = self.tables.len() as TableId;
@@ -281,6 +319,11 @@ impl Catalog {
         self.tables.push(t);
         self.by_table.push(Vec::new());
         Ok(id)
+    }
+
+    /// The series of a table, in id order.
+    pub(crate) fn series_of(&self, table: TableId) -> &[SeriesId] {
+        self.by_table.get(table as usize).map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn add_series(&mut self, s: SeriesDef) -> Result<()> {

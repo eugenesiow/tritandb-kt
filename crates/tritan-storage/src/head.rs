@@ -56,29 +56,34 @@ pub(crate) struct Buffer {
 
 impl Buffer {
     fn new(fields: &[FieldDef], late: bool) -> Self {
-        let cols = fields
-            .iter()
-            .map(|f| ColBuf {
-                valid: Vec::new(),
-                nulls: 0,
-                data: match f.column_type {
-                    ColumnType::F64 => ColData::F64(Vec::new()),
-                    ColumnType::I64 => ColData::I64(Vec::new()),
-                    ColumnType::Bool => ColData::Bool(Vec::new()),
-                    ColumnType::Str => ColData::Str(Vec::new()),
-                },
-            })
-            .collect();
-        Buffer {
+        let mut b = Buffer {
             ts: Vec::new(),
-            cols,
+            cols: Vec::new(),
             sorted: true,
             bytes: 0,
             late,
             frozen: Vec::new(),
             frozen_rows: 0,
             frozen_bytes: 0,
-        }
+        };
+        b.add_columns(fields);
+        b
+    }
+
+    /// Appends columns for new fields, null in every raw tail row (frozen chunks lack them, so
+    /// decode them as null too).
+    fn add_columns(&mut self, fields: &[FieldDef]) {
+        let n = self.ts.len();
+        self.cols.extend(fields.iter().map(|f| ColBuf {
+            valid: vec![false; n],
+            nulls: n,
+            data: match f.column_type {
+                ColumnType::F64 => ColData::F64(vec![0.0; n]),
+                ColumnType::I64 => ColData::I64(vec![0; n]),
+                ColumnType::Bool => ColData::Bool(vec![false; n]),
+                ColumnType::Str => ColData::Str(vec![String::new(); n]),
+            },
+        }));
     }
 
     /// An empty buffer with the same fields.
@@ -208,14 +213,16 @@ impl Buffer {
         Ok(all)
     }
 
-    /// Appends a row. `values` must match the fields (checked by the caller).
+    /// Appends a row. `values` must match the fields' types (checked by the caller); missing
+    /// trailing values are null.
     fn push(&mut self, ts: i64, values: &[Option<Value>]) {
         if self.ts.last().is_some_and(|&last| ts < last) {
             self.sorted = false;
         }
         self.ts.push(ts);
         self.bytes += 8;
-        for (c, v) in self.cols.iter_mut().zip(values) {
+        let padded = values.iter().chain(std::iter::repeat(&None));
+        for (c, v) in self.cols.iter_mut().zip(padded) {
             c.valid.push(v.is_some());
             c.nulls += usize::from(v.is_none());
             match (&mut c.data, v) {
@@ -415,6 +422,15 @@ impl Head {
                     self.rows -= b.len();
                     seal.push((series, b));
                 }
+            }
+        }
+    }
+
+    /// Appends columns for new fields to every buffer of these series.
+    pub(crate) fn add_columns(&mut self, series: &[SeriesId], fields: &[FieldDef]) {
+        for id in series {
+            if let Some(sh) = self.series.get_mut(id) {
+                sh.buffers.values_mut().for_each(|b| b.add_columns(fields));
             }
         }
     }

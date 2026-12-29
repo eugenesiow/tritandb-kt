@@ -104,6 +104,34 @@ impl<I: Io, C: Clock> Db<I, C> {
         Ok(self.read()?.db().table(name).cloned())
     }
 
+    /// Appends fields to a table. Existing points read them as null; writers may keep sending
+    /// rows without them (missing trailing values are null).
+    pub fn add_fields(&self, table: &str, fields: &[(&str, ColumnType)]) -> Result<()> {
+        self.write()?.db().add_fields(table, fields)
+    }
+
+    /// Every table, in creation order.
+    pub fn tables(&self) -> Result<Vec<TableDef>> {
+        Ok(self.read()?.db().tables().to_vec())
+    }
+
+    /// The series of `table` matching every filter, with their tags (sorted by key), in id
+    /// order.
+    pub fn series_list(&self, table: &str, filters: &[TagFilter]) -> Result<Vec<(SeriesId, Tags)>> {
+        let g = self.read()?;
+        let db = g.db();
+        Ok(db
+            .find_series(table, filters)?
+            .into_iter()
+            .map(|s| {
+                (
+                    s,
+                    db.series_def(s).map(|d| d.tags.clone()).unwrap_or_default(),
+                )
+            })
+            .collect())
+    }
+
     /// A write handle. Each handle buffers its own batch; handles may coexist (commits
     /// serialise).
     pub fn writer(&self) -> Writer<I, C> {
@@ -175,6 +203,9 @@ impl<I: Io, C: Clock> GuardMut<'_, I, C> {
             .unwrap_or_else(|| unreachable!("checked open"))
     }
 }
+
+/// A series' tags, sorted by key.
+pub type Tags = Vec<(String, String)>;
 
 /// A series as a writer names it: table and tags (as given).
 type SeriesKey = (String, Vec<(String, String)>);

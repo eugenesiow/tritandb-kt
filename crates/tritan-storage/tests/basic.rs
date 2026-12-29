@@ -319,7 +319,7 @@ fn validation() {
         b.push(series, ts, &values);
         matches!(db.write(&b), Err(Error::Invalid(_)))
     };
-    assert!(invalid(&mut db, vec![None; 3], a, T0));
+    assert!(invalid(&mut db, vec![None; 5], a, T0));
     assert!(invalid(
         &mut db,
         vec![Some(Value::I64(1)), None, None, None],
@@ -421,4 +421,72 @@ fn real_file_system() {
     assert_eq!(rows.len(), 1000);
     assert_eq!(rows[999].values, [Some(Value::F64(999.0))]);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn add_fields() {
+    let (io, clock) = (SimIo::new(5), SimClock::new(T0));
+    let opts = Options {
+        head_chunk_rows: 4, // frozen chunks without the new column
+        ..Options::default()
+    };
+    let mut db = open(&io, &clock, opts);
+    let (a, b) = weather(&mut db);
+    let mut batch = Batch::new();
+    for i in 0..10 {
+        batch.push(a, T0 + i, &row(i));
+    }
+    db.write(&batch).unwrap();
+    db.checkpoint().unwrap(); // a sealed block without the new column
+    let mut batch = Batch::new();
+    for i in 10..20 {
+        batch.push(a, T0 + i, &row(i));
+    }
+    db.write(&batch).unwrap(); // head rows (chunks and tail) without it
+    assert!(matches!(
+        db.add_fields("weather", &[("temp", ColumnType::F64)]),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        db.add_fields("nope", &[("x", ColumnType::F64)]),
+        Err(Error::Invalid(_))
+    ));
+    let lsn = db.last_lsn();
+    db.add_fields(
+        "weather",
+        &[("hum", ColumnType::F64), ("tag", ColumnType::Str)],
+    )
+    .unwrap();
+    assert_eq!(db.last_lsn(), lsn + 1);
+    assert_eq!(db.table("weather").unwrap().fields.len(), 6);
+    let mut batch = Batch::new();
+    let mut v = row(20);
+    v.push(Some(Value::F64(55.5)));
+    batch.push(a, T0 + 20, &v); // a new point with the new field
+    let mut v = vec![None; 6];
+    v[5] = Some(Value::Str("x".into()));
+    batch.push(a, T0 + 3, &v); // rewrites a sealed point's new field
+    batch.push(b, T0, &row(1)); // an old-arity row: trailing nulls
+    db.write(&batch).unwrap();
+
+    let check = |db: &SimDb| {
+        let rows = db.scan(a, i64::MIN, i64::MAX).unwrap();
+        assert_eq!(rows.len(), 21);
+        assert!(rows.iter().all(|r| r.values.len() == 6));
+        assert_eq!(rows[3].values[0], row(3)[0]);
+        assert_eq!(rows[3].values[5], Some(Value::Str("x".into())));
+        assert_eq!(rows[15].values[4], None);
+        assert_eq!(rows[20].values[4], Some(Value::F64(55.5)));
+        let rows = db.scan(b, i64::MIN, i64::MAX).unwrap();
+        assert_eq!(rows[0].values[..4], row(1)[..]);
+    };
+    check(&db);
+    drop(db);
+    let mut db = open(&io, &clock, opts); // WAL replay of the new record
+    check(&db);
+    db.checkpoint().unwrap();
+    drop(db);
+    let db = open(&io, &clock, opts); // catalog snapshot
+    check(&db);
+    assert_eq!(db.table("weather").unwrap().fields[4].name, "hum");
 }

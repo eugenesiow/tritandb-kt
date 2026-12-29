@@ -36,7 +36,16 @@ fn build(rng: &mut Rng) -> (SimIo, SimDb, Vec<i64>) {
         ..Options::default()
     };
     let mut db = Db::open(io.clone(), clock, "db", opts).unwrap();
-    db.create_table("m", &FIELDS).unwrap();
+    // The last field is sometimes added part-way, so older blocks and head chunks lack it.
+    let late_field = rng.chance(0.3);
+    let batches = rng.below(40);
+    let add_at = rng.below(batches + 1);
+    let n0 = if late_field {
+        FIELDS.len() - 1
+    } else {
+        FIELDS.len()
+    };
+    db.create_table("m", &FIELDS[..n0]).unwrap();
     let mut ids = Vec::new();
     for h in 0..1 + rng.below(HOSTS) {
         let host = format!("h{h}");
@@ -49,7 +58,15 @@ fn build(rng: &mut Rng) -> (SimIo, SimDb, Vec<i64>) {
     }
     let mut written: Vec<(u64, i64)> = Vec::new();
     let mut clock_ts = T0;
-    for _ in 0..rng.below(40) {
+    for batch in 0..batches {
+        if late_field && batch == add_at {
+            db.add_fields("m", &FIELDS[n0..]).unwrap();
+        }
+        let arity = if late_field && batch < add_at {
+            n0
+        } else {
+            FIELDS.len()
+        };
         let mut b = Batch::new();
         for _ in 0..1 + rng.below(40) {
             let (s, ts) = match rng.below(10) {
@@ -82,12 +99,15 @@ fn build(rng: &mut Rng) -> (SimIo, SimDb, Vec<i64>) {
                 keep[2].then_some(Value::Bool(bit)),
                 keep[3].then_some(Value::Str(txt)),
             ];
-            b.push(s, ts, &row);
+            b.push(s, ts, &row[..arity]);
         }
         db.write(&b).unwrap();
         if rng.chance(0.15) {
             db.checkpoint().unwrap();
         }
+    }
+    if late_field && add_at == batches {
+        db.add_fields("m", &FIELDS[n0..]).unwrap();
     }
     let stamps = written.iter().map(|&(_, ts)| ts).collect();
     (io, db, stamps)

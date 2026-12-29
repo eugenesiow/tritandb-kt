@@ -231,3 +231,54 @@ fn concurrent_readers_see_whole_batches() {
     db.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn fields_added_later_read_as_null() {
+    let db = sim_db();
+    db.create_table("m", &[("a", ColumnType::F64)]).unwrap();
+    let mut w = db.writer();
+    for i in 0..3600 {
+        w.append("m", &[("h", "x")], T0 + i * 1000, &[Value::F64(1.0)])
+            .unwrap();
+    }
+    w.commit().unwrap();
+    db.checkpoint().unwrap(); // one sealed hour block without `b`
+    db.add_fields("m", &[("b", ColumnType::I64)]).unwrap();
+    // The same writer: its cached arity is stale, so it may send old- or new-arity rows.
+    let hour = T0 + 3_600_000;
+    w.append("m", &[("h", "x")], hour, &[Value::F64(2.0)])
+        .unwrap();
+    w.append(
+        "m",
+        &[("h", "x")],
+        hour + 1000,
+        &[Value::F64(3.0), Value::I64(7)],
+    )
+    .unwrap();
+    w.commit().unwrap();
+    assert_eq!(db.tables().unwrap()[0].fields.len(), 2);
+    let series = db.series_list("m", &[]).unwrap();
+    assert_eq!(series, [(0, vec![("h".into(), "x".into())])]);
+
+    let q = Query::table("m").bucket(
+        Duration::from_secs(3600),
+        [Agg::count("b"), Agg::sum("b"), Agg::count("a")],
+    );
+    let out = db.query(&q).unwrap().collect();
+    let col = |n: &str| out[0].column(n).unwrap().clone();
+    assert_eq!(out[0].ts, [T0, hour]);
+    assert_eq!(col("count(b)").get(0), Some(Value::I64(0)));
+    assert_eq!(col("sum(b)").get(0), None);
+    assert_eq!(col("count(b)").get(1), Some(Value::I64(1)));
+    assert_eq!(col("sum(b)").get(1), Some(Value::I64(7)));
+    assert_eq!(col("count(a)").get(1), Some(Value::I64(2)));
+    let raw = db
+        .query(&Query::table("m").fields(["b"]).time(hour - 1000..))
+        .unwrap();
+    let raw = raw.collect();
+    let b = raw[0].column("b").unwrap();
+    assert_eq!(
+        (b.get(0), b.get(1), b.get(2)),
+        (None, None, Some(Value::I64(7)))
+    );
+}

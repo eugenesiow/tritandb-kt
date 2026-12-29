@@ -32,6 +32,8 @@ enum Op {
     Table,
     Series,
     Write(Vec<(u64, Point)>),
+    /// Fields appended to a table (existing points read them as null).
+    Fields,
 }
 
 /// The reference model: every logged operation by LSN, plus retention drops.
@@ -49,10 +51,12 @@ struct State {
     points: BTreeMap<u64, Vec<Vec<u8>>>,
 }
 
-/// Bit-exact, order-independent encoding of a point (floats by bits, so NaN == NaN).
+/// Bit-exact, order-independent encoding of a point (floats by bits, so NaN == NaN). Trailing
+/// nulls are dropped: a point written before fields were added reads them as null.
 fn key(p: &Point) -> Vec<u8> {
     let mut out = p.0.to_be_bytes().to_vec();
-    for v in &p.1 {
+    let n = p.1.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+    for v in &p.1[..n] {
         match v {
             None => out.push(0),
             Some(Value::F64(x)) => {
@@ -101,6 +105,7 @@ impl Model {
             }
             match op {
                 Op::Table => st.tables += 1,
+                Op::Fields => {}
                 Op::Series => {
                     live.insert(st.series, BTreeMap::new());
                     st.series += 1;
@@ -110,6 +115,9 @@ impl Model {
                         let pts = live.get_mut(s).unwrap();
                         match pts.get_mut(ts) {
                             Some(old) => {
+                                if old.len() < values.len() {
+                                    old.resize(values.len(), None);
+                                }
                                 for (o, n) in old.iter_mut().zip(values) {
                                     if n.is_some() {
                                         *o = n.clone();
@@ -443,7 +451,25 @@ impl Sim {
                     let r = db.create_table(&format!("t{}", stats.tables), &fields);
                     self.logged(&db, &r, before, Op::Table)
                 }
-                5..=14 if stats.tables > 0 => {
+                5 if stats.tables > 0 => {
+                    // Sometimes a name the table has: refused, nothing logged.
+                    let t = self.rng.below(u64::from(stats.tables));
+                    let n = self.fields_of(&db, t as u32).len();
+                    let first = if self.rng.chance(0.1) { 0 } else { n };
+                    let names: Vec<String> = (first..first + 1 + self.rng.below(2) as usize)
+                        .map(|i| format!("f{i}"))
+                        .collect();
+                    let fields: Vec<(&str, ColumnType)> = names
+                        .iter()
+                        .map(|n| (n.as_str(), TYPES[self.rng.below(4) as usize]))
+                        .collect();
+                    let r = db.add_fields(&format!("t{t}"), &fields);
+                    if first < n && !matches!(r, Err(Error::Invalid(_))) {
+                        self.fail("a duplicate field was accepted");
+                    }
+                    self.logged(&db, &r, before, Op::Fields)
+                }
+                6..=14 if stats.tables > 0 => {
                     let t = self.rng.below(u64::from(stats.tables));
                     let tag = format!("{}", self.rng.below(8));
                     let r = db.series(&format!("t{t}"), &[("host", &tag)]);
@@ -477,6 +503,10 @@ impl Sim {
                             self.written[i] = (s, ts);
                         }
                         let mut v = self.values(&db, s);
+                        if !bad && self.rng.chance(0.1) {
+                            // A writer that has not seen the latest fields: trailing nulls.
+                            v.truncate(self.rng.below(v.len() as u64 + 1) as usize);
+                        }
                         if bad {
                             v.push(None); // wrong arity: the whole batch is refused
                         }
