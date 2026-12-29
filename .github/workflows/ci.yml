@@ -31,6 +31,16 @@ jobs:
         env:
           TRITAN_QUERY_SEEDS: "3000"
 
+  msrv:
+    name: MSRV (rust-version in Cargo.toml) + package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85 --profile minimal
+      - run: cargo +1.85 check --workspace --all-targets
+      - name: crates package and build from their packaged sources
+        run: cargo package --workspace --exclude tritan-sim
+
   cross:
     name: cross test (${{ matrix.target }})
     runs-on: ubuntu-latest

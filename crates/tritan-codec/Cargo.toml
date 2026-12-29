@@ -1,6 +1,6 @@
 [package]
 name = "tritan-codec"
-description = "Time-series codecs for TritanDB: bit I/O, delta-of-delta timestamps, Gorilla XOR floats, legacy block format"
+description = "Time-series codecs for TritanDB: ALP and ALP-RD floats, FOR and delta integers with FastLanes bit-packing, delta-of-delta and Chimp streams"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
