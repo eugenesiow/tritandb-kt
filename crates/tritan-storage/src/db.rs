@@ -1,6 +1,6 @@
 //! The database: write path, sealing, checkpoints, retention, recovery and raw scans.
 
-use crate::catalog::{Catalog, FieldDef, SeriesDef, TableDef, normalize_tags};
+use crate::catalog::{Catalog, FieldDef, SeriesDef, TableDef, TagFilter, normalize_tags};
 use crate::head::{Buffer, Head, SealPolicy};
 use crate::record::{self, Record};
 use crate::time::{day_of, dir_name};
@@ -13,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use tritan_format::block::MAX_BLOCK_ROWS;
 use tritan_format::cache::BlockCache;
-use tritan_format::index::{self, BlockIndex};
+use tritan_format::index::{self, BlockIndex, IndexEntry};
 use tritan_format::io::{Clock, Io, IoFile, StdIo, SystemClock, parent};
 use tritan_format::manifest::{FileEntry, FileKind, Manifest};
 use tritan_format::segment::{self, SegmentReader, SegmentWriter};
@@ -28,6 +28,17 @@ pub struct Row {
     pub ts: i64,
     /// One value per field of the series' table (`None` = null).
     pub values: Vec<Option<Value>>,
+}
+
+/// Where the points of one series in a time range live, for query execution
+/// ([`Db::sources`]).
+#[derive(Debug, Clone)]
+pub struct Sources {
+    /// Sealed blocks whose time range intersects the query's, oldest write first: where
+    /// timestamps repeat, later blocks win field by field (last write wins).
+    pub blocks: Vec<IndexEntry>,
+    /// Unsealed points in the range, sorted, one per timestamp, newer than every block.
+    pub head: Vec<Row>,
 }
 
 /// Counters and sizes.
@@ -512,6 +523,16 @@ impl<I: Io, C: Clock> Db<I, C> {
             .series_id(table_id, &normalize_tags(tags).ok()?)
     }
 
+    /// The series of `table` whose tags match every filter, in id order (all of them for no
+    /// filters).
+    pub fn find_series(&self, table: &str, filters: &[TagFilter]) -> Result<Vec<SeriesId>> {
+        let id = self
+            .catalog
+            .table_id(table)
+            .ok_or_else(|| Error::Invalid(format!("no table {table:?}")))?;
+        Ok(self.catalog.find(id, filters))
+    }
+
     /// A table's definition.
     pub fn table(&self, name: &str) -> Option<&TableDef> {
         self.catalog.table(self.catalog.table_id(name)?)
@@ -823,24 +844,44 @@ impl<I: Io, C: Clock> Db<I, C> {
             .fields_of(series)
             .ok_or_else(|| Error::Invalid(format!("no series {series}")))?
             .len();
+        let src = self.sources(series, t0, t1)?;
         let mut rows = Vec::new();
-        // Oldest first, so the stable sort below keeps equal timestamps in write order: file ids
-        // only grow, a segment appends, and the head is newer than every sealed block.
-        let mut entries: Vec<_> = self.index.query(series, t0, t1).collect();
-        entries.sort_by_key(|e| (e.file_id, e.offset));
-        for e in entries {
-            let (_, reader) = self
-                .readers
-                .get(&e.file_id)
-                .ok_or_else(|| Error::Corrupt(format!("no segment {}", e.file_id)))?;
-            let block = self
-                .cache
-                .get_or_load((e.file_id, e.offset), || reader.read_block(e, None))?;
-            expand(&block, n_fields, t0, t1, &mut rows)?;
+        for e in &src.blocks {
+            expand(&*self.read_block(e)?, n_fields, t0, t1, &mut rows)?;
         }
-        self.head.scan(series, t0, t1, &mut rows)?;
+        // The stable sort keeps equal timestamps in write order: blocks oldest first, then the
+        // head, which is newer than every block.
+        rows.extend(src.head);
         rows.sort_by_key(|r| r.ts);
         Ok(merge_equal_timestamps(rows))
+    }
+
+    /// The blocks and unsealed points of `series` with `t0 <= ts <= t1`
+    /// (see [`Sources`]). Blocks may extend past the range.
+    pub fn sources(&self, series: SeriesId, t0: i64, t1: i64) -> Result<Sources> {
+        self.check()?;
+        // Oldest write first: file ids only grow and a segment only appends.
+        let mut blocks: Vec<IndexEntry> = self.index.query(series, t0, t1).cloned().collect();
+        blocks.sort_by_key(|e| (e.file_id, e.offset));
+        let mut head = Vec::new();
+        self.head.scan(series, t0, t1, &mut head)?;
+        head.sort_by_key(|r| r.ts);
+        Ok(Sources {
+            blocks,
+            head: merge_equal_timestamps(head),
+        })
+    }
+
+    /// Reads a block listed by [`sources`](Self::sources), through the block cache.
+    pub fn read_block(&self, e: &IndexEntry) -> Result<std::sync::Arc<Block>> {
+        self.check()?;
+        let (_, reader) = self
+            .readers
+            .get(&e.file_id)
+            .ok_or_else(|| Error::Corrupt(format!("no segment {}", e.file_id)))?;
+        Ok(self
+            .cache
+            .get_or_load((e.file_id, e.offset), || reader.read_block(e, None))?)
     }
 }
 

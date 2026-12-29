@@ -127,7 +127,19 @@ fn check_tags(t: &[(String, String)]) -> Result<()> {
     Ok(())
 }
 
-/// Tables and series.
+/// A predicate on a series' tags, for [`crate::Db::find_series`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TagFilter {
+    /// The tag `key` has this value.
+    Eq(String, String),
+    /// The tag `key` has one of these values.
+    In(String, Vec<String>),
+    /// The tag `key` is absent or has another value.
+    Ne(String, String),
+}
+
+/// Tables and series, with postings: per table and per tag `(key, value)`, the sorted ids of
+/// the series that have it (series ids only grow, so appending keeps them sorted).
 #[derive(Debug, Clone)]
 pub(crate) struct Catalog {
     pub(crate) precision: Precision,
@@ -135,6 +147,24 @@ pub(crate) struct Catalog {
     by_name: HashMap<String, TableId>,
     series: Vec<SeriesDef>,
     by_key: HashMap<(TableId, Vec<(String, String)>), SeriesId>,
+    by_table: Vec<Vec<SeriesId>>,
+    postings: HashMap<(TableId, String, String), Vec<SeriesId>>,
+}
+
+/// Sorted intersection.
+fn intersect(a: &[SeriesId], b: &[SeriesId]) -> Vec<SeriesId> {
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                (i, j) = (i + 1, j + 1);
+            }
+        }
+    }
+    out
 }
 
 impl Catalog {
@@ -145,7 +175,52 @@ impl Catalog {
             by_name: HashMap::new(),
             series: Vec::new(),
             by_key: HashMap::new(),
+            by_table: Vec::new(),
+            postings: HashMap::new(),
         }
+    }
+
+    /// The series of `table` matching every filter, in id order.
+    pub(crate) fn find(&self, table: TableId, filters: &[TagFilter]) -> Vec<SeriesId> {
+        let empty = Vec::new();
+        let all = self.by_table.get(table as usize).unwrap_or(&empty);
+        let posting = |k: &String, v: &String| {
+            self.postings
+                .get(&(table, k.clone(), v.clone()))
+                .map_or(&[][..], Vec::as_slice)
+        };
+        let mut out: Option<Vec<SeriesId>> = None;
+        // Equalities first: they are usually the most selective.
+        let mut order: Vec<&TagFilter> = filters.iter().collect();
+        order.sort_by_key(|f| match f {
+            TagFilter::Eq(..) => 0,
+            TagFilter::In(..) => 1,
+            TagFilter::Ne(..) => 2,
+        });
+        for f in order {
+            let cur = out.as_deref().unwrap_or(all);
+            let next = match f {
+                TagFilter::Eq(k, v) => intersect(cur, posting(k, v)),
+                TagFilter::In(k, vs) => {
+                    let mut any: Vec<SeriesId> = vs
+                        .iter()
+                        .flat_map(|v| posting(k, v).iter().copied())
+                        .collect();
+                    any.sort_unstable();
+                    any.dedup();
+                    intersect(cur, &any)
+                }
+                TagFilter::Ne(k, v) => {
+                    let p = posting(k, v);
+                    cur.iter()
+                        .copied()
+                        .filter(|id| p.binary_search(id).is_err())
+                        .collect()
+                }
+            };
+            out = Some(next);
+        }
+        out.unwrap_or_else(|| all.clone())
     }
 
     pub(crate) fn table(&self, id: TableId) -> Option<&TableDef> {
@@ -204,6 +279,7 @@ impl Catalog {
         let id = self.tables.len() as TableId;
         self.by_name.insert(t.name.clone(), id);
         self.tables.push(t);
+        self.by_table.push(Vec::new());
         Ok(id)
     }
 
@@ -217,6 +293,13 @@ impl Catalog {
             return Err(Error::Corrupt("duplicate series".into()));
         }
         self.by_key.insert(key, s.id);
+        self.by_table[s.table as usize].push(s.id);
+        for (k, v) in &s.tags {
+            self.postings
+                .entry((s.table, k.clone(), v.clone()))
+                .or_default()
+                .push(s.id);
+        }
         self.series.push(s);
         Ok(())
     }

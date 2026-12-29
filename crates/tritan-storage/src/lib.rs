@@ -29,10 +29,12 @@ mod record;
 mod time;
 mod wal;
 
-pub use catalog::{FieldDef, SeriesDef, TableDef};
-pub use db::{Db, DbStats, Row};
+pub use catalog::{FieldDef, SeriesDef, TableDef, TagFilter};
+pub use db::{Db, DbStats, Row, Sources};
 pub use record::Batch;
 pub use tritan_format::ColumnType;
+pub use tritan_format::index::IndexEntry;
+pub use tritan_format::{Block, Column, Values};
 
 use std::fmt;
 use std::time::Duration;

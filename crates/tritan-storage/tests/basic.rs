@@ -7,7 +7,9 @@ use std::path::Path;
 use std::time::Duration;
 use tritan_format::io::StdIo;
 use tritan_sim::{SimClock, SimIo};
-use tritan_storage::{Batch, ColumnType, Db, Error, Options, Precision, Row, SyncMode, Value};
+use tritan_storage::{
+    Batch, ColumnType, Db, Error, Options, Precision, Row, SyncMode, TagFilter, Value,
+};
 
 const DAY: i64 = 86_400_000;
 const T0: i64 = 20_815 * DAY; // 2026-12-28T00:00:00Z
@@ -220,6 +222,55 @@ fn last_write_wins_per_field() {
     db.checkpoint().unwrap();
     assert_eq!(at(&db, T0 + 5), vec![f(50.0), i(55), None, None]);
     assert_eq!(db.scan(a, i64::MIN, i64::MAX).unwrap().len(), 12);
+}
+
+#[test]
+fn find_series_by_tags() {
+    let (io, clock) = (SimIo::new(8), SimClock::new(T0));
+    let mut db = open(&io, &clock, Options::default());
+    db.create_table("cpu", &[("usage", ColumnType::F64)])
+        .unwrap();
+    db.create_table("mem", &[("used", ColumnType::F64)])
+        .unwrap();
+    let mut ids = Vec::new();
+    for h in 0..6 {
+        let host = format!("h{h}");
+        let rack = if h % 2 == 0 { "r0" } else { "r1" };
+        let tags: Vec<(&str, &str)> = if h == 5 {
+            vec![("host", &host)] // no rack tag
+        } else {
+            vec![("host", &host), ("rack", rack)]
+        };
+        ids.push(db.series("cpu", &tags).unwrap());
+        db.series("mem", &tags).unwrap();
+    }
+    let eq = |k: &str, v: &str| TagFilter::Eq(k.into(), v.into());
+    let check = |db: &SimDb| {
+        let find = |f: &[TagFilter]| db.find_series("cpu", f).unwrap();
+        assert_eq!(find(&[]), ids);
+        assert_eq!(find(&[eq("rack", "r0")]), vec![ids[0], ids[2], ids[4]]);
+        assert_eq!(find(&[eq("rack", "r0"), eq("host", "h2")]), vec![ids[2]]);
+        assert_eq!(find(&[eq("rack", "r9")]), vec![]);
+        let any = TagFilter::In("host".into(), vec!["h1".into(), "h5".into(), "zz".into()]);
+        assert_eq!(find(&[any]), vec![ids[1], ids[5]]);
+        let ne = TagFilter::Ne("rack".into(), "r0".into());
+        assert_eq!(
+            find(&[ne]),
+            vec![ids[1], ids[3], ids[5]],
+            "absent tag matches !="
+        );
+        assert!(matches!(
+            db.find_series("nope", &[]),
+            Err(Error::Invalid(_))
+        ));
+    };
+    check(&db);
+    drop(db); // postings rebuilt from WAL replay
+    let mut db = open(&io, &clock, Options::default());
+    check(&db);
+    db.checkpoint().unwrap();
+    drop(db); // and from the catalog snapshot
+    check(&open(&io, &clock, Options::default()));
 }
 
 fn io_list(io: &SimIo, dir: &str) -> Vec<String> {
