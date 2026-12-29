@@ -78,6 +78,27 @@ fn main() {
     );
     report("alp: 1-decimal sensor floats", n, n * 8, buf, te, td);
 
+    // The same, as 8192-value block columns: one first-level search per column.
+    let t = Instant::now();
+    let mut buf = Vec::new();
+    for c in temps.chunks(8 * VECTOR_SIZE) {
+        alp::encode_column(c, &mut buf);
+    }
+    let te = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let mut out = Vec::with_capacity(n);
+    let mut pos = 0;
+    while pos < buf.len() {
+        pos += alp::decode(&buf[pos..], &mut out).expect("decode");
+    }
+    let td = t.elapsed().as_secs_f64();
+    assert!(
+        out.iter()
+            .zip(&temps)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    report("alp: same, 8192-value columns", n, n * 8, buf, te, td);
+
     // Chimp (head codec) on the same floats
     let t = Instant::now();
     let mut w = BitWriter::with_capacity(n);

@@ -319,11 +319,7 @@ fn decode_f64s(data: &[u8], n: usize) -> Result<Vec<f64>> {
 
 fn encode_values(values: &Values, out: &mut Vec<u8>) {
     match values {
-        Values::F64(v) => {
-            for chunk in v.chunks(VECTOR_SIZE) {
-                alp::encode(chunk, out);
-            }
-        }
+        Values::F64(v) => alp::encode_column(v, out),
         Values::I64(v) => encode_i64s(v, out),
         Values::Bool(v) => encode_i64s(&v.iter().map(|&b| i64::from(b)).collect::<Vec<_>>(), out),
         Values::Str(v) => {

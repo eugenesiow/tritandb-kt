@@ -94,9 +94,9 @@ fn sample(values: &[f64], k: usize) -> Vec<f64> {
     values.iter().step_by(step).take(k).copied().collect()
 }
 
-/// Two-level search (as in the ALP paper): rank all `(e, f)` with `f ≤ e` on 8 samples, then
-/// pick the best of the top 5 on 32 samples.
-fn choose_exponents(values: &[f64]) -> (usize, usize) {
+/// First level of the ALP paper's two-level search: rank all `(e, f)` with `f ≤ e` on 8 samples
+/// and keep the best 5, best first. [`pick`] is the second level.
+fn candidates(values: &[f64]) -> Candidates {
     let coarse = sample(values, 8);
     // Ties prefer larger e then larger f, matching the paper's preference for exact scaling.
     let better = |a: &(u64, usize, usize), b: &(u64, usize, usize)| {
@@ -133,47 +133,82 @@ fn choose_exponents(values: &[f64]) -> (usize, usize) {
             len = (len + 1).min(top.len());
         }
     }
-    let fine = sample(values, 32);
-    top[..len]
-        .iter()
-        .map(|&(_, e, f)| (estimate(&fine, e, f), e, f))
-        .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)))
-        .map_or((0, 0), |(_, e, f)| (e, f))
+    let mut c = Candidates::default();
+    for (slot, &(_, e, f)) in c.list.iter_mut().zip(&top[..len]) {
+        *slot = (e as u8, f as u8);
+    }
+    c.len = len;
+    c
 }
 
-fn encode_alp(values: &[f64], out: &mut Vec<u8>) {
+/// The second level: the best of `cands` on 32 samples, and whether it encodes all of them.
+fn pick(values: &[f64], cands: &Candidates) -> ((usize, usize), bool) {
+    let fine = sample(values, 32);
+    let best = cands.list[..cands.len]
+        .iter()
+        .map(|&(e, f)| (usize::from(e), usize::from(f)))
+        .map(|(e, f)| (estimate(&fine, e, f), e, f))
+        .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)))
+        .map_or((0, 0), |(_, e, f)| (e, f));
+    let clean = fine
+        .iter()
+        .all(|&v| alp_encode_one(v, best.0, best.1).is_some());
+    (best, clean)
+}
+
+/// Candidate exponent pairs from a first-level search.
+#[derive(Default)]
+struct Candidates {
+    list: [(u8, u8); 5],
+    len: usize,
+}
+
+/// Two-level search for one vector: the best of the top 5 on 32 samples.
+fn choose_exponents(values: &[f64]) -> (usize, usize) {
+    pick(values, &candidates(values)).0
+}
+
+fn encode_alp(values: &[f64], (e, f): (usize, usize), out: &mut Vec<u8>) {
     let n = values.len();
-    let (e, f) = choose_exponents(values);
+    // Pass 1, branch-free so it vectorises: every value's integer and whether it round-trips
+    // (the same test as `alp_encode_one`).
+    // Same multiplication order as `alp_encode_one`/`alp_decode_one`: folding the two factors
+    // into one would round differently.
+    let (up, down, back) = ((POW10[e], NEG_POW10[f]), POW10[f], NEG_POW10[e]);
     let mut ints = [0i64; VECTOR_SIZE];
+    let mut ok = [false; VECTOR_SIZE];
+    for ((&v, d), ok) in values.iter().zip(&mut ints).zip(&mut ok) {
+        let scaled = v * up.0 * up.1;
+        let x = ((scaled + MAGIC) - MAGIC) as i64;
+        *d = x;
+        *ok = scaled.abs() < ROUND_LIMIT && (x as f64 * down * back).to_bits() == v.to_bits();
+    }
+    let ok = &ok[..n];
     let mut exc_pos: Vec<u16> = Vec::new();
-    let mut fill = None;
-    for (i, &v) in values.iter().enumerate() {
-        match alp_encode_one(v, e, f) {
-            Some(d) => {
-                ints[i] = d;
-                fill.get_or_insert(d);
-            }
-            None => exc_pos.push(i as u16),
+    if ok.iter().any(|&b| !b) {
+        exc_pos.extend((0..n).filter(|&i| !ok[i]).map(|i| i as u16));
+        // Exceptions take a value already in range so they do not widen the frame.
+        let fill = (0..n).find(|&i| ok[i]).map_or(0, |i| ints[i]);
+        for &p in &exc_pos {
+            ints[p as usize] = fill;
         }
     }
-    // Exceptions take a value already in range so they do not widen the frame.
-    let fill = fill.unwrap_or(0);
-    for &p in &exc_pos {
-        ints[p as usize] = fill;
-    }
-    let min = ints[..n].iter().copied().min().unwrap_or(0);
-    let max = ints[..n].iter().copied().max().unwrap_or(0);
+    let ints = &ints[..n];
+    let (min, max) = ints
+        .iter()
+        .fold((i64::MAX, i64::MIN), |(lo, hi), &d| (lo.min(d), hi.max(d)));
+    let (min, max) = if n == 0 { (0, 0) } else { (min, max) };
     let width = width_of(max.wrapping_sub(min) as u64);
     out.push(ALP);
     out.extend_from_slice(&(n as u16).to_le_bytes());
     out.extend_from_slice(&[e as u8, f as u8, width as u8]);
     out.extend_from_slice(&min.to_le_bytes());
     out.extend_from_slice(&(exc_pos.len() as u16).to_le_bytes());
-    let residuals: Vec<u64> = ints[..n]
-        .iter()
-        .map(|&d| d.wrapping_sub(min) as u64)
-        .collect();
-    pack(&residuals, width, out);
+    let mut residuals = [0u64; VECTOR_SIZE];
+    for (r, &d) in residuals.iter_mut().zip(ints) {
+        *r = d.wrapping_sub(min) as u64;
+    }
+    pack(&residuals[..n], width, out);
     for &p in &exc_pos {
         out.extend_from_slice(&p.to_le_bytes());
     }
@@ -251,8 +286,34 @@ pub fn encode(values: &[f64], out: &mut Vec<u8>) {
         "alp::encode: {} > {VECTOR_SIZE} values",
         values.len()
     );
+    encode_with(values, choose_exponents(values), out);
+}
+
+/// Appends `values` (any length) as consecutive vectors, each decodable with [`decode`].
+///
+/// Like the paper's row-group search, the first level runs once and later vectors only choose
+/// among its candidates. A vector that one of them cannot encode exactly on the sample (the
+/// data changed) gets a fresh first level, which later vectors then use.
+pub fn encode_column(values: &[f64], out: &mut Vec<u8>) {
+    let mut cands: Option<Candidates> = None;
+    for chunk in values.chunks(VECTOR_SIZE) {
+        let (ef, clean) = match &cands {
+            Some(c) => pick(chunk, c),
+            None => ((0, 0), false),
+        };
+        let ef = if clean {
+            ef
+        } else {
+            let c = cands.insert(candidates(chunk));
+            pick(chunk, c).0
+        };
+        encode_with(chunk, ef, out);
+    }
+}
+
+fn encode_with(values: &[f64], ef: (usize, usize), out: &mut Vec<u8>) {
     let start = out.len();
-    encode_alp(values, out);
+    encode_alp(values, ef, out);
     let alp_len = out.len() - start;
     // ALP-RD only pays off when ALP degrades (many exceptions or wide integers): > 48 bits/value.
     if !values.is_empty() && alp_len * 8 > values.len() * 48 {
@@ -380,6 +441,108 @@ mod tests {
             .map(|&(_, e, f)| (estimate(&fine, e, f), e, f))
             .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)))
             .map_or((0, 0), |(_, e, f)| (e, f))
+    }
+
+    /// The per-value encoder `encode_alp` must match byte for byte (it is branch-free).
+    fn encode_alp_by_value(values: &[f64], out: &mut Vec<u8>) {
+        let n = values.len();
+        let (e, f) = choose_exponents(values);
+        let mut ints = [0i64; VECTOR_SIZE];
+        let mut exc_pos: Vec<u16> = Vec::new();
+        let mut fill = None;
+        for (i, &v) in values.iter().enumerate() {
+            match alp_encode_one(v, e, f) {
+                Some(d) => {
+                    ints[i] = d;
+                    fill.get_or_insert(d);
+                }
+                None => exc_pos.push(i as u16),
+            }
+        }
+        let fill = fill.unwrap_or(0);
+        for &p in &exc_pos {
+            ints[p as usize] = fill;
+        }
+        let min = ints[..n].iter().copied().min().unwrap_or(0);
+        let max = ints[..n].iter().copied().max().unwrap_or(0);
+        let width = width_of(max.wrapping_sub(min) as u64);
+        out.push(ALP);
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+        out.extend_from_slice(&[e as u8, f as u8, width as u8]);
+        out.extend_from_slice(&min.to_le_bytes());
+        out.extend_from_slice(&(exc_pos.len() as u16).to_le_bytes());
+        let residuals: Vec<u64> = ints[..n]
+            .iter()
+            .map(|&d| d.wrapping_sub(min) as u64)
+            .collect();
+        pack(&residuals, width, out);
+        for &p in &exc_pos {
+            out.extend_from_slice(&p.to_le_bytes());
+        }
+        for &p in &exc_pos {
+            out.extend_from_slice(&values[p as usize].to_bits().to_le_bytes());
+        }
+    }
+
+    fn random_vectors(cases: usize) -> impl Iterator<Item = Vec<f64>> {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        (0..cases).map(move |case| {
+            let n = (next() % (VECTOR_SIZE as u64 + 1)) as usize;
+            let decimals = case as i32 % 8;
+            (0..n)
+                .map(|_| match next() % 12 {
+                    0 => f64::from_bits(next()),
+                    1 => f64::NAN,
+                    2 => [0.0, -0.0, f64::INFINITY, 3e15, -2.5e18][(next() % 5) as usize],
+                    _ => (next() % 1_000_000) as f64 / 10f64.powi(decimals),
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn column_roundtrips_and_stays_compact_when_data_changes() {
+        // Vectors of different kinds back to back: 1 decimal, 3 decimals, raw doubles, NaNs.
+        let mut column = Vec::new();
+        for (i, values) in random_vectors(64).enumerate() {
+            column.extend(values.into_iter().take(if i % 3 == 0 { 1024 } else { 700 }));
+        }
+        let mut got = Vec::new();
+        encode_column(&column, &mut got);
+        let mut decoded = Vec::new();
+        let mut pos = 0;
+        while pos < got.len() {
+            pos += decode(&got[pos..], &mut decoded).expect("decode");
+        }
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&decoded), bits(&column));
+        // Never much worse than searching every vector afresh.
+        let mut fresh = Vec::new();
+        for chunk in column.chunks(VECTOR_SIZE) {
+            encode(chunk, &mut fresh);
+        }
+        assert!(
+            got.len() <= fresh.len() + fresh.len() / 50,
+            "{} vs {}",
+            got.len(),
+            fresh.len()
+        );
+    }
+
+    #[test]
+    fn vector_encoder_matches_per_value() {
+        for (case, values) in random_vectors(2000).enumerate() {
+            let (mut got, mut want) = (Vec::new(), Vec::new());
+            encode_alp(&values, choose_exponents(&values), &mut got);
+            encode_alp_by_value(&values, &mut want);
+            assert_eq!(got, want, "case {case}");
+        }
     }
 
     #[test]

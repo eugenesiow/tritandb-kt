@@ -89,3 +89,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2026-12-29] build | Nightly DST workflow
 - 4 shards × 5.5 h on fresh, disjoint seed ranges each night (`dst-nightly.yml`). `TRITAN_DST_SECONDS` bounds the run by wall time; every seed stays reproducible on its own.
+
+## [2026-12-29] build | ALP encode tuning
+- Top-5 selection with early exit, a branch-free encode loop, and candidates reused across a column's vectors (a fresh search when one of the column's vectors no longer fits them). ALP encode 96 → 406 M values/s for block columns, with the same ratio. DST passed 10k seeds. [[rebuild-plan]] is updated.
