@@ -3,7 +3,7 @@ title: VictoriaMetrics
 type: system
 tags: [storage-engine, lsm, mergetree, mergeset, compression, low-memory, metrics]
 sources: [https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/, https://victoriametrics.com/blog/vmstorage-retention-merging-deduplication/, https://blog.elest.io/inside-victoriametrics-why-it-needs-less-ram-than-prometheus/]
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # VictoriaMetrics
@@ -92,9 +92,26 @@ Caveats:
 | double-groupby-all | 11.9 ms | 64.2 ms |
 
 Where TritanDB loses, and why:
-- **Disk and the large queries share a cause: block fragmentation.** The 8 loader workers commit batches slightly out of order, so rows for an already-sealed hour seal again as small overlapping blocks. 7,500 of 35,700 blocks overlap, and the smallest 10% hold 9 rows or fewer (a full series-hour has 360). Overlapping blocks are merged row by row on every read, and that merge dominates the profile of `double-groupby-*`. Each small block also carries a full set of summaries and an index entry. The proposed fix is day-close compaction: rewrite each series' day into large, non-overlapping blocks ([[rebuild-plan]] open decision 3).
+- **Disk and the large queries share a cause: block fragmentation.** The 8 loader workers commit batches slightly out of order, so rows for an already-sealed hour seal again as small overlapping blocks. 7,500 of 35,700 blocks overlap, and the smallest 10% hold 9 rows or fewer (a full series-hour has 360). Overlapping blocks are merged row by row on every read, and that merge dominates the profile of `double-groupby-*`. Each small block also carries a full set of summaries and an index entry. Fixed by day-close compaction; see below.
 - VictoriaMetrics also compresses its parts with zstd on top of its delta encoding. TritanDB uses no entropy coder.
 - TSBS's PromQL relies on `by (__name__)` after `max_over_time`, which works in MetricsQL and in Prometheus 3's delayed name removal. TritanDB now implements delayed name removal.
+
+### After day-close compaction (2026-12-30)
+Same data and servers. TritanDB's day was compacted into 1,800 non-overlapping 12 h blocks ([[rebuild-plan]] open decision 3), and the query engine gained projected block reads. Medians over 40 queries after 10 warm-up queries. Answers now match bit for bit for all 11 PromQL types.
+
+| | VictoriaMetrics | TritanDB before | TritanDB after |
+|---|---|---|---|
+| Disk | 53 MB | 163 MB | **56 MB** |
+| single-groupby-1-1-1 | 0.51 ms | 0.24 ms | 0.23 ms |
+| single-groupby-5-1-12 | 1.96 ms | 1.36 ms | 1.26 ms |
+| single-groupby-5-8-1 | 1.17 ms | 0.80 ms | 0.58 ms |
+| cpu-max-all-1 | 1.04 ms | 0.65 ms | 0.97 ms |
+| cpu-max-all-8 | 1.84 ms | 2.90 ms | 2.65 ms |
+| double-groupby-1 | 2.46 ms | 17.5 ms | 5.01 ms |
+| double-groupby-5 | 6.50 ms | 38.1 ms | 16.9 ms |
+| double-groupby-all | 12.3 ms | 64.2 ms | 46.7 ms |
+
+VictoriaMetrics' own medians vary about 2× between runs on this laptop, so only the large gaps matter. The rest of the `double-groupby-all` gap is decoding: 10 columns of 100 hosts don't fit the 64 MB default block cache. With `--cache-mb 256` it takes 32 ms.
 
 ## Relevance to a lightweight TSDB
 - **Adopt:** separate timestamp and value streams; blocks of one series, sorted by series then time; atomic part publish via fsync + manifest rename; keep only a tiny metaindex in RAM; monthly or daily partition directories; **zstd over already-delta-encoded blocks** (see [[chimp-compression]], [[alp-compression]] for float codecs).

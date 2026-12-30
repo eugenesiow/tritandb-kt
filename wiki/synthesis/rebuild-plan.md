@@ -3,7 +3,7 @@ title: TritanDB rebuild plan (Rust, embedded-first)
 type: synthesis
 tags: [plan, roadmap, rust, architecture, engineering-charter]
 sources: [lightweight-tsdb-blueprint, storage-engine-landscape, compression-landscape, query-and-indexing-landscape, lightweight-systems-landscape, query-wire-format-recommendation, tritandb-code-map]
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # TritanDB rebuild plan
@@ -211,7 +211,9 @@ Wire formats must be *complete and thorough* (owner's decision): full Prometheus
   - **Gate run (2026-12-30), Apple M-series:**
     - **TSBS devops** (scale 100, 1 day, 87M values) loads end to end at 5.9M values/s with an fsync per commit. All 15 query types run over InfluxQL. Answers match the generated data, checked independently for 4 types. Two features were added to get there: field filters (`WHERE usage_user > 90`) and delayed metric-name removal for PromQL.
     - **Grafana 13.4.1:** its built-in Prometheus data source passes the health check. Range and instant panels, the metric browser, label values and series work through Grafana's proxy.
-    - **VictoriaMetrics, on the same data:** PromQL answers are identical. TritanDB ingests 19% faster with 60% less memory, and small queries are level. Disk is 3.1× larger and all-host aggregations are 5–9× slower, both from block fragmentation; details in [[victoriametrics]]. **Next: day-close compaction.**
+    - **VictoriaMetrics, on the same data:** PromQL answers are identical. TritanDB ingests 19% faster with 60% less memory, and small queries are level. Disk was 3.1× larger and all-host aggregations 5–9× slower, both from block fragmentation; details in [[victoriametrics]].
+    - **Day-close compaction (2026-12-30), pulled forward from M6.** At a checkpoint, a UTC day that closed more than the late-write window ago (by the newest timestamp seen or the clock) is rewritten into one segment, once it holds at least twice the blocks it needs. Each series' blocks are merged oldest first, so last write wins per field still holds. Output blocks are aligned to k hours, with k the most hours whose rows fit one block. The new segment and index are synced and the manifest swaps them in; only then are the old files deleted. DST and the query differential cover it, and three planted bugs (deleting before the manifest, newest-first merge, stale index entries) are caught. TSBS day: 160 → 56 MB (VictoriaMetrics: 53 MB), 35,700 blocks → 1,800, in 1.7 s.
+    - Compaction exposed three query costs, now fixed: blocks crossing the range edge went through the row merge; blocks were decoded whole for one field (the cache key now carries a column mask); PromQL's mean divided per sample (now a compensated sum, as in Prometheus 3). After compaction, PromQL answers match VictoriaMetrics bit for bit. Single-host queries and `cpu-max-all-1` are level or faster; `double-groupby-all` is 47 vs 12 ms (3.8×, from 9×). With 12 h blocks, 1 h buckets can no longer use block summaries, and the 10 decoded columns of 100 hosts (about 76 MB) overflow the 64 MB default cache. With `--cache-mb 256` (324 MB RSS), InfluxQL `double-groupby-all` takes 11.5 ms, faster than before compaction (13.7 ms).
     - **Not run yet:** TSBS IoT, QuestDB, InfluxDB 3 Core and DuckDB, and x86. These need further downloads and a Linux x86 machine.
 
 ### M5b: Python and Node bindings, **v0.2.x**
@@ -246,7 +248,7 @@ Until now, other languages reach TritanDB only through the server: Python and No
 |---|---|---|---|
 | 1 | Codec set for the head and for sealed blocks | M1 gate | Codec lab on ARM and x86 |
 | 2 | Block size (16/64/256 KB) and summary granularity (vector vs block) | M2 gate | **Settled: 64 KB default** (M2 sweep); block-level summaries |
-| 3 | Day-close re-sort: yes or no | M6 gate | Bytes written vs query latency |
+| 3 | Day-close re-sort: yes or no | M6 gate | **Settled: yes** (2026-12-30, M5 gate): 1.7 s and 56 MB written per TSBS day; disk 2.9× smaller, all-host PromQL aggregations 1.4–3.5× faster |
 | 4 | Adaptive late-data separation | M3/M6 | Delay histogram on real gateway traces ([[kang-2022-iotdb-separation]]) |
 | 5 | `pread` + cache vs mmap for sealed reads | M2 gate | `pread` + bounded LRU implemented; revisit mmap only if M4 profiles show read overhead |
 | 6 | Hand-written HTTP/SQL/Arrow IPC vs hyper/sqlparser-rs/arrow-rs | M5 start | **Settled: all hand-written** (1.3 MB binary); only `regex-lite` and `miniz_oxide` added |
