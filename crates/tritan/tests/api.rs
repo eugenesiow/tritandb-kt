@@ -282,3 +282,80 @@ fn fields_added_later_read_as_null() {
         (None, None, Some(Value::I64(7)))
     );
 }
+
+#[test]
+fn manual_compaction_runs_beside_writes() {
+    const DAY: i64 = 86_400_000;
+    let opts = Options {
+        block_rows: 64,
+        compaction: tritan::CompactionMode::Manual,
+        ..Options::default()
+    };
+    let db = Db::open_with(SimIo::new(7), SimClock::new(T0 + 3 * DAY), "db", opts).unwrap();
+    db.create_table("m", &[("v", ColumnType::I64)]).unwrap();
+    // Day 0 in many small, overlapping blocks: each round rewrites every 10th minute.
+    let mut want = std::collections::BTreeMap::new();
+    for round in 0..8i64 {
+        let mut w = db.writer();
+        for m in (round % 2..1440).step_by(10) {
+            let (ts, v) = (T0 + m * 60_000, round * 10_000 + m);
+            w.append("m", &[("host", "a")], ts, &[Value::I64(v)])
+                .unwrap();
+            want.insert(ts, v);
+        }
+        w.commit().unwrap();
+        db.checkpoint().unwrap();
+    }
+    assert_eq!(
+        db.stats().unwrap().compactions,
+        0,
+        "checkpoints do not compact"
+    );
+    // Compact on another thread while late writes keep rewriting day 0.
+    let bg = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            let mut days = Vec::new();
+            while let Some(d) = db.compact_next().unwrap() {
+                days.push(d);
+            }
+            days
+        })
+    };
+    for round in 8..12i64 {
+        let mut w = db.writer();
+        for m in (0..1440).step_by(97) {
+            let (ts, v) = (T0 + m * 60_000, round * 10_000 + m);
+            w.append("m", &[("host", "a")], ts, &[Value::I64(v)])
+                .unwrap();
+            want.insert(ts, v);
+        }
+        w.commit().unwrap();
+        if round % 2 == 1 {
+            db.checkpoint().unwrap();
+        }
+    }
+    // Late rounds may fragment the day again while it compacts: then it compacts again.
+    let days = bg.join().unwrap();
+    assert!(!days.is_empty() && days.iter().all(|&d| d == (T0 / DAY) as i32));
+    assert_eq!(db.stats().unwrap().compactions, days.len() as u64);
+    let check = |db: &Db<SimIo, SimClock>| {
+        let out = db
+            .query(&Query::table("m").time(T0..T0 + DAY).fields(["v"]))
+            .unwrap()
+            .collect();
+        let got: Vec<(i64, Value)> = out[0]
+            .ts
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| (t, out[0].column("v").unwrap().get(i).unwrap()))
+            .collect();
+        let want: Vec<(i64, Value)> = want.iter().map(|(&t, &v)| (t, Value::I64(v))).collect();
+        assert_eq!(got, want, "the latest write of every point wins");
+    };
+    check(&db);
+    db.compact().unwrap();
+    check(&db);
+    // Nothing is left to compact until new late data fragments the day again.
+    assert_eq!(db.compact().unwrap(), 0);
+}

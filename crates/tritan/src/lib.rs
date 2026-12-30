@@ -33,8 +33,8 @@ pub use tritan_query::{
     TagFilter, Window, schema,
 };
 pub use tritan_storage::{
-    ColumnType, DbStats, Error, FieldDef, Options, Precision, Result, Row, SeriesId, SyncMode,
-    TableDef, Value, Values,
+    ColumnType, CompactionMode, DbStats, Error, FieldDef, Options, Precision, Result, Row,
+    SeriesId, SyncMode, TableDef, Value, Values,
 };
 
 use std::collections::HashMap;
@@ -183,6 +183,50 @@ impl<I: Io, C: Clock> Db<I, C> {
     /// Seals all buffered points into blocks and truncates the log.
     pub fn checkpoint(&self) -> Result<()> {
         self.write()?.db().checkpoint()
+    }
+
+    /// Checkpoints, then compacts every closed day that is due (see [`CompactionMode`]), holding
+    /// the database for the whole time. Returns the days compacted.
+    pub fn compact(&self) -> Result<u64> {
+        self.write()?.db().compact()
+    }
+
+    /// Checkpoints, then compacts every closed day overlapping `[t0, t1]` that holds more blocks
+    /// than its rows need. Returns the days compacted.
+    pub fn compact_range(&self, t0: i64, t1: i64) -> Result<u64> {
+        self.write()?.db().compact_range(t0, t1)
+    }
+
+    /// Compacts the next closed day that is due, holding the database only to choose it and to
+    /// publish the result: the merge runs on the calling thread meanwhile, while writes and
+    /// queries carry on. Returns the day compacted (days since the epoch), or `None` if no day
+    /// was due or the day changed meanwhile. A closed day with unpublished blocks is
+    /// checkpointed first. Call it from a background thread, with [`CompactionMode::Manual`] so
+    /// that checkpoints do not compact on the writer's thread.
+    pub fn compact_next(&self) -> Result<Option<i32>>
+    where
+        I: Clone,
+    {
+        let (plan, io) = {
+            let mut g = self.write()?;
+            let db = g.db();
+            let mut plan = db.plan_compaction(None)?;
+            if plan.is_none() && db.compaction_waits_for_checkpoint() {
+                db.checkpoint()?;
+                plan = db.plan_compaction(None)?;
+            }
+            match plan {
+                Some(plan) => (plan, db.io().clone()),
+                None => return Ok(None),
+            }
+        };
+        let day = plan.day();
+        let built = match plan.build(&io) {
+            Ok(built) => built,
+            Err(_) if self.read()?.db().day_dropped(day) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(self.write()?.db().commit_compaction(built)?.then_some(day))
     }
 
     /// Deletes every day partition before the day of `ts` (retention).

@@ -8,7 +8,8 @@
 //! - hold exactly the state of the reference model after some WAL prefix `last_lsn`
 //!   (no partial batch, no phantom or duplicated point),
 //!
-//! and between crashes every scan must match the model.
+//! and between crashes every scan must match the model. Some seeds compact only when asked
+//! (`CompactionMode::Manual`), in three phases with other operations and crashes in between.
 //!
 //! Seeds: `TRITAN_DST_SEEDS` (default 300), starting at `TRITAN_DST_SEED` (default 0).
 //! With `TRITAN_DST_SECONDS` it also stops starting new seeds after that long (nightly runs).
@@ -18,14 +19,24 @@
 
 use std::collections::BTreeMap;
 use std::time::Duration;
-use tritan_sim::{Faults, Rng, SimClock, SimIo};
-use tritan_storage::{Batch, ColumnType, Db, Error, Options, SyncMode, Value};
+use tritan_sim::{Faults, Rng, SimClock, SimFile, SimIo};
+use tritan_storage::{
+    Batch, ColumnType, CompactedDay, CompactionMode, CompactionPlan, Db, Error, Options, SyncMode,
+    Value,
+};
 
 const DAY: i64 = 86_400_000;
 const T0: i64 = 20_815 * DAY;
 
 type SimDb = Db<SimIo, SimClock>;
 type Point = (i64, Vec<Option<Value>>);
+
+/// A compaction in progress, between its phases.
+#[derive(Debug)]
+enum Background {
+    Planned(CompactionPlan<SimFile>),
+    Built(CompactedDay),
+}
 
 #[derive(Debug, Clone)]
 enum Op {
@@ -186,6 +197,10 @@ struct Sim {
     mark: u64,
     /// Recently written (series, timestamp) pairs, for rewrites.
     written: Vec<(u64, i64)>,
+    background: Option<Background>,
+    /// Background compactions committed, and refused because the day changed.
+    committed: u64,
+    refused: u64,
 }
 
 const TYPES: [ColumnType; 4] = [
@@ -214,6 +229,11 @@ impl Sim {
             reorder_window: Duration::from_secs(rng.below(7200)),
             checkpoint_bytes: 512 + rng.below(16 << 10),
             cache_bytes: rng.below(1 << 20) as usize,
+            compaction: if rng.chance(0.3) {
+                CompactionMode::Manual
+            } else {
+                CompactionMode::Auto
+            },
             ..Options::default()
         };
         let io = SimIo::new(seed);
@@ -238,6 +258,9 @@ impl Sim {
             compactions: 0,
             mark: 0,
             written: Vec::new(),
+            background: None,
+            committed: 0,
+            refused: 0,
         }
     }
 
@@ -356,6 +379,7 @@ impl Sim {
         }
         self.compactions += db.stats().compactions;
         drop(db);
+        self.background = None; // its files are unlisted: recovery deletes them
         self.power_or_process_crash();
         self.crashes += 1;
         self.recover()
@@ -428,6 +452,60 @@ impl Sim {
             Err(Error::Corrupt(why)) => self.fail(&format!("corruption: {why}")),
             Err(e) => {
                 self.expect_injected(e);
+                false
+            }
+        }
+    }
+
+    /// Advances a background compaction by one phase, or compacts inline.
+    fn compact_step(&mut self, db: &mut SimDb) -> bool {
+        let result = match self.background.take() {
+            None if self.rng.chance(0.2) => {
+                let r = if self.rng.chance(0.5) {
+                    db.compact()
+                } else {
+                    let t0 = self.clock_ts - (self.rng.below(5) as i64) * DAY;
+                    db.compact_range(t0, t0 + (self.rng.below(3) as i64) * DAY)
+                };
+                if r.is_ok() {
+                    self.durable = self.durable.max(db.durable_lsn()); // it checkpoints
+                }
+                r.map(|_| ())
+            }
+            None => {
+                let force = self.rng.chance(0.3).then(|| {
+                    let t0 = self.clock_ts - (self.rng.below(5) as i64) * DAY;
+                    (t0, t0 + DAY)
+                });
+                db.plan_compaction(force)
+                    .map(|p| self.background = p.map(Background::Planned))
+            }
+            Some(Background::Planned(plan)) => {
+                let day = plan.day();
+                match plan.build(&self.io.clone()) {
+                    Ok(built) => {
+                        self.background = Some(Background::Built(built));
+                        Ok(())
+                    }
+                    // The build touches only its own new files: the database carries on.
+                    Err(e) => {
+                        if !db.day_dropped(day) {
+                            self.expect_injected(&e);
+                        }
+                        return !self.io.has_crashed();
+                    }
+                }
+            }
+            Some(Background::Built(built)) => db.commit_compaction(built).map(|ok| {
+                self.committed += u64::from(ok);
+                self.refused += u64::from(!ok);
+            }),
+        };
+        match result {
+            Ok(()) => true,
+            Err(Error::Corrupt(why)) => self.fail(&format!("compaction: {why}")),
+            Err(e) => {
+                self.expect_injected(&e);
                 false
             }
         }
@@ -570,6 +648,7 @@ impl Sim {
                     db = self.crash(db);
                     true
                 }
+                97..=99 => self.compact_step(&mut db),
                 _ => true,
             };
             if !ok {
@@ -604,7 +683,7 @@ fn simulation() {
     // Wall time only decides when to stop starting seeds; each seed itself stays deterministic.
     let budget = std::time::Duration::from_secs(env("TRITAN_DST_SECONDS", u64::MAX / 4));
     let start = std::time::Instant::now();
-    let (mut ran, mut crashes, mut compactions) = (0u64, 0, 0);
+    let (mut ran, mut crashes, mut compactions, mut committed, mut refused) = (0u64, 0, 0, 0, 0);
     for seed in first..first.saturating_add(n) {
         if start.elapsed() >= budget {
             break;
@@ -614,9 +693,18 @@ fn simulation() {
         sim.run(steps);
         crashes += sim.crashes;
         compactions += sim.compactions;
+        committed += sim.committed;
+        refused += sim.refused;
         ran += 1;
     }
     assert!(ran == 0 || crashes > 0);
     assert!(ran < 50 || compactions > 0, "no day was ever compacted");
-    println!("{ran} seeds from {first}, {crashes} crashes, {compactions} compactions");
+    assert!(
+        ran < 300 || committed > 0,
+        "no background compaction was committed"
+    );
+    println!(
+        "{ran} seeds from {first}, {crashes} crashes, {compactions} compactions \
+         ({committed} committed in the background, {refused} refused)"
+    );
 }

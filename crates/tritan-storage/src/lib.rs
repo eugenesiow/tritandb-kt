@@ -30,7 +30,7 @@ mod time;
 mod wal;
 
 pub use catalog::{FieldDef, SeriesDef, TableDef, TagFilter};
-pub use db::{Db, DbStats, Row, Sources};
+pub use db::{CompactedDay, CompactionPlan, Db, DbStats, Row, Sources};
 pub use record::Batch;
 pub use tritan_format::ColumnType;
 pub use tritan_format::index::IndexEntry;
@@ -137,6 +137,19 @@ pub struct Options {
     pub cache_bytes: usize,
     /// Keep this many whole UTC days of data (by the clock); `None` keeps everything.
     pub retention_days: Option<u32>,
+    /// When closed days are compacted.
+    pub compaction: CompactionMode,
+}
+
+/// When day-close compaction runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompactionMode {
+    /// At every checkpoint, on the thread that checkpoints.
+    #[default]
+    Auto,
+    /// Only when asked: [`Db::compact`], [`Db::compact_range`], or the three phases from
+    /// [`Db::plan_compaction`] (to build on another thread).
+    Manual,
 }
 
 impl Default for Options {
@@ -150,6 +163,7 @@ impl Default for Options {
             checkpoint_bytes: 64 << 20,
             cache_bytes: 64 << 20,
             retention_days: None,
+            compaction: CompactionMode::Auto,
         }
     }
 }
