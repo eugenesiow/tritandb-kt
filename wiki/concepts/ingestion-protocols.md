@@ -36,6 +36,7 @@ Source: [GreptimeDB, Mar 2026](https://greptime.com/blogs/2026-03-24-ingestion-p
 - Retries: senders retry on 5xx and 429, so the receiver must be **idempotent** for duplicates (same series, ts, value → no-op).
 
 ## OTLP notes
+- TritanDB's design for temporality, histograms and cardinality: [[otlp-metrics-design]].
 - Delta temporality "unburden[s] the client from keeping high-cardinality state" ([OTel data model](https://opentelemetry.io/docs/specs/otel/metrics/data-model/)). A TSDB storing cumulative counters must handle resets. Storing exponential histograms natively requires a non-float value type.
 
 ## MQTT and backpressure

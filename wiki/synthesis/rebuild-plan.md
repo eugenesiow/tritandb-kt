@@ -207,6 +207,10 @@ Wire formats must be *complete and thorough* (owner's decision): full Prometheus
   - Query: the Prometheus API over a PromQL subset with Prometheus 3 window semantics; remote read (sample responses); SQL on `/api/v1/sql` and `/api/v3/query_sql` (json, jsonl, csv, Arrow IPC); InfluxQL on `/query` (InfluxDB 1.x JSON, `SHOW` metadata, regex and OR tag filters) and `/api/v3/query_influxql`. A disconnect cancels the query.
   - Hand-written HTTP/1.1, JSON, snappy, protobuf, FlatBuffers/Arrow IPC and both parsers (open decision 6). The only new dependencies are `regex-lite` and `miniz_oxide`. Release binary: 1.3 MB (macOS arm64).
   - Deferred: OTLP metrics (M6), remote read's streamed chunk responses, Flux and the v2 query API (deprecated upstream).
+  - **Pulled forward from M6 (owner's decision, 2026-12-30)**, because remote-write counters benefit now and OTLP will reuse them ([[otlp-metrics-design]]):
+    - **Temporality-aware `increase(field)` and `rate(field)` in SQL** (and InfluxQL where it maps), with cumulative semantics and resets from value decreases. The delta dispatch on `__temporality__` waits for OTLP, but the function shape is fixed now.
+    - **A reset-adjusted increase in each block summary for counter fields,** so cumulative `increase`/`rate` over settled data are answered from summaries the way delta sums are. Measure the encode cost of computing it for every numeric field against only fields marked as counters. Remote write 2.0's created timestamp is kept as `start_time` where present, for exact resets.
+    - *Gate addition:* PromQL `rate`/`increase` over whole blocks of TSBS counters do no disk reads, and their answers match VictoriaMetrics.
   - Measured (Apple M-series, 1.8M-point file, 4 clients): HTTP ingest 0.48M points/s with an fsync per commit, 0.88M with `--sync 1`; VictoriaMetrics reaches 0.62M. Peak server RSS during that ingest: 113–117 MB with an fsync per commit and 100 MB with 1 s sync (embedded: 80 MB; VictoriaMetrics: 430 MB), down from 150–170 MB once each request became one compact batch of interned names instead of strings per point.
   - **Gate run (2026-12-30), Apple M-series:**
     - **TSBS devops** (scale 100, 1 day, 87M values) loads end to end at 5.9M values/s with an fsync per commit. All 15 query types run over InfluxQL. Answers match the generated data, checked independently for 4 types. Two features were added to get there: field filters (`WHERE usage_user > 90`) and delayed metric-name removal for PromQL.
@@ -237,7 +241,12 @@ Until now, other languages reach TritanDB only through the server: Python and No
 - 1 h and 1 d rollup tiers maintained when blocks seal ([[downsampling-and-rollups]]).
 - Parquet export.
 - Shipping sealed blocks to object storage (feature-gated): content-hashed keys, a persisted cursor, and nothing deleted locally until it has been shipped ([[edge-cloud-sync]], [[object-storage-tiering]]).
-- MQTT subscriber, OTLP ingest, and Arrow buffer compression (LZ4/zstd).
+- MQTT subscriber, OTLP ingest, and Arrow buffer compression (LZ4/zstd). OTLP design: [[otlp-metrics-design]] (both temporalities stored as-is, temporality-aware `rate`/`increase`, OTLP over HTTP only).
+- **Native histogram type** (owner's decision, 2026-12-30), shared by OTel exponential histograms and Prometheus native histograms (remote write 2.0, which skips them today):
+  - each series' histograms are stored at one scale per block, and a block is sealed when the scale changes, so storage is exact;
+  - the block summary is the merged histogram, so quantiles over settled data are answered from summaries;
+  - PromQL `histogram_quantile`/`histogram_count`/`histogram_sum`/`histogram_fraction` on native histograms, matching SQL functions, and Arrow and JSON output shapes.
+  - *Gate:* exact round trips from OTLP and remote write 2.0; answers match Prometheus on the same data; quantiles over whole blocks do no disk reads.
 - **Gate:** object-storage shipping loses no data under crash tests (DST). Measure the day-close re-sort's write amplification against its query gain; this closes open decision 3.
 
 ### M7: Optional surfaces (on demand)

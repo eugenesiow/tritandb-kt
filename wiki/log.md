@@ -143,3 +143,12 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2026-12-30] decision | Arrow C Data Interface lives in the Python binding
 - Owner's decision: zero-copy Arrow export moves into `tritan-py` (PyO3 + the `arrow` crate's FFI, binding-only), and Node uses Arrow IPC. No `unsafe` enters the core crates, so the M5 Rust prerequisites in [[language-bindings-api]] §6 are complete.
+
+## [2026-12-30] synthesis | OTLP metrics and temporality
+- Wrote [[otlp-metrics-design]]: how Prometheus, Mimir, VictoriaMetrics, GreptimeDB, Elasticsearch, ClickHouse, Datadog, New Relic and Dynatrace handle delta and cumulative temporality. Recommendation: store both as-is (no stateful conversion at ingest), temporality as a reserved tag, `start_time` as a column, temporality-aware `rate`/`increase`, OTLP over HTTP without gRPC, Prometheus-compatible naming with `target_info`, explicit histograms as wide rows. Performance: delta increase comes straight from block summaries; proposed a reset-adjusted increase summary for cumulative counters. OTLP stays in M6; [[rebuild-plan]] and [[ingestion-protocols]] link the page.
+
+## [2026-12-30] decision | OTLP follow-ups
+- Owner's decisions on [[otlp-metrics-design]]: store-as-is, temporality-aware queries, OTLP over HTTP, wide explicit histograms and user advice are accepted. gRPC comes later (a Collector now; later a feature-gated tokio listener on one thread or a hand-written synchronous HTTP/2 server). Naming: Prometheus-compatible escaping with suffixes plus `target_info` by default, with configurable translation, promotion and ignore lists. Pulled SQL `increase`/`rate` and a reset-adjusted counter summary into M5 ([[rebuild-plan]]). Added a trade-off analysis of exponential histograms (native type, fixed-scale wide rows, classic buckets, raw blobs); recommended a native histogram type shared with Prometheus native histograms, decision open.
+
+## [2026-12-30] decision | Native histogram type
+- Owner's decision: exponential histograms get a native histogram type (option A in [[otlp-metrics-design]] §4.6), shared with Prometheus native histograms, in M6 with OTLP. One scale per block (sealed when the scale changes), merged histograms as block summaries. [[rebuild-plan]] M6 is updated with its gate.

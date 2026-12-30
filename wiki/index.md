@@ -16,6 +16,7 @@ Cross-cutting analyses and the design blueprint.
 - [[lightweight-systems-landscape]]: For a TSDB that runs on a Raspberry Pi and scales in the cloud, the recommended stack is: Rust, built as musl static binaries for armv7, aarch64 and x86_64.
 - [[query-and-indexing-landscape]]: Across 2014–2026 research and industry, four ideas give almost all of the query performance a TSDB needs.
 - [[language-bindings-api]]: The Python and Node API plan (M5b): Arrow-first results, SQL plus a query builder, columnar bulk writes, typed errors, and the Rust changes needed first.
+- [[otlp-metrics-design]]: How TritanDB will take OTLP metrics: store delta and cumulative as-is with temporality in the identity, temporality-aware rate/increase from block summaries, OTLP over HTTP only; how other databases handle temporality.
 - [[query-wire-format-recommendation]]: Use one HTTP server with content negotiation and three result encodings, plus two optional protocols.
 - [[storage-engine-landscape]]: By 2026 TSDB storage engines have converged on a few patterns: a WAL + compressed in-memory head, immutable time-partitioned files with per-block stats and a sparse in-RAM…
 
