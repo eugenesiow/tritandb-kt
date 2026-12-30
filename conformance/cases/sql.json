@@ -1,0 +1,92 @@
+{
+  "description": "SQL over two series with every field type; host b arrives as line protocol.",
+  "precision": "ms",
+  "setup": [
+    {"op": "create_table", "table": "cpu", "fields": {"usage": "f64", "n": "i64", "ok": "bool", "note": "str"}},
+    {"op": "append", "rows": [
+      {"table": "cpu", "tags": {"host": "a", "region": "us"}, "time": 0, "fields": {"usage": 1.0, "n": 1, "ok": true, "note": "x"}},
+      {"table": "cpu", "tags": {"host": "a", "region": "us"}, "time": 60000, "fields": {"usage": 2.0, "n": 2, "ok": false}},
+      {"table": "cpu", "tags": {"host": "a", "region": "us"}, "time": 120000, "fields": {"usage": 3.0, "n": 3, "ok": true}}
+    ]},
+    {"op": "write_lp", "precision": "ms", "text": "cpu,host=b,region=us usage=10.5,n=10i 0\ncpu,host=b,region=us usage=20.5,n=20i 60000\ncpu,host=b,region=us usage=30.5,n=30i 120000\n"}
+  ],
+  "cases": [
+    {
+      "name": "star selects time, tags, then fields",
+      "sql": "SELECT * FROM cpu WHERE host = 'a'",
+      "columns": [["time", "timestamp"], ["host", "str"], ["region", "str"], ["usage", "f64"], ["n", "i64"], ["ok", "bool"], ["note", "str"]],
+      "rows": [
+        [0, "a", "us", 1.0, 1, true, "x"],
+        [60000, "a", "us", 2.0, 2, false, null],
+        [120000, "a", "us", 3.0, 3, true, null]
+      ]
+    },
+    {
+      "name": "named parameters",
+      "sql": "SELECT time, usage FROM cpu WHERE host = $h AND time >= $t",
+      "params": {"h": "b", "t": 60000},
+      "columns": [["time", "timestamp"], ["usage", "f64"]],
+      "rows": [[60000, 20.5], [120000, 30.5]]
+    },
+    {
+      "name": "positional parameters",
+      "sql": "SELECT time, n FROM cpu WHERE host = $1 AND time < $2",
+      "params": ["a", 60000],
+      "columns": [["time", "timestamp"], ["n", "i64"]],
+      "rows": [[0, 1]]
+    },
+    {
+      "name": "a parameter is a value, never query text",
+      "sql": "SELECT time, n FROM cpu WHERE host = $1",
+      "params": ["a' OR host = 'b"],
+      "columns": [["time", "timestamp"], ["n", "i64"]],
+      "rows": []
+    },
+    {
+      "name": "aggregates grouped by a tag",
+      "sql": "SELECT host, avg(usage) AS a, count(n) AS c FROM cpu GROUP BY host",
+      "columns": [["host", "str"], ["a", "f64"], ["c", "i64"]],
+      "rows": [["a", 2.0, 3], ["b", 20.5, 3]]
+    },
+    {
+      "name": "time buckets",
+      "sql": "SELECT time_bucket(INTERVAL '2 minutes', time) AS t, max(usage) AS m FROM cpu WHERE host = 'a' AND time >= 0 AND time < 180000 GROUP BY t",
+      "columns": [["t", "timestamp"], ["m", "f64"]],
+      "rows": [[0, 2.0], [120000, 3.0]]
+    },
+    {
+      "name": "aggregate over the whole range has no time column",
+      "sql": "SELECT max(n) AS m FROM cpu",
+      "columns": [["m", "i64"]],
+      "rows": [[30]]
+    },
+    {
+      "name": "order by time descending is stable across series",
+      "sql": "SELECT time, host, usage FROM cpu ORDER BY time DESC LIMIT 2",
+      "columns": [["time", "timestamp"], ["host", "str"], ["usage", "f64"]],
+      "rows": [[120000, "a", 3.0], [120000, "b", 30.5]]
+    },
+    {
+      "name": "limit and offset after ordering",
+      "sql": "SELECT time, host, usage FROM cpu ORDER BY time LIMIT 1 OFFSET 1",
+      "columns": [["time", "timestamp"], ["host", "str"], ["usage", "f64"]],
+      "rows": [[0, "b", 10.5]]
+    },
+    {
+      "name": "tag IN and an exact time",
+      "sql": "SELECT time, usage FROM cpu WHERE host IN ('b', 'z') AND time = 0",
+      "columns": [["time", "timestamp"], ["usage", "f64"]],
+      "rows": [[0, 10.5]]
+    },
+    {
+      "name": "RFC 3339 time literal",
+      "sql": "SELECT time, usage FROM cpu WHERE host = 'a' AND time >= '1970-01-01T00:02:00Z'",
+      "columns": [["time", "timestamp"], ["usage", "f64"]],
+      "rows": [[120000, 3.0]]
+    },
+    {"name": "syntax error", "sql": "SELEC * FROM cpu", "error": "SqlError"},
+    {"name": "unknown column", "sql": "SELECT nope FROM cpu", "error": "SqlError"},
+    {"name": "unknown table", "sql": "SELECT * FROM missing", "error": "SqlError"},
+    {"name": "missing parameter", "sql": "SELECT * FROM cpu WHERE host = $1", "error": "SqlError"}
+  ]
+}

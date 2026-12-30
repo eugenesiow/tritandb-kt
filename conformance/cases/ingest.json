@@ -1,0 +1,39 @@
+{
+  "description": "Writes: type checks, atomic line protocol, unit conversion and integer extremes.",
+  "precision": "ms",
+  "setup": [
+    {"op": "create_table", "table": "m", "fields": {"v": "f64", "n": "i64"}},
+    {"op": "create_table", "table": "m", "fields": {"v": "f64"}, "error": "InvalidError"},
+    {"op": "add_fields", "table": "m", "fields": {"s": "str"}},
+    {"op": "append", "rows": [
+      {"table": "m", "tags": {"k": "x"}, "time": "1970-01-01T00:00:01.5Z", "fields": {"v": 0.5, "n": 9223372036854775807, "s": "max"}},
+      {"table": "m", "tags": {"k": "x"}, "time": 2000, "fields": {"n": -9223372036854775808, "s": "min"}}
+    ]},
+    {"op": "append", "rows": [{"table": "m", "tags": {"k": "x"}, "time": 3000, "fields": {"nope": 1.0}}], "error": "InvalidError"},
+    {"op": "append", "rows": [{"table": "m", "tags": {"k": "x"}, "time": 3000, "fields": {"v": "text"}}], "error": "InvalidError"},
+    {"op": "write_lp", "precision": "s", "text": "m,k=y v=1.5,n=7i 4\n"},
+    {"op": "write_lp", "precision": "ms", "text": "m,k=z v=1 5000\nm,k=z v=\"oops\" 6000\n", "error": "InvalidError"},
+    {"op": "write_lp", "precision": "ms", "text": "m,k=z n=1.5 5000\n", "error": "InvalidError"},
+    {"op": "write_lp", "precision": "ms", "text": "m,k=z n=9223372036854775808u 5000\n", "error": "InvalidError"},
+    {"op": "write_lp", "precision": "ms", "text": "not line protocol", "error": "InvalidError"},
+    {"op": "write_lp", "precision": "ms", "text": "fresh,k=q a=1i,b=true 7000\n"}
+  ],
+  "cases": [
+    {
+      "name": "extremes and RFC 3339 input survive; failed writes left nothing",
+      "sql": "SELECT time, k, v, n, s FROM m ORDER BY time",
+      "columns": [["time", "timestamp"], ["k", "str"], ["v", "f64"], ["n", "i64"], ["s", "str"]],
+      "rows": [
+        [1500, "x", 0.5, "9223372036854775807", "max"],
+        [2000, "x", null, "-9223372036854775808", "min"],
+        [4000, "y", 1.5, 7, null]
+      ]
+    },
+    {
+      "name": "line protocol creates tables",
+      "sql": "SELECT * FROM fresh",
+      "columns": [["time", "timestamp"], ["k", "str"], ["a", "i64"], ["b", "bool"]],
+      "rows": [[7000, "q", 1, true]]
+    }
+  ]
+}

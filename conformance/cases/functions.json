@@ -1,0 +1,63 @@
+{
+  "description": "Aggregates, fills and moving averages, through SQL and the builder.",
+  "precision": "s",
+  "setup": [
+    {"op": "write_lp", "precision": "s", "text": "g,k=a y=0 0\ng,k=a y=10 10\ng,k=a y=20 20\ng,k=a y=40 40\ng,k=a y=50 50\n"}
+  ],
+  "cases": [
+    {
+      "name": "fill linear (builder)",
+      "query": {"table": "g", "steps": [["time", 0, 60], ["bucket", "10s", ["avg", "y"]], ["fill", "linear"]]},
+      "columns": [["time", "timestamp"], ["k", "str"], ["avg(y)", "f64"]],
+      "rows": [[0, "a", 0.0], [10, "a", 10.0], [20, "a", 20.0], [30, "a", 30.0], [40, "a", 40.0], [50, "a", 50.0]]
+    },
+    {
+      "name": "fill linear (SQL)",
+      "sql": "SELECT time_bucket(INTERVAL '10 seconds', time) AS t, avg(y) AS a FROM g WHERE time >= 0 AND time < 60 GROUP BY t FILL(linear)",
+      "columns": [["t", "timestamp"], ["a", "f64"]],
+      "rows": [[0, 0.0], [10, 10.0], [20, 20.0], [30, 30.0], [40, 40.0], [50, 50.0]]
+    },
+    {
+      "name": "fill null",
+      "query": {"table": "g", "steps": [["time", 20, 50], ["bucket", "10s", ["max", "y"]], ["fill", "null"]]},
+      "columns": [["time", "timestamp"], ["k", "str"], ["max(y)", "f64"]],
+      "rows": [[20, "a", 20.0], [30, "a", null], [40, "a", 40.0]]
+    },
+    {
+      "name": "no fill skips empty buckets",
+      "query": {"table": "g", "steps": [["time", 20, 50], ["bucket", "10s", ["max", "y"]]]},
+      "columns": [["time", "timestamp"], ["k", "str"], ["max(y)", "f64"]],
+      "rows": [[20, "a", 20.0], [40, "a", 40.0]]
+    },
+    {
+      "name": "first and last per bucket",
+      "query": {"table": "g", "steps": [["time", 0, 60], ["bucket", "20s", ["first", "y"], ["last", "y"]]]},
+      "columns": [["time", "timestamp"], ["k", "str"], ["first(y)", "f64"], ["last(y)", "f64"]],
+      "rows": [[0, "a", 0.0, 10.0], [20, "a", 20.0, 20.0], [40, "a", 40.0, 50.0]]
+    },
+    {
+      "name": "sum, count, min and max in SQL",
+      "sql": "SELECT sum(y) AS s, count(y) AS c, min(y) AS lo, max(y) AS hi FROM g",
+      "columns": [["s", "f64"], ["c", "i64"], ["lo", "f64"], ["hi", "f64"]],
+      "rows": [[120.0, 5, 0.0, 50.0]]
+    },
+    {
+      "name": "time-weighted average",
+      "query": {"table": "g", "steps": [["time", 0, 60], ["aggregate", ["time_weighted_avg", "y"]]]},
+      "columns": [["k", "str"], ["time_weighted_avg(y)", "f64"]],
+      "rows": [["a", 18.0]]
+    },
+    {
+      "name": "M4: first, last, min, max and their times (integers in database units)",
+      "query": {"table": "g", "steps": [["time", 0, 60], ["bucket", "30s", ["m4", "y"]]]},
+      "columns": [["time", "timestamp"], ["k", "str"], ["first(y)", "f64"], ["last(y)", "f64"], ["min(y)", "f64"], ["max(y)", "f64"], ["time_first(y)", "i64"], ["time_last(y)", "i64"], ["time_min(y)", "i64"], ["time_max(y)", "i64"]],
+      "rows": [[0, "a", 0.0, 20.0, 0.0, 20.0, 0, 20, 0, 20], [30, "a", 40.0, 50.0, 40.0, 50.0, 40, 50, 40, 50]]
+    },
+    {
+      "name": "simple moving average: the time average over the preceding window",
+      "query": {"table": "g", "steps": [["sma", "y", "20s"]]},
+      "columns": [["time", "timestamp"], ["k", "str"], ["y", "f64"], ["sma(y)", "f64"]],
+      "rows": [[0, "a", 0.0, 0.0], [10, "a", 10.0, 0.0], [20, "a", 20.0, 5.0], [40, "a", 40.0, 20.0], [50, "a", 50.0, 30.0]]
+    }
+  ]
+}

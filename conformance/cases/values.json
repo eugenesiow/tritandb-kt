@@ -1,0 +1,66 @@
+{
+  "description": "Edge values: NaN, infinities, signed zero, empty and Unicode strings, tags that need escaping.",
+  "precision": "s",
+  "setup": [
+    {"op": "create_table", "table": "v", "fields": {"x": "f64", "s": "str"}},
+    {"op": "append", "rows": [
+      {"table": "v", "tags": {"k": "a b"}, "time": 0, "fields": {"x": {"f64": "NaN"}, "s": "naïve ☃"}},
+      {"table": "v", "tags": {"k": "a b"}, "time": 1, "fields": {"x": {"f64": "Infinity"}}},
+      {"table": "v", "tags": {"k": "a b"}, "time": 2, "fields": {"x": {"f64": "-Infinity"}}},
+      {"table": "v", "tags": {"k": "a b"}, "time": 3, "fields": {"x": -0.0}},
+      {"table": "v", "tags": {"k": "a b"}, "time": 4, "fields": {"x": 0.0, "s": ""}}
+    ]},
+    {"op": "write_lp", "precision": "s", "text": "v,k=c\\,d x=1,s=\"say \\\"hi\\\" \\\\o/\" 0\nv,k=é\\=ü x=2 0\n"}
+  ],
+  "cases": [
+    {
+      "name": "NaN, infinities and signed zero round-trip",
+      "sql": "SELECT time, x, s FROM v WHERE k = 'a b'",
+      "columns": [["time", "timestamp"], ["x", "f64"], ["s", "str"]],
+      "rows": [
+        [0, "NaN", "naïve ☃"],
+        [1, "Infinity", null],
+        [2, "-Infinity", null],
+        [3, -0.0, null],
+        [4, 0.0, ""]
+      ]
+    },
+    {
+      "name": "aggregates: count includes NaN, min and max ignore it, first and last keep it",
+      "sql": "SELECT count(x) AS c, min(x) AS lo, max(x) AS hi, first(x) AS f, last(x) AS l FROM v WHERE k = 'a b'",
+      "columns": [["c", "i64"], ["lo", "f64"], ["hi", "f64"], ["f", "f64"], ["l", "f64"]],
+      "rows": [[5, "-Infinity", "Infinity", "NaN", 0.0]]
+    },
+    {
+      "name": "escaped line protocol tags and strings",
+      "sql": "SELECT time, k, x, s FROM v WHERE k = 'c,d'",
+      "columns": [["time", "timestamp"], ["k", "str"], ["x", "f64"], ["s", "str"]],
+      "rows": [[0, "c,d", 1.0, "say \"hi\" \\o/"]]
+    },
+    {
+      "name": "a Unicode tag value as a parameter",
+      "sql": "SELECT time, x FROM v WHERE k = $1",
+      "params": ["é=ü"],
+      "columns": [["time", "timestamp"], ["x", "f64"]],
+      "rows": [[0, 2.0]]
+    },
+    {
+      "name": "a quote in a SQL string literal",
+      "sql": "SELECT time, x FROM v WHERE k = 'it''s' ",
+      "columns": [["time", "timestamp"], ["x", "f64"]],
+      "rows": []
+    },
+    {
+      "name": "builder tag filter with a space",
+      "query": {"table": "v", "steps": [["where", {"k": "a b"}], ["time", 3, 5], ["fields", "x"]]},
+      "columns": [["time", "timestamp"], ["k", "str"], ["x", "f64"]],
+      "rows": [[3, "a b", -0.0], [4, "a b", 0.0]]
+    },
+    {
+      "name": "field filter with a float parameter",
+      "query": {"table": "v", "steps": [["filter", "x", ">=", {"f64": 1.5}], ["fields", "x"]]},
+      "columns": [["time", "timestamp"], ["k", "str"], ["x", "f64"]],
+      "rows": [[1, "a b", "Infinity"], [0, "é=ü", 2.0]]
+    }
+  ]
+}

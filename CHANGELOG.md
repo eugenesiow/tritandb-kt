@@ -3,6 +3,15 @@
 All crates in the workspace share one version. Versions before 1.0 may break the API in any minor
 release; breaking changes are listed under each release.
 
+## Unreleased
+
+- **Conformance suite** (`conformance/`): cases in JSON that the Rust library and the Python
+  binding must answer identically (SQL, the query builder, `latest`, writes and their errors,
+  edge values). The Node binding will run the same cases.
+- `tritan-sql` gains what the bindings shared by copying: `table_info`, `query_plan` (the
+  output layout of a builder query) and the `ingest` module (`write_lp`, `ensure_schema`,
+  `positions`, `convert_ts`, `type_name`). Additive; no behaviour changes.
+
 ## 0.2.1 (2026-12-30)
 
 ### New: the Python package

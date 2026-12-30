@@ -1,0 +1,32 @@
+{
+  "description": "A nanosecond database: full-precision times in and out.",
+  "precision": "ns",
+  "setup": [
+    {"op": "create_table", "table": "t", "fields": {"v": "i64"}},
+    {"op": "append", "rows": [
+      {"table": "t", "time": "2026-01-01T00:00:00.000000001Z", "fields": {"v": 1}},
+      {"table": "t", "time": 1767225600000000002, "fields": {"v": 2}}
+    ]},
+    {"op": "write_lp", "text": "t v=3i 1767225600000000003\n"},
+    {"op": "write_lp", "precision": "us", "text": "t v=4i 1767225600000001\n"}
+  ],
+  "cases": [
+    {
+      "name": "times keep nanoseconds",
+      "sql": "SELECT time, v FROM t",
+      "columns": [["time", "timestamp"], ["v", "i64"]],
+      "rows": [
+        ["1767225600000000001", 1],
+        ["1767225600000000002", 2],
+        ["1767225600000000003", 3],
+        ["1767225600000001000", 4]
+      ]
+    },
+    {
+      "name": "a series without tags has no tag columns",
+      "query": {"table": "t", "steps": [["time", "2026-01-01T00:00:00.000000002Z", "2026-01-01T00:00:00.000000004Z"]]},
+      "columns": [["time", "timestamp"], ["v", "i64"]],
+      "rows": [["1767225600000000002", 2], ["1767225600000000003", 3]]
+    }
+  ]
+}

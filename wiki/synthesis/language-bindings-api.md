@@ -258,9 +258,26 @@ Most of these need a **SQLAlchemy dialect** too, which is a separate piece of wo
 - `python.yml` builds and tests every wheel through `python-wheels.yml`, then uploads to TestPyPI and then PyPI. Each upload uses trusted publishing, with signed provenance, behind an environment approval.
 - Checked after the release: `pip install tritandb` in a fresh environment passes the test suite, with and without the pandas and Polars extras.
 
+**Conformance suite (2026-12-30), §8 made concrete:** `conformance/cases/*.json`, format in `conformance/README.md`.
+- 50 cases in 6 files:
+  - SQL with named and positional parameters, including an injection attempt;
+  - every builder step, and `latest`;
+  - writes: type conflicts, atomic line protocol, unit conversion, i64 extremes;
+  - edge values: NaN, ±∞, −0.0, Unicode, escaped tags;
+  - fills, time-weighted average, M4 and SMA, with expected values worked by hand from the engine's documented semantics;
+  - a nanosecond database.
+- Runners: Rust (`crates/tritan-server/tests/conformance.rs`, in `cargo test`) and Python (`tests/test_conformance.py`, through pyarrow, so Arrow types are checked too). Both pass; a broken expectation fails both (checked by mutating a copy).
+- JSON, not YAML: the server's JSON reader serves the Rust runner, so no dependency was added.
+- To keep the bindings from drifting, the logic they shared by copying moved into `tritan-sql`:
+  - `table_info`;
+  - `query_plan`, the builder's output layout;
+  - `ingest::write_lp`, `ensure_schema` and related helpers.
+
+  Python, Node and the Rust runner now call one copy.
+- `latest` returns each field's last value per series (`last(field)` columns, no time column), as `Query::latest` defines it. The cases pin that down.
+
 **Still open for the M5b gate (Python):**
 - Wheels are built and tested in CI (`python-wheels.yml`): abi3 for manylinux_2_28 and musllinux_1_2 on x86_64 and aarch64, macOS arm64 and x86_64, `cp314t` for Linux x86_64 and aarch64 and macOS arm64, and an sdist that builds outside the repository. Each wheel runs the test suite after it is installed.
-- The shared conformance suite (§8).
 - Leak tests.
 - Free-threaded 3.14t: the wheels build and pass the tests, and a test checks that importing `tritan` leaves the GIL off. Still to do: a stress test of one `Db` used from many threads without the GIL.
 

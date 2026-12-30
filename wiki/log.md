@@ -167,3 +167,7 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 ## [2026-12-30] release | tritandb 0.2.1 on PyPI, crates 0.2.1
 - First Python release. The tag `v0.2.1` published the 7 crates (`release.yml`), and `tritandb` to TestPyPI and then PyPI (`python.yml`), each behind an approval. A TestPyPI dry run of 0.2.0 came first.
 - GitHub kept cancelling macOS arm64 jobs for lack of runners; rerunning only the cancelled jobs got each run through. CI now asks for fewer macOS jobs: superseded runs are cancelled, wheels are not built on working-branch pushes, and macOS tests one Python. [[language-bindings-api]] §11.
+
+## [2026-12-30] build | Conformance suite (M5b)
+- `conformance/`: 50 JSON cases, with runners in Rust (`cargo test`) and Python. Both pass. Node will add a third runner. [[language-bindings-api]] §11.
+- `tritan-sql` took over `table_info`, the builder's output layout and the line-protocol write path from the binding and the server, so there is one copy.

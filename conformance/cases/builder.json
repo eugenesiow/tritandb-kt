@@ -1,0 +1,91 @@
+{
+  "description": "The query builder: the same method calls in every binding.",
+  "precision": "ms",
+  "setup": [
+    {"op": "create_table", "table": "weather", "fields": {"temp": "f64", "wind": "f64"}},
+    {"op": "append", "rows": [
+      {"table": "weather", "tags": {"station": "A"}, "time": 0, "fields": {"temp": 1.0, "wind": 4.0}},
+      {"table": "weather", "tags": {"station": "A"}, "time": 30000, "fields": {"temp": 3.0, "wind": 2.0}},
+      {"table": "weather", "tags": {"station": "A"}, "time": 180000, "fields": {"temp": 7.0, "wind": 1.0}},
+      {"table": "weather", "tags": {"station": "B"}, "time": 0, "fields": {"temp": 10.0}},
+      {"table": "weather", "tags": {"station": "B"}, "time": 60000, "fields": {"temp": 20.0, "wind": 6.0}}
+    ]}
+  ],
+  "cases": [
+    {
+      "name": "raw query of one series",
+      "query": {"table": "weather", "steps": [["where", {"station": "A"}], ["fields", "temp"]]},
+      "columns": [["time", "timestamp"], ["station", "str"], ["temp", "f64"]],
+      "rows": [[0, "A", 1.0], [30000, "A", 3.0], [180000, "A", 7.0]]
+    },
+    {
+      "name": "raw query keeps nulls",
+      "query": {"table": "weather", "steps": [["where", {"station": "B"}]]},
+      "columns": [["time", "timestamp"], ["station", "str"], ["temp", "f64"], ["wind", "f64"]],
+      "rows": [[0, "B", 10.0, null], [60000, "B", 20.0, 6.0]]
+    },
+    {
+      "name": "half-open time range",
+      "query": {"table": "weather", "steps": [["where", {"station": "A"}], ["time", 30000, 180000], ["fields", "temp"]]},
+      "columns": [["time", "timestamp"], ["station", "str"], ["temp", "f64"]],
+      "rows": [[30000, "A", 3.0]]
+    },
+    {
+      "name": "buckets per series",
+      "query": {"table": "weather", "steps": [["time", 0, 120000], ["bucket", "1m", ["avg", "temp"], ["count", "wind"]]]},
+      "columns": [["time", "timestamp"], ["station", "str"], ["avg(temp)", "f64"], ["count(wind)", "i64"]],
+      "rows": [[0, "A", 2.0, 2], [0, "B", 10.0, 0], [60000, "B", 20.0, 1]]
+    },
+    {
+      "name": "fill previous",
+      "query": {"table": "weather", "steps": [["where", {"station": "A"}], ["time", 0, 240000], ["bucket", "1m", ["max", "temp"]], ["fill", "previous"]]},
+      "columns": [["time", "timestamp"], ["station", "str"], ["max(temp)", "f64"]],
+      "rows": [[0, "A", 3.0], [60000, "A", 3.0], [120000, "A", 3.0], [180000, "A", 7.0]]
+    },
+    {
+      "name": "one group over all series",
+      "query": {"table": "weather", "steps": [["aggregate", ["max", "temp"], ["min", "temp"]], ["group_by"]]},
+      "columns": [["max(temp)", "f64"], ["min(temp)", "f64"]],
+      "rows": [[20.0, 1.0]]
+    },
+    {
+      "name": "grouped by a tag",
+      "query": {"table": "weather", "steps": [["aggregate", ["sum", "temp"]], ["group_by", "station"]]},
+      "columns": [["station", "str"], ["sum(temp)", "f64"]],
+      "rows": [["A", 11.0], ["B", 30.0]]
+    },
+    {
+      "name": "tag IN and NOT",
+      "query": {"table": "weather", "steps": [["where", {"station": ["A", "B"]}], ["where_not", {"station": "A"}], ["fields", "temp"]]},
+      "columns": [["time", "timestamp"], ["station", "str"], ["temp", "f64"]],
+      "rows": [[0, "B", 10.0], [60000, "B", 20.0]]
+    },
+    {
+      "name": "field filter",
+      "query": {"table": "weather", "steps": [["filter", "temp", ">", 5.0], ["fields", "temp"]]},
+      "columns": [["time", "timestamp"], ["station", "str"], ["temp", "f64"]],
+      "rows": [[180000, "A", 7.0], [0, "B", 10.0], [60000, "B", 20.0]]
+    },
+    {
+      "name": "RFC 3339 times",
+      "query": {"table": "weather", "steps": [["where", {"station": "A"}], ["time", "1970-01-01T00:00:30Z", null], ["fields", "temp"]]},
+      "columns": [["time", "timestamp"], ["station", "str"], ["temp", "f64"]],
+      "rows": [[30000, "A", 3.0], [180000, "A", 7.0]]
+    },
+    {
+      "name": "latest: each field's last value per series",
+      "latest": {"table": "weather"},
+      "columns": [["station", "str"], ["last(temp)", "f64"], ["last(wind)", "f64"]],
+      "rows": [["A", 7.0, 1.0], ["B", 20.0, 6.0]]
+    },
+    {
+      "name": "latest of chosen fields",
+      "latest": {"table": "weather", "fields": ["wind"]},
+      "columns": [["station", "str"], ["last(wind)", "f64"]],
+      "rows": [["A", 1.0], ["B", 6.0]]
+    },
+    {"name": "unknown fill", "query": {"table": "weather", "steps": [["bucket", "1m", ["avg", "temp"]], ["fill", "bogus"]]}, "error": "InvalidError"},
+    {"name": "unknown operator", "query": {"table": "weather", "steps": [["filter", "temp", "~", 1.0]]}, "error": "InvalidError"},
+    {"name": "unknown table", "query": {"table": "nope", "steps": []}, "error": "InvalidError"}
+  ]
+}
