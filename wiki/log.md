@@ -131,3 +131,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2026-12-30] build | Compaction scheduling
 - Owner approved "the library decides, the server schedules". Compaction now runs in three phases (plan, lock-free build, commit), with `Auto` and `Manual` modes in the library and a background compactor, admin endpoint and metrics in the server. It also fixes a case where k-hour alignment made some days recompact at every checkpoint. TSBS load with the compactor: 7.10M values/s, no 429s, 485 MB peak RSS, 56 MB on disk. Backfills recompact a day as it fills (3× segment writes); a per-day quiet period is the proposed fix. [[rebuild-plan]] is updated.
+
+## [2026-12-30] build | Compaction size ratio and quiet period
+- Backfills no longer recompact a day at every checkpoint. A size ratio counted in rows (each rewrite at least doubles what it rewrites) and a per-day quiet period (default 60 s, explicit requests and `close()` skip it) live in the library; the server's compactor wakes when a day turns quiet. TSBS backfill: segment writes 485 → 175 MB (112 MB without compaction), one compaction. A 16-round backfill compacts on rounds 1, 2, 4, 8 and 16. [[rebuild-plan]] is updated.
