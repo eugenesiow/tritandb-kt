@@ -125,6 +125,34 @@ fn raw_selects_limit_and_order() {
 }
 
 #[test]
+fn field_filters() {
+    let ts = TestServer::new();
+    load(&ts);
+    // TSBS high-cpu: rows above a threshold (usage = minute + host index: minutes 8..9 on
+    // host a, 7..9 on b, 6..9 on c).
+    let (s, body) = q(
+        &ts,
+        &format!("SELECT usage FROM cpu WHERE usage > 7.5 AND {RANGE}"),
+        "&epoch=s",
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(!body.contains(r#""tags""#), "{body}");
+    assert_eq!(body.matches("],[").count() + 1, 2 + 3 + 4, "{body}");
+    // An aggregate over filtered rows: count of usage >= 9 per host (1, 2, 3).
+    let (s, body) = q(
+        &ts,
+        &format!(
+            "SELECT count(usage) FROM cpu WHERE usage >= 9 AND n != 0 AND {RANGE} GROUP BY hostname"
+        ),
+        "",
+    );
+    assert_eq!(s, 200, "{body}");
+    for (h, n) in [("a", 1), ("b", 2), ("c", 3)] {
+        assert!(body.contains(&format!(r#""tags":{{"hostname":"{h}"}},"columns":["time","count"],"values":[["2026-01-01T00:00:00Z",{n}]]"#)), "{body}");
+    }
+}
+
+#[test]
 fn show_statements_and_errors() {
     let ts = TestServer::new();
     load(&ts);

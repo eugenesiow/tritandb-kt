@@ -9,7 +9,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 use tritan_query::{
-    Agg, AggKind, Fill, GroupBy, Query, RecordBatch, Select, TagFilter, execute, schema,
+    Agg, AggKind, CmpOp, FieldFilter, Fill, GroupBy, Query, RecordBatch, Select, TagFilter,
+    execute, schema,
 };
 use tritan_sim::{Rng, SimClock, SimIo};
 use tritan_storage::{Batch, ColumnType, Db, Options, Row, SyncMode, Value};
@@ -140,6 +141,31 @@ fn random_query(rng: &mut Rng, stamps: &[i64]) -> Query {
         let fb = a + rng.below(3 * 3_600_000) as i64;
         let b = pick(rng, fb).max(a);
         q = q.time(a..=b);
+    }
+    // Field filters: sometimes one or two, against every field type.
+    if rng.chance(0.3) {
+        let ops = [
+            CmpOp::Eq,
+            CmpOp::Ne,
+            CmpOp::Lt,
+            CmpOp::Le,
+            CmpOp::Gt,
+            CmpOp::Ge,
+        ];
+        for _ in 0..1 + rng.below(2) {
+            let op = ops[rng.below(6) as usize];
+            q = match rng.below(5) {
+                0 => q.filter_field("f", op, Value::F64((rng.below(200) as f64 - 100.0) / 4.0)),
+                1 => q.filter_field("f", op, Value::I64(rng.below(50) as i64 - 25)),
+                2 => q.filter_field("i", op, Value::I64(rng.below(1000) as i64 - 500)),
+                3 => q.filter_field("s", op, Value::Str(format!("x{}", rng.below(3)))),
+                _ => q.filter_field(
+                    "b",
+                    [CmpOp::Eq, CmpOp::Ne][rng.below(2) as usize],
+                    Value::Bool(rng.chance(0.5)),
+                ),
+            };
+        }
     }
     if rng.chance(0.3) {
         let fields: Vec<&str> = FIELDS
@@ -412,11 +438,35 @@ fn is_approx(a: &Agg) -> Vec<bool> {
     }
 }
 
+/// A field filter, naively: floats compare as f64 (exact for this data), null fails.
+fn keeps(f: &FieldFilter, row: &Row) -> bool {
+    let v = row.values.get(field(&f.field).0).cloned().flatten();
+    let ord = match (v, &f.value) {
+        (None, _) => return false,
+        (Some(Value::Str(a)), Value::Str(b)) => a.as_str().partial_cmp(b.as_str()),
+        (Some(Value::Bool(a)), Value::Bool(b)) => a.partial_cmp(b),
+        (Some(a), b) => numeric(&a).unwrap().partial_cmp(&numeric(b).unwrap()),
+    };
+    match (ord, f.op) {
+        (None, op) => op == CmpOp::Ne,
+        (Some(o), CmpOp::Eq) => o.is_eq(),
+        (Some(o), CmpOp::Ne) => o.is_ne(),
+        (Some(o), CmpOp::Lt) => o.is_lt(),
+        (Some(o), CmpOp::Le) => o.is_le(),
+        (Some(o), CmpOp::Gt) => o.is_gt(),
+        (Some(o), CmpOp::Ge) => o.is_ge(),
+    }
+}
+
 fn oracle(db: &SimDb, q: &Query) -> Vec<Expected> {
     let ids = db.find_series("m", &q.filters).unwrap();
     let rows: Vec<(u64, Vec<Row>)> = ids
         .iter()
-        .map(|&s| (s, db.scan(s, q.t0, q.t1).unwrap()))
+        .map(|&s| {
+            let mut r = db.scan(s, q.t0, q.t1).unwrap();
+            r.retain(|row| q.field_filters.iter().all(|f| keeps(f, row)));
+            (s, r)
+        })
         .filter(|(_, r)| !r.is_empty())
         .collect();
     let tags = |s: u64| db.series_def(s).unwrap().tags.clone();

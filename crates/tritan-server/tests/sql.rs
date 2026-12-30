@@ -223,7 +223,10 @@ fn request_shapes_and_errors() {
     let mut c = ts.client();
     for (sql, needle) in [
         ("SELECT * FROM nope", "no table"),
-        ("SELECT usage FROM cpu WHERE usage > 1", "only time and tag"),
+        (
+            "SELECT usage FROM cpu WHERE usage > 1 OR usage < 0",
+            "OR is supported",
+        ),
         ("SELEKT 1", "expected"),
         ("SELECT sum(note) FROM cpu", "sum of the Str field"),
     ] {

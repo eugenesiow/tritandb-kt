@@ -29,7 +29,8 @@
 //! I/O error poisons the database, which must then be reopened (its log is replayed).
 
 pub use tritan_query::{
-    Agg, AggKind, Array, Fill, GroupBy, Query, RecordBatch, Rows, Select, TagFilter, Window, schema,
+    Agg, AggKind, Array, CmpOp, FieldFilter, Fill, GroupBy, Query, RecordBatch, Rows, Select,
+    TagFilter, Window, schema,
 };
 pub use tritan_storage::{
     ColumnType, DbStats, Error, FieldDef, Options, Precision, Result, Row, SeriesId, SyncMode,

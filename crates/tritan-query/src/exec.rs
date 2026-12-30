@@ -3,8 +3,8 @@
 use crate::batch::{Array, RecordBatch, Rows};
 use crate::window;
 use crate::{
-    Agg, AggKind, ColumnType, Error, Fill, GroupBy, Query, Result, Select, SeriesId, Value, Values,
-    Window,
+    Agg, AggKind, CmpOp, ColumnType, Error, Fill, GroupBy, Query, Result, Select, SeriesId, Value,
+    Values, Window,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -37,17 +37,25 @@ pub fn execute_with<I: Io, C: Clock>(
         .ok_or_else(|| invalid(format!("no table {:?}", q.table)))?
         .clone();
     let series = db.find_series(&q.table, &q.filters)?;
+    let preds = predicates(&table, q)?;
     let batches = match &q.select {
-        Select::Raw { fields, windows } => {
-            raw(db, &table, &series, q, fields.as_deref(), windows, cancel)?
-        }
+        Select::Raw { fields, windows } => raw(
+            db,
+            &table,
+            &series,
+            q,
+            fields.as_deref(),
+            windows,
+            &preds,
+            cancel,
+        )?,
         Select::Aggregate {
             bucket,
             aggs,
             group_by,
             fill,
         } => aggregate(
-            db, &table, &series, q, *bucket, aggs, group_by, *fill, cancel,
+            db, &table, &series, q, *bucket, aggs, group_by, *fill, &preds, cancel,
         )?,
     };
     Ok(Rows::new(batches))
@@ -93,6 +101,88 @@ pub fn schema(table: &TableDef, select: &Select) -> Result<Vec<(String, ColumnTy
             Ok(out)
         }
     }
+}
+
+/// A resolved field filter: field id, operator, constant.
+struct Pred {
+    field: usize,
+    op: CmpOp,
+    value: Value,
+}
+
+/// The query's field filters, checked against the table.
+fn predicates(table: &TableDef, q: &Query) -> Result<Vec<Pred>> {
+    q.field_filters
+        .iter()
+        .map(|f| {
+            let (field, ty) = resolve(table, &f.field)?;
+            let ok = match (ty, &f.value) {
+                (ColumnType::F64 | ColumnType::I64, Value::F64(_) | Value::I64(_)) => true,
+                (ColumnType::Str, Value::Str(_)) => true,
+                (ColumnType::Bool, Value::Bool(_)) => matches!(f.op, CmpOp::Eq | CmpOp::Ne),
+                _ => false,
+            };
+            if !ok {
+                return Err(invalid(format!(
+                    "cannot compare the {ty:?} field {:?} with {:?} by {:?}",
+                    f.field, f.value, f.op
+                )));
+            }
+            Ok(Pred {
+                field,
+                op: f.op,
+                value: f.value.clone(),
+            })
+        })
+        .collect()
+}
+
+/// True if `v` passes `p` (null never does).
+fn passes(p: &Pred, v: Option<&Value>) -> bool {
+    use std::cmp::Ordering;
+    let ord = match (v, &p.value) {
+        (None, _) => return false,
+        (Some(Value::I64(a)), Value::I64(b)) => Some(a.cmp(b)),
+        (Some(Value::I64(a)), Value::F64(b)) => cmp_int_float(*a, *b),
+        (Some(Value::F64(a)), Value::I64(b)) => cmp_int_float(*b, *a).map(Ordering::reverse),
+        (Some(Value::F64(a)), Value::F64(b)) => a.partial_cmp(b),
+        (Some(Value::Str(a)), Value::Str(b)) => Some(a.as_bytes().cmp(b.as_bytes())),
+        (Some(Value::Bool(a)), Value::Bool(b)) => Some(a.cmp(b)),
+        _ => None,
+    };
+    match ord {
+        None => p.op == CmpOp::Ne, // NaN: unordered
+        Some(o) => match p.op {
+            CmpOp::Eq => o == Ordering::Equal,
+            CmpOp::Ne => o != Ordering::Equal,
+            CmpOp::Lt => o == Ordering::Less,
+            CmpOp::Le => o != Ordering::Greater,
+            CmpOp::Gt => o == Ordering::Greater,
+            CmpOp::Ge => o != Ordering::Less,
+        },
+    }
+}
+
+/// Compares an integer with a float exactly (`None` for NaN).
+fn cmp_int_float(a: i64, b: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if b.is_nan() {
+        return None;
+    }
+    // Every i64 lies in [-2^63, 2^63); compare whole parts as i128, then the fraction.
+    if b >= 9_223_372_036_854_775_808.0 {
+        return Some(Ordering::Less);
+    }
+    if b < -9_223_372_036_854_775_808.0 {
+        return Some(Ordering::Greater);
+    }
+    let whole = b.floor();
+    #[allow(clippy::cast_possible_truncation)]
+    let w = whole as i128; // exact: |whole| <= 2^63
+    Some(match i128::from(a).cmp(&w) {
+        Ordering::Equal if b > whole => Ordering::Less,
+        o => o,
+    })
 }
 
 fn cancelled() -> Error {
@@ -164,6 +254,7 @@ fn standalone(
 // ---------------------------------------------------------------------------------------------
 // Raw queries
 
+#[allow(clippy::too_many_arguments)]
 fn raw<I: Io, C: Clock>(
     db: &Db<I, C>,
     table: &TableDef,
@@ -171,6 +262,7 @@ fn raw<I: Io, C: Clock>(
     q: &Query,
     fields: Option<&[String]>,
     windows: &[Window],
+    preds: &[Pred],
     cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<RecordBatch>> {
     let projected: Vec<(usize, ColumnType)> = match fields {
@@ -209,6 +301,17 @@ fn raw<I: Io, C: Clock>(
         let label = if is_ema { "ema" } else { "sma" };
         wins.push((format!("{label}({name})"), col, units(db, d)?, is_ema));
     }
+    // Filter inputs: each predicate's column in `needed`.
+    let pred_cols: Vec<usize> = preds
+        .iter()
+        .map(|p| match needed.iter().position(|&(f, _)| f == p.field) {
+            Some(c) => c,
+            None => {
+                needed.push((p.field, table.fields[p.field].column_type));
+                needed.len() - 1
+            }
+        })
+        .collect();
     let mut out = Vec::new();
     if q.t0 > q.t1 {
         return Ok(out);
@@ -217,7 +320,22 @@ fn raw<I: Io, C: Clock>(
         if cancel() {
             return Err(cancelled());
         }
-        let (ts, mut arrays) = raw_series(db, s, &needed, q.t0, q.t1)?;
+        let (mut ts, mut arrays) = raw_series(db, s, &needed, q.t0, q.t1)?;
+        if !preds.is_empty() {
+            let keep: Vec<bool> = (0..ts.len())
+                .map(|r| {
+                    preds
+                        .iter()
+                        .zip(&pred_cols)
+                        .all(|(p, &c)| passes(p, arrays[c].get(r).as_ref()))
+                })
+                .collect();
+            let mut k = keep.iter();
+            ts.retain(|_| k.next().copied().unwrap_or(false));
+            for a in &mut arrays {
+                *a = a.select(&keep);
+            }
+        }
         if ts.is_empty() {
             continue;
         }
@@ -226,7 +344,7 @@ fn raw<I: Io, C: Clock>(
             .map(|&(f, _)| table.fields[f].name.clone())
             .collect();
         let mut columns: Vec<Array> = arrays.drain(..projected.len()).collect();
-        let inputs = arrays; // the extra window inputs follow the projection
+        let inputs = arrays; // the extra window (and filter) inputs follow the projection
         for (name, col, len, is_ema) in &wins {
             let src = if *col < projected.len() {
                 &columns[*col]
@@ -362,6 +480,7 @@ fn aggregate<I: Io, C: Clock>(
     aggs: &[Agg],
     group_by: &GroupBy,
     fill: Fill,
+    preds: &[Pred],
     cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<RecordBatch>> {
     let width = bucket.map(|d| units(db, d)).transpose()?;
@@ -417,7 +536,7 @@ fn aggregate<I: Io, C: Clock>(
         if cancel() {
             return Err(cancelled());
         }
-        let buckets = series_buckets(db, s, &needed, q.t0, q.t1, width)?;
+        let buckets = series_buckets(db, s, &needed, q.t0, q.t1, width, preds)?;
         if buckets.is_empty() {
             continue;
         }
@@ -477,13 +596,22 @@ fn series_buckets<I: Io, C: Clock>(
     t0: i64,
     t1: i64,
     width: Option<i64>,
+    preds: &[Pred],
 ) -> Result<Buckets> {
     let bucket = |ts: i64| bucket_of(ts, width, t0);
     let src = db.sources(s, t0, t1)?;
-    let alone = standalone(&src, t0, t1, |a, b| bucket(a) == bucket(b));
+    // Field filters need every row: no block is summarised as a whole.
+    let filtered = !preds.is_empty();
+    let alone = match filtered {
+        true => vec![false; src.blocks.len()],
+        false => standalone(&src, t0, t1, |a, b| bucket(a) == bucket(b)),
+    };
     // Blocks that overlap no other data but span buckets or the range's edge: decoded once and
     // summarised per bucket, column by column.
-    let isolated = standalone(&src, i64::MIN, i64::MAX, |_, _| true);
+    let isolated = match filtered {
+        true => vec![false; src.blocks.len()],
+        false => standalone(&src, i64::MIN, i64::MAX, |_, _| true),
+    };
     // (start, bucket, summaries)
     let mut pieces: Vec<(i64, i64, Vec<Summary>)> = Vec::new();
     let mut rest: Vec<IndexEntry> = Vec::new();
@@ -513,7 +641,14 @@ fn series_buckets<I: Io, C: Clock>(
         }
     }
     boundaries.sort_unstable();
-    let rows = db.merge_rows(s, &rest, src.head, t0, t1)?;
+    let mut rows = db.merge_rows(s, &rest, src.head, t0, t1)?;
+    if filtered {
+        rows.retain(|r| {
+            preds
+                .iter()
+                .all(|p| passes(p, r.values.get(p.field).and_then(Option::as_ref)))
+        });
+    }
     // Cut the merged rows into runs within one bucket that no standalone block interrupts.
     let (mut start, mut cb) = (0, 0);
     for i in 0..=rows.len() {
@@ -866,4 +1001,65 @@ fn fill_gaps(arr: Array, starts: &[i64], present: &[bool], fill: Fill) -> Array 
         Fill::None | Fill::Null => unreachable!(),
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
+    #[test]
+    fn integers_compare_with_floats_exactly() {
+        let big = 1_i64 << 53;
+        // 2^53 + 1 is not a float: it is above 2^53 and below 2^53 + 2.
+        assert_eq!(cmp_int_float(big + 1, big as f64), Some(Greater));
+        assert_eq!(cmp_int_float(big + 1, (big + 2) as f64), Some(Less));
+        assert_eq!(cmp_int_float(big, big as f64), Some(Equal));
+        assert_eq!(cmp_int_float(3, 3.5), Some(Less));
+        assert_eq!(cmp_int_float(4, 3.5), Some(Greater));
+        assert_eq!(cmp_int_float(-3, -3.5), Some(Greater));
+        assert_eq!(cmp_int_float(-4, -3.5), Some(Less));
+        assert_eq!(
+            cmp_int_float(i64::MAX, 9_223_372_036_854_775_808.0),
+            Some(Less)
+        );
+        assert_eq!(
+            cmp_int_float(i64::MIN, -9_223_372_036_854_775_808.0),
+            Some(Equal)
+        );
+        assert_eq!(cmp_int_float(i64::MIN, -1e19), Some(Greater));
+        assert_eq!(cmp_int_float(0, f64::INFINITY), Some(Less));
+        assert_eq!(cmp_int_float(0, f64::NEG_INFINITY), Some(Greater));
+        assert_eq!(cmp_int_float(0, f64::NAN), None);
+    }
+
+    #[test]
+    fn null_and_nan_fail() {
+        let p = |op, value| Pred {
+            field: 0,
+            op,
+            value,
+        };
+        assert!(!passes(&p(CmpOp::Ne, Value::F64(1.0)), None));
+        assert!(passes(
+            &p(CmpOp::Ne, Value::F64(1.0)),
+            Some(&Value::F64(f64::NAN))
+        ));
+        assert!(!passes(
+            &p(CmpOp::Ge, Value::F64(1.0)),
+            Some(&Value::F64(f64::NAN))
+        ));
+        assert!(passes(
+            &p(CmpOp::Gt, Value::F64(90.0)),
+            Some(&Value::I64(91))
+        ));
+        assert!(!passes(
+            &p(CmpOp::Gt, Value::I64(91)),
+            Some(&Value::F64(91.0))
+        ));
+        assert!(passes(
+            &p(CmpOp::Lt, Value::Str("b".into())),
+            Some(&Value::Str("a".into()))
+        ));
+    }
 }

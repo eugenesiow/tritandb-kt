@@ -22,6 +22,10 @@
 //!   it does not extrapolate to the bucket edges.
 //! - An empty result (no value) is null. Integer sums that overflow `i64` are an error.
 //!
+//! [`FieldFilter`]s keep only the rows whose field values pass every comparison (a null never
+//! does). They are applied after last-write-wins merging and before aggregation or moving
+//! averages, so an aggregate with field filters decodes its rows instead of using summaries.
+//!
 //! Results are [`RecordBatch`]es: one per group, timestamps plus dense typed columns with
 //! validity, which map one to one onto Arrow arrays.
 
@@ -35,6 +39,48 @@ pub use tritan_storage::{ColumnType, Error, Result, SeriesId, TagFilter, Value, 
 
 use std::ops::{Bound, RangeBounds};
 use std::time::Duration;
+
+/// A comparison operator of a [`FieldFilter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    /// `=`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+}
+
+/// Keeps rows whose `field` compares to `value` by `op`. Numbers compare numerically across
+/// float and integer (NaN fails every comparison but `!=`), strings by bytes, booleans only by
+/// `=` and `!=`. A null field never passes.
+#[derive(Debug, Clone)]
+pub struct FieldFilter {
+    /// Field name.
+    pub field: String,
+    /// Operator.
+    pub op: CmpOp,
+    /// The constant compared against.
+    pub value: Value,
+}
+
+impl PartialEq for FieldFilter {
+    fn eq(&self, o: &FieldFilter) -> bool {
+        let same = match (&self.value, &o.value) {
+            (Value::F64(a), Value::F64(b)) => a.to_bits() == b.to_bits(),
+            (a, b) => a == b,
+        };
+        self.field == o.field && self.op == o.op && same
+    }
+}
+
+impl Eq for FieldFilter {}
 
 /// What an aggregate computes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +225,8 @@ pub struct Query {
     pub table: String,
     /// Tag filters (all must match).
     pub filters: Vec<TagFilter>,
+    /// Field filters (every row must pass all).
+    pub field_filters: Vec<FieldFilter>,
     /// First timestamp (inclusive).
     pub t0: i64,
     /// Last timestamp (inclusive).
@@ -193,6 +241,7 @@ impl Query {
         Query {
             table: name.into(),
             filters: Vec::new(),
+            field_filters: Vec::new(),
             t0: i64::MIN,
             t1: i64::MAX,
             select: Select::Raw {
@@ -210,6 +259,16 @@ impl Query {
     /// Keeps series matching `f`.
     pub fn filter(mut self, f: TagFilter) -> Query {
         self.filters.push(f);
+        self
+    }
+
+    /// Keeps rows whose `field` compares to `value` by `op` (see [`FieldFilter`]).
+    pub fn filter_field(mut self, field: impl Into<String>, op: CmpOp, value: Value) -> Query {
+        self.field_filters.push(FieldFilter {
+            field: field.into(),
+            op,
+            value,
+        });
         self
     }
 

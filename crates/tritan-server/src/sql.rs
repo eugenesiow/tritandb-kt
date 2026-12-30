@@ -25,7 +25,10 @@ use crate::timefmt::{ns_to_units, parse_duration, parse_rfc3339};
 use regex_lite::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
-use tritan::{Agg, AggKind, ColumnType, FieldDef, Fill, GroupBy, Query, TagFilter, Window};
+use tritan::{
+    Agg, AggKind, CmpOp, ColumnType, FieldDef, FieldFilter, Fill, GroupBy, Query, TagFilter, Value,
+    Window,
+};
 
 /// What a statement needs to know about its table.
 #[derive(Debug, Clone, Default)]
@@ -291,13 +294,21 @@ enum Cond {
     In(String, Vec<String>),
     /// Filters that must all hold.
     Tags(Vec<TagFilter>),
+    /// A comparison of a field with a constant.
+    Field(FieldFilter),
     And(Vec<Cond>),
     Or(Vec<Cond>),
 }
 
 /// Adds a condition's filters and narrows the time range. An OR must be of equalities (or
 /// IN lists) on one tag, which becomes one IN filter.
-fn apply(c: Cond, filters: &mut Vec<TagFilter>, t0: &mut i64, t1: &mut i64) -> Result<(), String> {
+fn apply(
+    c: Cond,
+    filters: &mut Vec<TagFilter>,
+    fields: &mut Vec<FieldFilter>,
+    t0: &mut i64,
+    t1: &mut i64,
+) -> Result<(), String> {
     match c {
         Cond::Time(a, b) => {
             *t0 = (*t0).max(a);
@@ -311,9 +322,10 @@ fn apply(c: Cond, filters: &mut Vec<TagFilter>, t0: &mut i64, t1: &mut i64) -> R
             }
         }
         Cond::Tags(f) => filters.extend(f),
+        Cond::Field(f) => fields.push(f),
         Cond::And(v) => {
             for c in v {
-                apply(c, filters, t0, t1)?;
+                apply(c, filters, fields, t0, t1)?;
             }
         }
         Cond::Or(v) => {
@@ -429,6 +441,36 @@ impl P<'_> {
             _ => {
                 self.at -= 1;
                 Err(format!("expected a name, found {}", self.here()))
+            }
+        }
+    }
+
+    /// A constant: a number (integer or decimal, optionally negative), a string, or a boolean.
+    fn literal(&mut self) -> Result<Value, String> {
+        let neg = self.sym("-");
+        match self.next() {
+            Some(Tok::Num(n)) => {
+                let n = if neg { format!("-{n}") } else { n };
+                if n.contains('.') {
+                    n.parse()
+                        .map(Value::F64)
+                        .map_err(|_| format!("bad number {n}"))
+                } else {
+                    n.parse()
+                        .map(Value::I64)
+                        .map_err(|_| format!("bad number {n}"))
+                }
+            }
+            Some(Tok::Str(s)) if !neg => Ok(Value::Str(s)),
+            Some(Tok::Ident(b, false)) if !neg && b.eq_ignore_ascii_case("true") => {
+                Ok(Value::Bool(true))
+            }
+            Some(Tok::Ident(b, false)) if !neg && b.eq_ignore_ascii_case("false") => {
+                Ok(Value::Bool(false))
+            }
+            _ => {
+                self.at -= 1;
+                Err(format!("expected a constant, found {}", self.here()))
             }
         }
     }
@@ -589,10 +631,31 @@ impl P<'_> {
                 _ => Cond::Time(t, i64::MAX),
             });
         }
-        if self.is_field(&col).is_some() {
-            return Err(format!(
-                "WHERE on the field {col:?}: only time and tag predicates are supported"
-            ));
+        if let Some(ty) = self.is_field(&col) {
+            let op = match self.next() {
+                Some(Tok::Sym("=")) => CmpOp::Eq,
+                Some(Tok::Sym("!=")) => CmpOp::Ne,
+                Some(Tok::Sym("<")) => CmpOp::Lt,
+                Some(Tok::Sym("<=")) => CmpOp::Le,
+                Some(Tok::Sym(">")) => CmpOp::Gt,
+                Some(Tok::Sym(">=")) => CmpOp::Ge,
+                _ => return Err(format!("expected a comparison after the field {col:?}")),
+            };
+            let value = self.literal()?;
+            let ok = match (&value, ty) {
+                (Value::F64(_) | Value::I64(_), ColumnType::F64 | ColumnType::I64) => true,
+                (Value::Str(_), ColumnType::Str) => true,
+                (Value::Bool(_), ColumnType::Bool) => matches!(op, CmpOp::Eq | CmpOp::Ne),
+                _ => false,
+            };
+            if !ok {
+                return Err(format!("cannot compare the field {col:?} with {value:?}"));
+            }
+            return Ok(Cond::Field(FieldFilter {
+                field: col,
+                op,
+                value,
+            }));
         }
         let not = self.kw("not");
         if self.kw("in") {
@@ -925,11 +988,12 @@ fn compile_select(
     let (mut t0, mut t1) = (i64::MIN, i64::MAX);
     if p.kw("where") {
         let cond = p.or_expr()?;
-        let mut filters = Vec::new();
-        apply(cond, &mut filters, &mut t0, &mut t1)?;
+        let (mut filters, mut fields) = (Vec::new(), Vec::new());
+        apply(cond, &mut filters, &mut fields, &mut t0, &mut t1)?;
         for f in filters {
             q = q.filter(f);
         }
+        q.field_filters = fields;
     }
     q = q.time(t0..=t1);
     // GROUP BY: bucket (by expression, alias or the item) and tags.
@@ -1474,11 +1538,43 @@ mod tests {
     }
 
     #[test]
+    fn field_filters() {
+        let p = c("SELECT * FROM cpu WHERE usage > 90.0 AND host = 'a' AND n <= -3 AND time > 0")
+            .unwrap();
+        assert_eq!(p.query.filters, [TagFilter::Eq("host".into(), "a".into())]);
+        assert_eq!(
+            p.query.field_filters,
+            [
+                FieldFilter {
+                    field: "usage".into(),
+                    op: CmpOp::Gt,
+                    value: Value::F64(90.0)
+                },
+                FieldFilter {
+                    field: "n".into(),
+                    op: CmpOp::Le,
+                    value: Value::I64(-3)
+                },
+            ]
+        );
+        assert_eq!(p.query.t0, 1);
+        let p =
+            iq("SELECT max(usage) FROM cpu WHERE (usage != 5 AND usage >= 1) GROUP BY time(1m)")
+                .unwrap();
+        assert_eq!(p.query.field_filters.len(), 2);
+    }
+
+    #[test]
     fn errors() {
         for bad in [
             "SELECT usage, avg(n) FROM cpu",
             "SELECT nope FROM cpu",
-            "SELECT * FROM cpu WHERE usage > 1",
+            "SELECT * FROM cpu WHERE usage > 'x'",
+            "SELECT * FROM cpu WHERE usage > true",
+            "SELECT * FROM cpu WHERE usage > 1 OR usage < 0",
+            "SELECT * FROM cpu WHERE usage > 1 OR host = 'a'",
+            "SELECT * FROM cpu WHERE usage >",
+            "SELECT * FROM cpu WHERE usage =~ /1/",
             "SELECT avg(usage) FROM cpu GROUP BY time",
             "SELECT avg(usage) FROM cpu FILL(null)",
             "SELECT * FROM cpu ORDER BY host",

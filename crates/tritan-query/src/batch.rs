@@ -24,6 +24,26 @@ impl Array {
         }
     }
 
+    /// The rows where `keep` is true.
+    pub(crate) fn select(&self, keep: &[bool]) -> Array {
+        fn pick<T: Clone>(v: &[T], keep: &[bool]) -> Vec<T> {
+            v.iter()
+                .zip(keep)
+                .filter(|&(_, &k)| k)
+                .map(|(x, _)| x.clone())
+                .collect()
+        }
+        Array {
+            values: match &self.values {
+                Values::F64(v) => Values::F64(pick(v, keep)),
+                Values::I64(v) => Values::I64(pick(v, keep)),
+                Values::Bool(v) => Values::Bool(pick(v, keep)),
+                Values::Str(v) => Values::Str(pick(v, keep)),
+            },
+            validity: self.validity.as_ref().map(|v| pick(v, keep)),
+        }
+    }
+
     /// Number of rows.
     pub fn len(&self) -> usize {
         self.values.len()
