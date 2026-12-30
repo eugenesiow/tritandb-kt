@@ -157,3 +157,9 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 - `crates/tritan-py` (PyO3 0.30 abi3-py310, maturin, `arrow-array` FFI), outside the Cargo workspace.
 - What it covers, its departures from the design (utf8 tags, row iteration, no time column for whole-range builder aggregates) and the remaining gate items: [[language-bindings-api]] §11. [[rebuild-plan]] M5b has a progress line.
 - `row_order` moved from the server into `tritan-sql`, so the server and the bindings share it.
+
+## [2026-12-30] build | Python wheels, overhead measured (M5b)
+- `python-wheels.yml` builds abi3 wheels (manylinux_2_28, musllinux_1_2, macOS arm64 and x86_64), `cp314t` free-threaded wheels and an sdist. Each one is installed and runs the test suite; nothing is published yet.
+- Binding overhead against Rust ([[language-bindings-api]] §11):
+  - Bulk ingest is 7–9% slower than Rust built with the same panic strategy; unwinding alone costs about 7%.
+  - Queries cost about 30 µs more, plus Arrow building per row. Copying runs of rows as slices took that from 55 to 34 µs for 3,600 rows.

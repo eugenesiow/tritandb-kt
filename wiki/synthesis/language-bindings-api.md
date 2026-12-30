@@ -237,12 +237,28 @@ Most of these need a **SQLAlchemy dialect** too, which is a separate piece of wo
 - CI runs the suite on Linux and macOS with Python 3.10 and 3.14, first without them and then with them. Python 3.10 gets older pyarrow and pandas releases (pandas 3 needs 3.11), so both old and new versions are covered. Local run: pyarrow 27.0, pandas 3.1, Polars 2.2.
 - **Zero copy, verified:** the test `test_results_reach_pyarrow_without_a_copy` compares each column's data-buffer address in Rust (`Result._value_addresses()`, a test hook) with the address pyarrow reports after importing the stream. They are equal for time, tag (offsets), float and integer columns.
 
+**Overhead against Rust** (our measurements, Apple M-series, ARM, 2026-12-30). Harness: `crates/tritan-py/bench/overhead.py` against `examples/bulk_ingest` and `examples/cold_query`, on 50 series × 2 days at 1 s (8.64M rows).
+
+| Path | Rust (`panic = "abort"`) | Rust (`unwind`) | Python | Overhead |
+|---|---|---|---|---|
+| Bulk ingest, chunks of 100k rows, one commit each | 7.1–7.6 M rows/s | 6.8–7.0 M rows/s | 6.2–6.5 M rows/s | **7–9%** against the like-for-like `unwind` build; 12–15% against `abort` |
+| Cold raw 1 h (3,600 rows), p50 | 53–63 µs | — | 120–160 µs | +60–100 µs |
+| Cold 1-min buckets (60 rows), p50 | 94–98 µs | — | 126–176 µs | +30–80 µs |
+| Cold whole-hour aggregate (1 row), p50 | 38–40 µs | — | 70–117 µs | +30–80 µs |
+
+- **Ingest: the 10% target is met.** The binding's own work is small: reading the Arrow stream and converting columns take 22 ms of the 1.33 s, about 1.6%.
+  - Most of the remaining gap is unwinding. The same Rust program built with `panic = "unwind"` is about 7% slower than with `abort`.
+  - The binding keeps unwinding on purpose: with `abort`, any panic would kill the Python process. That is the price of principle 5 (panics never cross FFI).
+- **Queries: about 30 µs fixed, plus a cost per row.** The per-row part is building the Arrow result.
+  - Copying whole runs of rows as slices took that build from 55 to 34 µs for 3,600 rows × 5 columns. Most of what is left is copying the tag string into each row.
+  - Dictionary-encoded tag columns would remove that copy, but the server's Arrow output (§3) uses plain strings.
+  - Query times are noisy on this machine: the same Rust example varies by up to 20% between runs. Pinned runs come with the benchmark environment ([[benchmark-environment]]).
+
 **Still open for the M5b gate (Python):**
-- Wheels: manylinux, musllinux, macOS and `cp314t`, plus PyPI trusted publishing.
-- The overhead benchmark against Rust.
+- Publishing the wheels to PyPI with trusted publishing. Wheels are built and tested in CI (`python-wheels.yml`): abi3 for manylinux_2_28 and musllinux_1_2 on x86_64 and aarch64, macOS arm64 and x86_64, `cp314t` for Linux x86_64 and aarch64 and macOS arm64, and an sdist that builds outside the repository. Each wheel runs the test suite after it is installed.
 - The shared conformance suite (§8).
 - Leak tests.
-- Free-threaded 3.14t builds.
+- Free-threaded 3.14t: the wheels build and pass the tests, and a test checks that importing `tritan` leaves the GIL off. Still to do: a stress test of one `Db` used from many threads without the GIL.
 
 ## Relevance to a lightweight TSDB
 - **Adopt:** Arrow-first results (the PyCapsule protocol in Python), columnar bulk writes, transactions as context managers or callbacks, and typed stubs.

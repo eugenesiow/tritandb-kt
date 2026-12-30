@@ -5,6 +5,7 @@ import datetime as dt
 import importlib.util
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import unittest
@@ -78,6 +79,11 @@ class Connect(Base):
         )
         rc = subprocess.run([sys.executable, "-c", code, self.dir]).returncode
         self.assertEqual(rc, 3)
+
+    @unittest.skipUnless(sysconfig.get_config_var("Py_GIL_DISABLED"), "not a free-threaded build")
+    def test_free_threaded_build_keeps_the_gil_off(self):
+        # A module that does not declare free-threading support turns the GIL back on.
+        self.assertFalse(sys._is_gil_enabled())
 
     def test_errors_follow_pep_249(self):
         self.assertTrue(issubclass(tritan.SqlError, tritan.InvalidError))
@@ -307,6 +313,21 @@ class Results(Base):
         self.db.close()
         self.assertEqual(r.fetchall(), [(20.5,)])
         self.db = tritan.connect(self.dir)
+
+    def test_ordered_rows_with_nulls_and_limits(self):
+        # Interleaved groups (ORDER BY across series), nulls inside a group, OFFSET and LIMIT.
+        self.db.write_lp("weather,station=KLAS temp=99.5 1767232800000000000\n"
+                         "weather,station=KSFO ok=t 1767234600000000000")
+        cols = "time, station, temp, wind, ok"
+        every = self.db.sql(f"SELECT {cols} FROM weather").fetchall()
+        self.assertTrue(any(r[3] is None for r in every))
+        for order, rev in (("", False), (" DESC", True)):
+            got = self.db.sql(f"SELECT {cols} FROM weather ORDER BY time{order}").fetchall()
+            self.assertEqual([r[0] for r in got], sorted((r[0] for r in every), reverse=rev))
+            self.assertEqual(sorted(got, key=repr), sorted(every, key=repr))
+            page = self.db.sql(
+                f"SELECT {cols} FROM weather ORDER BY time{order} LIMIT 5 OFFSET 3").fetchall()
+            self.assertEqual(page, got[3:8])
 
     def test_empty_result_keeps_its_schema(self):
         r = self.db.sql("SELECT time, temp FROM weather WHERE temp > 1000")

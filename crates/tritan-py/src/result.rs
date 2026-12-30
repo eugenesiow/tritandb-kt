@@ -61,50 +61,111 @@ fn schema(cols: &[OutCol], unit: TimeUnit) -> SchemaRef {
     ))
 }
 
-fn nulls(valid: Vec<bool>) -> Option<NullBuffer> {
-    if valid.iter().all(|&v| v) {
-        None
-    } else {
-        Some(NullBuffer::from(valid))
+/// Rows `lo..hi` of batch `b`: output rows come in such runs (whole groups, unless ORDER BY
+/// interleaves them), so columns copy slices instead of gathering row by row.
+#[derive(Clone, Copy)]
+struct Run {
+    b: usize,
+    lo: usize,
+    hi: usize,
+}
+
+fn runs(chunk: &[(usize, usize)]) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
+    for &(b, r) in chunk {
+        match out.last_mut() {
+            Some(last) if last.b == b && last.hi == r => last.hi += 1,
+            _ => out.push(Run {
+                b,
+                lo: r,
+                hi: r + 1,
+            }),
+        }
+    }
+    out
+}
+
+/// Values plus validity, the latter allocated at the first null.
+struct Gather<T> {
+    vals: Vec<T>,
+    valid: Option<Vec<bool>>,
+}
+
+impl<T: Copy + Default> Gather<T> {
+    fn new(n: usize) -> Gather<T> {
+        Gather {
+            vals: Vec::with_capacity(n),
+            valid: None,
+        }
+    }
+
+    fn slice(&mut self, s: &[T]) {
+        self.vals.extend_from_slice(s);
+        if let Some(v) = &mut self.valid {
+            v.resize(v.len() + s.len(), true);
+        }
+    }
+
+    fn push(&mut self, x: Option<T>) {
+        if x.is_none() && self.valid.is_none() {
+            self.valid = Some(vec![true; self.vals.len()]);
+        }
+        self.vals.push(x.unwrap_or_default());
+        if let Some(v) = &mut self.valid {
+            v.push(x.is_some());
+        }
+    }
+
+    fn finish(self) -> (Vec<T>, Option<NullBuffer>) {
+        (self.vals, self.valid.map(NullBuffer::from))
     }
 }
 
-/// One output column over the rows `chunk` (batch, row).
+/// One output column over `runs` (`n` rows in all).
 fn column(
     c: &OutCol,
-    chunk: &[(usize, usize)],
+    runs: &[Run],
+    n: usize,
     batches: &[tritan::RecordBatch],
     fixed_time: Option<i64>,
     unit: TimeUnit,
 ) -> ArrayRef {
-    // Value at (batch, row) of engine column `index`, with its validity.
+    // Engine column `index` over the runs: slices where a run has no nulls.
     fn pick<T: Copy + Default>(
-        chunk: &[(usize, usize)],
+        runs: &[Run],
+        n: usize,
         batches: &[tritan::RecordBatch],
         index: usize,
-        get: impl Fn(&Values, usize) -> Option<T>,
+        values: impl Fn(&Values) -> Option<&[T]>,
     ) -> (Vec<T>, Option<NullBuffer>) {
-        let mut vals = Vec::with_capacity(chunk.len());
-        let mut valid = Vec::with_capacity(chunk.len());
-        for &(b, r) in chunk {
-            let got = batches[b].columns.get(index).and_then(|a| {
-                let ok = a
-                    .validity
-                    .as_ref()
-                    .is_none_or(|v| v.get(r).copied() == Some(true));
-                if ok { get(&a.values, r) } else { None }
-            });
-            vals.push(got.unwrap_or_default());
-            valid.push(got.is_some());
+        let mut g = Gather::new(n);
+        for &Run { b, lo, hi } in runs {
+            let col = batches[b].columns.get(index);
+            let vals = col
+                .and_then(|a| values(&a.values))
+                .filter(|v| v.len() >= hi);
+            match (col.map(|a| a.validity.as_ref()), vals) {
+                (Some(None), Some(v)) => g.slice(&v[lo..hi]),
+                (Some(Some(valid)), Some(v)) => {
+                    for (r, &x) in v.iter().enumerate().take(hi).skip(lo) {
+                        g.push(valid.get(r).copied().unwrap_or(false).then_some(x));
+                    }
+                }
+                _ => (lo..hi).for_each(|_| g.push(None)),
+            }
         }
-        (vals, nulls(valid))
+        g.finish()
     }
     match c {
         OutCol::Time(_) => {
-            let ts: ScalarBuffer<i64> = chunk
-                .iter()
-                .map(|&(b, r)| fixed_time.unwrap_or(batches[b].ts[r]))
-                .collect();
+            let mut ts: Vec<i64> = Vec::with_capacity(n);
+            for &Run { b, lo, hi } in runs {
+                match fixed_time {
+                    Some(t) => ts.resize(ts.len() + (hi - lo), t),
+                    None => ts.extend_from_slice(&batches[b].ts[lo..hi]),
+                }
+            }
+            let ts = ScalarBuffer::from(ts);
             match unit {
                 TimeUnit::Second => {
                     Arc::new(TimestampSecondArray::new(ts, None).with_timezone("UTC"))
@@ -120,48 +181,56 @@ fn column(
                 }
             }
         }
-        OutCol::Tag { key, .. } => Arc::new(StringArray::from_iter(chunk.iter().map(|&(b, _)| {
-            batches[b]
-                .tags
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.as_str())
-        }))),
+        OutCol::Tag { key, .. } => Arc::new(StringArray::from_iter(runs.iter().flat_map(
+            |&Run { b, lo, hi }| {
+                let v = batches[b]
+                    .tags
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.as_str());
+                std::iter::repeat_n(v, hi - lo)
+            },
+        ))),
         OutCol::Value { index, ty, .. } => match ty {
             ColumnType::F64 => {
-                let (v, n) = pick(chunk, batches, *index, |vals, r| match vals {
-                    Values::F64(x) => x.get(r).copied(),
+                let (v, nb) = pick(runs, n, batches, *index, |vals| match vals {
+                    Values::F64(x) => Some(x.as_slice()),
                     _ => None,
                 });
-                Arc::new(Float64Array::new(v.into(), n))
+                Arc::new(Float64Array::new(v.into(), nb))
             }
             ColumnType::I64 => {
-                let (v, n) = pick(chunk, batches, *index, |vals, r| match vals {
-                    Values::I64(x) => x.get(r).copied(),
+                let (v, nb) = pick(runs, n, batches, *index, |vals| match vals {
+                    Values::I64(x) => Some(x.as_slice()),
                     _ => None,
                 });
-                Arc::new(Int64Array::new(v.into(), n))
+                Arc::new(Int64Array::new(v.into(), nb))
             }
             ColumnType::Bool => {
-                let (v, n) = pick(chunk, batches, *index, |vals, r| match vals {
-                    Values::Bool(x) => x.get(r).copied(),
+                let (v, nb) = pick(runs, n, batches, *index, |vals| match vals {
+                    Values::Bool(x) => Some(x.as_slice()),
                     _ => None,
                 });
-                Arc::new(BooleanArray::new(BooleanBuffer::from(v), n))
+                Arc::new(BooleanArray::new(BooleanBuffer::from(v), nb))
             }
-            ColumnType::Str => Arc::new(StringArray::from_iter(chunk.iter().map(|&(b, r)| {
-                let a = batches[b].columns.get(*index)?;
-                if a.validity
-                    .as_ref()
-                    .is_some_and(|v| v.get(r).copied() != Some(true))
-                {
-                    return None;
-                }
-                match &a.values {
-                    Values::Str(x) => x.get(r).map(String::as_str),
-                    _ => None,
-                }
-            }))),
+            ColumnType::Str => Arc::new(StringArray::from_iter(runs.iter().flat_map(
+                |&Run { b, lo, hi }| {
+                    let a = batches[b].columns.get(*index);
+                    (lo..hi).map(move |r| {
+                        let a = a?;
+                        if a.validity
+                            .as_ref()
+                            .is_some_and(|v| v.get(r).copied() != Some(true))
+                        {
+                            return None;
+                        }
+                        match &a.values {
+                            Values::Str(x) => x.get(r).map(String::as_str),
+                            _ => None,
+                        }
+                    })
+                },
+            ))),
         },
     }
 }
@@ -172,10 +241,11 @@ fn build(plan: &Plan, batches: &[tritan::RecordBatch], unit: TimeUnit) -> PyResu
     let schema = schema(&plan.columns, unit);
     let mut out = Vec::with_capacity(rows.len().div_ceil(BATCH_ROWS));
     for chunk in rows.chunks(BATCH_ROWS) {
+        let runs = runs(chunk);
         let cols: Vec<ArrayRef> = plan
             .columns
             .iter()
-            .map(|c| column(c, chunk, batches, plan.fixed_time, unit))
+            .map(|c| column(c, &runs, chunk.len(), batches, plan.fixed_time, unit))
             .collect();
         out.push(
             RecordBatch::try_new(Arc::clone(&schema), cols)
