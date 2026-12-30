@@ -1,0 +1,131 @@
+# Builds the tritandb wheels and sdist, installs each one and runs the test suite against it.
+# Nothing is published yet: the wheels are kept as workflow artifacts.
+#
+# - abi3 wheels (one per platform covers CPython 3.10+): manylinux_2_28 and musllinux_1_2 for
+#   x86_64 and aarch64, macOS arm64 and x86_64. Each is built and tested on a native runner.
+# - Free-threaded CPython 3.14 (cp314t) wheels, because the stable ABI does not cover
+#   free-threaded builds until abi3t (PEP 803).
+# - An sdist, built into a wheel from scratch to check that it is complete.
+name: python-wheels
+
+on:
+  push:
+    branches: [master, "rebuild/**"]
+    paths: ["crates/**", "rust-toolchain.toml", ".github/workflows/python-wheels.yml"]
+  pull_request:
+    paths: ["crates/**", "rust-toolchain.toml", ".github/workflows/python-wheels.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: linux ${{ matrix.target }} ${{ matrix.libc }}${{ matrix.ft && ' cp314t' || '' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, target: x86_64, libc: manylinux_2_28 }
+          - { runner: ubuntu-24.04-arm, target: aarch64, libc: manylinux_2_28 }
+          - { runner: ubuntu-latest, target: x86_64, libc: musllinux_1_2 }
+          - { runner: ubuntu-24.04-arm, target: aarch64, libc: musllinux_1_2 }
+          - { runner: ubuntu-latest, target: x86_64, libc: manylinux_2_28, ft: true }
+          - { runner: ubuntu-24.04-arm, target: aarch64, libc: manylinux_2_28, ft: true }
+    steps:
+      - uses: actions/checkout@v5
+      - name: build
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/tritan-py
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.libc }}
+          args: --release --out dist ${{ matrix.ft && '--interpreter python3.14t' || '' }}
+      - run: ls -l crates/tritan-py/dist
+      - uses: actions/setup-python@v6
+        if: matrix.libc == 'manylinux_2_28'
+        with:
+          python-version: ${{ matrix.ft && '3.14t' || '3.10' }}
+      - name: test (glibc)
+        if: matrix.libc == 'manylinux_2_28'
+        run: |
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install --no-index --find-links crates/tritan-py/dist tritandb
+          /tmp/venv/bin/python -c "import sys, tritan; print(sys.version, tritan.__file__)"
+          /tmp/venv/bin/python -m unittest discover -s crates/tritan-py/tests -v
+      - name: test (musl, in Alpine)
+        if: matrix.libc == 'musllinux_1_2'
+        run: |
+          docker run --rm -v "$PWD:/io" -w /io python:3.13-alpine sh -ec '
+            pip install --no-index --find-links crates/tritan-py/dist tritandb
+            python -c "import sys, tritan; print(sys.version, tritan.__file__)"
+            python -m unittest discover -s crates/tritan-py/tests -v'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-linux-${{ matrix.target }}-${{ matrix.libc }}${{ matrix.ft && '-cp314t' || '' }}
+          path: crates/tritan-py/dist
+
+  macos:
+    name: macos ${{ matrix.target }}${{ matrix.ft && ' cp314t' || '' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-latest, target: aarch64 }
+          - { runner: macos-15-intel, target: x86_64 }
+          - { runner: macos-latest, target: aarch64, ft: true }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.ft && '3.14t' || '3.10' }}
+      - name: build
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/tritan-py
+          target: ${{ matrix.target }}
+          args: --release --out dist ${{ matrix.ft && '--interpreter python3.14t' || '' }}
+      - run: ls -l crates/tritan-py/dist
+      - name: test
+        run: |
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install --no-index --find-links crates/tritan-py/dist tritandb
+          /tmp/venv/bin/python -c "import sys, tritan; print(sys.version, tritan.__file__)"
+          /tmp/venv/bin/python -m unittest discover -s crates/tritan-py/tests -v
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-macos-${{ matrix.target }}${{ matrix.ft && '-cp314t' || '' }}
+          path: crates/tritan-py/dist
+
+  sdist:
+    name: sdist (built and tested from source)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/tritan-py
+          command: sdist
+          args: --out dist
+      - run: tar tzf crates/tritan-py/dist/*.tar.gz | head -50
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: rustup show active-toolchain
+      - name: build a wheel from the sdist alone, outside the repository, and test it
+        run: |
+          mkdir /tmp/fromsdist && cp crates/tritan-py/dist/*.tar.gz /tmp/fromsdist/
+          python -m venv /tmp/venv
+          cd /tmp/fromsdist && /tmp/venv/bin/pip install -v ./*.tar.gz
+          cd "$GITHUB_WORKSPACE"
+          /tmp/venv/bin/python -m unittest discover -s crates/tritan-py/tests -v
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: crates/tritan-py/dist
