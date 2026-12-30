@@ -137,3 +137,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2026-12-30] build | Directory lock, MSRV 1.89
 - `Db::open` takes an exclusive OS lock on `<dir>/LOCK` (released by the system on a crash), so a second handle or process gets `Error::Locked`. Owner's decision: raise the MSRV from 1.85 to 1.89 for `std::fs::File::try_lock` instead of adding a dependency. First of the four M5 prerequisites in [[language-bindings-api]] §6.
+
+## [2026-12-30] build | Bindings prerequisites: tritan-sql, bound parameters, columnar writes
+- Moved the SQL/InfluxQL compiler, line protocol and time helpers into a new `tritan-sql` crate (workspace version now 0.2.0, unreleased). Added bound parameters (`$1`, `$name`) as literal tokens, never re-parsed, and InfluxDB-style `params` on the server's query endpoints. Added `Writer::append_columns` for columnar bulk writes (6.4× faster buffering than `append`). Three of the four Rust prerequisites in [[language-bindings-api]] §6 are done; Arrow C Data Interface export waits on a decision about `unsafe`.
