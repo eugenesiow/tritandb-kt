@@ -3,7 +3,7 @@ title: Benchmarking methodology for a lightweight TSDB
 type: concept
 tags: [benchmarking, methodology, tsbs, tsm-bench, scits, iot, edge, reproducibility]
 sources: [tsbs, khelifati-2023-tsm-bench, mostafa-2022-scits, liu-2019-iotdb-benchmark, clickbench, siow-2018-tritandb, https://questdb.com/blog/lies-damn-lies-and-database-benchmarks, https://arxiv.org/pdf/2608.01459]
-updated: 2026-12-28
+updated: 2026-12-30
 ---
 
 # Benchmarking methodology
@@ -31,6 +31,8 @@ updated: 2026-12-28
 8. **Publish everything**: versions, configs, scripts, raw results. Disclose authorship conflicts.
 
 ## Recommended benchmark plan for this project
+> **Superseded for hardware (2026-12-30):** after the repositioning (no edge target), the Pi tiers below are dropped. TritanDB benchmarks on AWS: m6id.4xlarge (x86) and m6gd.4xlarge (ARM) with local NVMe, a separate c6id load client, spot for iteration and on-demand for published numbers. See [[benchmark-environment]]. The baselines and metrics below still apply.
+
 | Tier | Hardware | Storage | Workloads |
 |---|---|---|---|
 | Edge-min | Raspberry Pi 4 (1–2 GB) / Pi Zero 2 W (512 MB) | microSD (high-endurance) | TSBS cpu-only scale 10–100; TritanDB's datasets (SRBench, Shelburne, GreenTaxi; [[siow-2018-tritandb]]); IoT out-of-order |

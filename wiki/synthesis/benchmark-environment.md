@@ -1,0 +1,95 @@
+---
+title: Benchmark environment and campaign runbook (AWS)
+type: synthesis
+tags: [benchmarking, aws, hardware, reproducibility, runbook, plan]
+sources: [benchmarking-methodology, rebuild-plan, clickbench, https://runs-on.com/benchmarks/aws-ec2-instances/, https://go.runs-on.com/instances/ec2/m8id, https://ec2pricing.net/, https://aws.amazon.com/about-aws/whats-new/2022/12/amazon-ec2-c6id-m6id-r6id-instances-available-additional-regions, https://bex.co/blog/2026/09/17/hetzner-server-auction-dedicated-vs-cloud-fleet-nodes]
+updated: 2026-12-30
+---
+
+# Benchmark environment and campaign runbook
+
+**TL;DR.** TritanDB is benchmarked on **AWS EC2 instances that have local NVMe, rented by the hour** (owner's decision, 2026-12-30).
+- **x86:** the database runs on an **m6id.4xlarge** (16 vCPU = 8 cores Intel Ice Lake, 64 GiB, 950 GB local NVMe). A **c6id.2xlarge** in the same cluster placement group drives the load.
+- **ARM:** the same-family Graviton machine, **m6gd.4xlarge**, so ARM and x86 numbers come from like-for-like machines.
+- **Spot vs on-demand:** development and exploratory runs use **spot** (~$0.45/h for the pair). Every number that is **published**, or that closes a gate, is rerun **on-demand** (~$1.35/h), so a spot interruption can't shape the result.
+- **Cost:** a campaign of a few hours costs single-digit dollars.
+- **Why AWS:** anyone can rent the same instance type and reproduce the numbers, which answers the "vendor benchmark" objection ([[benchmarking-methodology]], [[clickbench]]).
+- **When to revisit:** a monthly bare-metal box only pays off above about 220 hours a month, that is, if benchmarks become a nightly job.
+
+## 1. Machines
+| Role | Instance | vCPU / cores | RAM | Local storage | Spot (approx.) | On-demand (approx.) |
+|---|---|---|---|---|---|---|
+| Database host, x86 | **m6id.4xlarge** | 16 / 8 (Ice Lake, SMT) | 64 GiB | 1 × 950 GB NVMe | ~$0.30/h | ~$0.95/h |
+| Database host, ARM | **m6gd.4xlarge** | 16 / 16 (Graviton2) | 64 GiB | 1 × 950 GB NVMe | — | — |
+| Load client | **c6id.2xlarge** (or c6gd for ARM runs) | 8 | 16 GiB | 474 GB NVMe | ~$0.14/h | ~$0.40/h |
+
+Prices are third-party snapshots, scaled from the per-size rates of the `large` sizes ([RunsOn](https://runs-on.com/benchmarks/aws-ec2-instances/), [ec2pricing.net](https://ec2pricing.net/)), and vary by region. **Check the AWS pricing calculator for the chosen region before each campaign.** ARM prices were not checked.
+
+**Why this size:**
+- **64 GiB of RAM** fits every baseline with TSBS devops data at the 4k-host scale, including QuestDB's JVM and InfluxDB 3 Core. That leaves page cache to spare, so "warm" means warm.
+- **8 physical cores** expose multi-core scaling differences between systems. A 2xlarge (4 cores) cannot separate them on parallel queries.
+- **Local NVMe** is required for comparisons at **equal durability** (fsync on). Cloud network block storage (EBS) has fsync latencies that would dominate the results. EBS is measured separately (§4) because it matters for open decision 7.
+- **The load client is a separate machine,** which is item 1 of the credibility checklist: TSBS loaders can otherwise saturate the database host's CPU. If a run deliberately uses one host to save money, it must pin each process to its own cores with `taskset` and disclose it.
+
+**Disclose the core-count asymmetry.** An x86 vCPU is a hyperthread, while a Graviton vCPU is a whole core. With 16 vCPU each, the ARM machine therefore has twice the physical cores. Report results per machine and do not normalise silently.
+
+**Considered and not chosen:**
+- **m8id (Xeon 6):** newer, but about $1.16/h on-demand at the 4xlarge size ([RunsOn](https://go.runs-on.com/instances/ec2/m8id)), and the spot listings found looked unreliable. Use it if a reviewer asks for current-generation x86.
+- **Hetzner AX42** (8-core Ryzen, 64 GB ECC, 2 × NVMe; bare metal): about €97–99 a month plus a €49 setup fee after the 2026 price rises ([bex.co](https://bex.co/blog/2026/09/17/hetzner-server-auction-dedicated-vs-cloud-fleet-nodes)). It wins only for nightly regression runs, or if CPU frequency must be pinned.
+
+## 2. Spot vs on-demand policy
+| Run type | Pricing | Why |
+|---|---|---|
+| Development, tuning, smoke tests, exploratory sweeps | **Spot** | About 70% cheaper. An interruption only costs a rerun |
+| Numbers that are published, put in the wiki as *our measurement*, or that close a milestone gate | **On-demand** | No interruptions in long runs (hours, per the methodology checklist item 7), and capacity is the same on every rerun |
+
+- **Interruptions:** spot gives two minutes' notice. Every run writes its results as it goes (§5), so an interruption loses at most the run in progress, never the campaign. A run that was interrupted is discarded, never stitched together with a later one.
+- **Instance store is ephemeral.** Data on local NVMe is lost when the instance stops or terminates. Datasets must regenerate deterministically (fixed seeds) or come from an S3 bucket; results leave the machine after every run.
+
+## 3. Setup (both hosts)
+1. **Region:** pick one where both instance types have spot capacity, and keep it for every campaign so results stay comparable. Create a **cluster placement group** and launch both hosts into it.
+2. **Image:** Ubuntu 24.04 LTS (x86_64 or arm64, matching the host), with the same image ID for every system under test.
+3. **Disk:**
+   - Format the instance-store NVMe (`mkfs.ext4`, default options) and mount it at `/data`. Every database's data directory lives there.
+   - Record the filesystem and mount options. Use the same mount for all systems, and never tune it for one of them.
+4. **Host:**
+   - No swap.
+   - `ulimit -n 1048576` for every server.
+   - Time sync on (chrony, as the image ships it).
+   - Nothing else running.
+   - CPU frequency cannot be pinned in a VM; this is disclosed, not hidden.
+5. **Systems under test:** use pinned release versions, fetch official binaries and check their published SHA-256. Use each system's documented production configuration with **the same fsync policy for all**, and record every configuration file. Build TritanDB with `--release` from a recorded commit.
+
+## 4. Baseline measurements (once per campaign, before any database)
+- **Machine fingerprint:** `lscpu`, `uname -a`, `nvme list`, `free -g`, the image ID, the instance type and the availability zone.
+- **fsync latency on local NVMe:** `fio --name=fsync --rw=write --bs=4k --size=256m --fsync=1 --ioengine=sync --directory=/data`, reporting p50/p99 latency.
+- **fsync latency on cloud block storage:** attach an **EBS gp3** volume (3,000 IOPS and 125 MB/s baseline), repeat the same fio run, and record both. Together these give the measurement that **open decision 7** (the WAL batch default) in [[rebuild-plan]] asks for.
+- **Disk throughput:** sequential read and write throughput on `/data`, for context.
+
+## 5. Run protocol
+- **Repetitions:** each configuration runs at least **3 times**. Report p50, p95, p99 and max per query type, plus the spread between runs. Never report a single mean ([[benchmarking-methodology]]).
+- **Cold vs warm:** a cold run starts after a server restart and `sync; echo 3 > /proc/sys/vm/drop_caches`. A warm run repeats immediately. Both are reported and labelled.
+- **Durability parity:** every system runs at the same fsync policy, stated in each result table.
+- **Resources:** sample RSS and CPU time of the server process (`pidstat -r -u 1`). Report bytes on disk and bytes written per point (`/proc/<pid>/io` `write_bytes`).
+- **Long runs:** before any steady-state claim, one long mixed run (several hours of ingest plus queries), on-demand.
+- **Results layout:** one directory per campaign, `results/<YYYY-MM-DD>-<instance>-<region>/`, holding the fingerprint, configs, versions, commands, raw outputs and a summary. It is copied off the host (S3 or `scp`) after every run.
+
+## 6. Teardown
+- Terminate both instances.
+- Delete the EBS test volume and any snapshots.
+- Remove the placement group if it won't be reused.
+- Check that no spot requests remain open.
+
+The billing dashboard should show nothing left running after a campaign.
+
+## Relevance to a lightweight TSDB
+- **Adopt:** reproducible cloud hardware with local NVMe, spot for iteration and on-demand for anything published, and same-family ARM and x86 machines.
+- **Avoid:** comparisons on EBS-only machines (fsync dominates), burstable instances (`t3`/`t4g`: CPU credits make runs non-repeatable), and putting the load client on the database host without pinning and disclosure.
+
+## See also
+[[benchmarking-methodology]] · [[tsbs]] · [[clickbench]] · [[rebuild-plan]] · [[fsync-and-durability]] · [[victoriametrics]]
+
+## References
+- EC2 instance prices and spot snapshots (third-party): https://runs-on.com/benchmarks/aws-ec2-instances/ , https://ec2pricing.net/ , https://go.runs-on.com/instances/ec2/m8id
+- C6id/M6id/R6id (Ice Lake, local NVMe up to 7.6 TB): https://aws.amazon.com/about-aws/whats-new/2022/12/amazon-ec2-c6id-m6id-r6id-instances-available-additional-regions
+- Hetzner pricing after the 2026 rises (third-party): https://bex.co/blog/2026/09/17/hetzner-server-auction-dedicated-vs-cloud-fleet-nodes

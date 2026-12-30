@@ -122,3 +122,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 ## [2026-12-30] benchmark | M5 gate: TSBS devops, Grafana, VictoriaMetrics
 - TSBS devops (scale 100, 1 day) runs end to end. Fixes it needed: field filters in the engine, SQL and InfluxQL; delayed metric-name removal in PromQL; and selectors read through the columnar engine (`double-groupby-all` 306 → 64 ms). Grafana 13.4.1's Prometheus data source works.
 - Against VictoriaMetrics v1.159.0 on the same data: identical PromQL answers; ingest 6.7M vs 5.6M values/s; peak RSS 627 vs 1,577 MB. TritanDB loses on disk (163 vs 53 MB) and on all-host aggregations (5–9×), both from fragmented, overlapping blocks of late rows. Next: day-close compaction. [[victoriametrics]] and [[rebuild-plan]] are updated.
+
+## [2026-12-30] decision | Benchmark environment
+- Owner's decision: benchmark on AWS, rented by the hour. Database host m6id.4xlarge (x86) and m6gd.4xlarge (ARM), both 64 GiB with local NVMe; a separate c6id.2xlarge load client in a cluster placement group. Spot for iteration, on-demand for anything published or gate-closing. Wrote [[benchmark-environment]] (machines, spot policy, setup, fsync baselines on NVMe and EBS gp3 for open decision 7, run protocol, teardown). [[benchmarking-methodology]]'s Pi hardware tiers are marked superseded; [[rebuild-plan]] links the new page.

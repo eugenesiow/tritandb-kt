@@ -201,7 +201,7 @@ Wire formats must be *complete and thorough* (owner's decision): full Prometheus
 - **Gate:**
   - TSBS IoT and devops load and queries run end to end.
   - Grafana works with its built-in Prometheus data source.
-  - Benchmarks against QuestDB, InfluxDB 3 Core, VictoriaMetrics and SQLite/DuckDB at **equal durability** on ARM and x86 machines ([[benchmarking-methodology]]).
+  - Benchmarks against QuestDB, InfluxDB 3 Core, VictoriaMetrics and SQLite/DuckDB at **equal durability** on ARM and x86 machines ([[benchmarking-methodology]]), on the AWS setup in [[benchmark-environment]], with gate numbers run on-demand.
 - **Status (2026-12-29): surfaces built, gate pending.**
   - Ingest: line protocol on InfluxDB v1 `/write`, v2 `/api/v2/write` and v3 `/api/v3/write_lp` (gzip, all precisions); Prometheus remote write 1.0 and 2.0. Schema on write: tables gain fields as they arrive. One writer thread with group commit; requests are atomic; a full queue answers 429.
   - Query: the Prometheus API over a PromQL subset with Prometheus 3 window semantics; remote read (sample responses); SQL on `/api/v1/sql` and `/api/v3/query_sql` (json, jsonl, csv, Arrow IPC); InfluxQL on `/query` (InfluxDB 1.x JSON, `SHOW` metadata, regex and OR tag filters) and `/api/v3/query_influxql`. A disconnect cancels the query.
@@ -250,7 +250,7 @@ Until now, other languages reach TritanDB only through the server: Python and No
 | 4 | Adaptive late-data separation | M3/M6 | Delay histogram on real gateway traces ([[kang-2022-iotdb-separation]]) |
 | 5 | `pread` + cache vs mmap for sealed reads | M2 gate | `pread` + bounded LRU implemented; revisit mmap only if M4 profiles show read overhead |
 | 6 | Hand-written HTTP/SQL/Arrow IPC vs hyper/sqlparser-rs/arrow-rs | M5 start | **Settled: all hand-written** (1.3 MB binary); only `regex-lite` and `miniz_oxide` added |
-| 7 | WAL batch default | M3 gate | Measured fsync latency on NVMe and cloud block storage |
+| 7 | WAL batch default | M3 gate | Measured fsync latency on NVMe and cloud block storage ([[benchmark-environment]] §4) |
 
 ## 7. Risks
 | Risk | Mitigation |
