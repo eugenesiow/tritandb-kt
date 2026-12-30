@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import * as tritan from '../index.mjs'
+const tritan = await import(process.env.TRITAN_NODE_PACKAGE ?? '../index.mjs')
 
 const here = dirname(fileURLToPath(import.meta.url))
 const CASES = process.env.TRITAN_CONFORMANCE ?? join(here, '..', '..', '..', 'conformance', 'cases')

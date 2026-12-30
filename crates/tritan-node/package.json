@@ -16,7 +16,8 @@
       "types": "./index.d.ts",
       "import": "./index.mjs",
       "require": "./index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "files": ["index.js", "index.mjs", "index.d.ts", "native.js", "README.md"],
   "engines": {
@@ -25,6 +26,6 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:debug": "node scripts/build.mjs --debug",
-    "test": "node --test test/"
+    "test": "node --expose-gc --test test/"
   }
 }

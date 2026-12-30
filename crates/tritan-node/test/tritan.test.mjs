@@ -3,15 +3,19 @@ import { test, describe, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
-import * as tritan from '../index.mjs'
-import cjs from '../index.js'
+import { createRequire } from 'node:module'
+
+// TRITAN_NODE_PACKAGE=tritandb tests an installed package instead of this checkout.
+const spec = process.env.TRITAN_NODE_PACKAGE
+const esmUrl = import.meta.resolve(spec ?? '../index.mjs')
+const cjsPath = createRequire(import.meta.url).resolve(spec ?? '../index.js')
+const tritan = await import(esmUrl)
+const cjs = createRequire(import.meta.url)(cjsPath)
 
 const { open, Query, avg, max, count, TritanError, AbortError } = tritan
-const here = dirname(fileURLToPath(import.meta.url))
 
 let dir
 let path
@@ -69,7 +73,7 @@ describe('open', () => {
     const child = spawnSync(process.execPath, [
       '--input-type=module',
       '-e',
-      `import { open } from ${JSON.stringify(join(here, '..', 'index.mjs'))};
+      `import { open } from ${JSON.stringify(esmUrl)};
        try { await open(${JSON.stringify(path)}); console.log('opened') }
        catch (e) { console.log(e.code) }`,
     ])
@@ -386,7 +390,7 @@ describe('threads', () => {
         parentPort.postMessage(Number(r.getRows()[0].n))
       })().catch((e) => parentPort.postMessage(String(e)))
     `
-    const lib = join(here, '..', 'index.js')
+    const lib = cjsPath
     const results = await Promise.all(
       Array.from({ length: 4 }, (_, n) =>
         new Promise((resolve, reject) => {

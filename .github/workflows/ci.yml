@@ -98,7 +98,7 @@ jobs:
       - name: build the addon
         run: node scripts/build.mjs
       - name: tests (API and the conformance suite)
-        run: node --test test/
+        run: node --expose-gc --test test/
 
   msrv:
     name: MSRV (rust-version in Cargo.toml) + package
