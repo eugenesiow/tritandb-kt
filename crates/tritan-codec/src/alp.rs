@@ -361,11 +361,14 @@ pub fn decode(input: &[u8], out: &mut Vec<f64>) -> Result<usize> {
             );
             let positions = r.take(exc * 2)?;
             let bits = r.take(exc * 8)?;
-            for (p, b) in positions.chunks_exact(2).zip(bits.chunks_exact(8)) {
-                let p = u16::from_le_bytes([p[0], p[1]]) as usize;
-                let v = f64::from_bits(u64::from_le_bytes([
-                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-                ]));
+            for (p, b) in positions
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(bits.as_chunks::<8>().0)
+            {
+                let p = u16::from_le_bytes(*p) as usize;
+                let v = f64::from_bits(u64::from_le_bytes(*b));
                 *out.get_mut(start + p)
                     .filter(|_| p < n)
                     .ok_or(DecodeError::Corrupt("alp: exception position"))? = v;
@@ -399,12 +402,17 @@ pub fn decode(input: &[u8], out: &mut Vec<f64>) -> Result<usize> {
                 left_of[i] = dict.get(codes[i] as usize).copied().unwrap_or(u16::MAX);
             }
             let mut patched = [false; VECTOR_SIZE];
-            for (pc, lc) in positions.chunks_exact(2).zip(lefts.chunks_exact(2)) {
-                let pos = u16::from_le_bytes([pc[0], pc[1]]) as usize;
+            for (pc, lc) in positions
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(lefts.as_chunks::<2>().0)
+            {
+                let pos = u16::from_le_bytes(*pc) as usize;
                 if pos >= n {
                     return Err(DecodeError::Corrupt("alp-rd: exception position"));
                 }
-                left_of[pos] = u16::from_le_bytes([lc[0], lc[1]]);
+                left_of[pos] = u16::from_le_bytes(*lc);
                 patched[pos] = true;
             }
             for i in 0..n {

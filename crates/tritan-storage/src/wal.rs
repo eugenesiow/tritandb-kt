@@ -97,7 +97,7 @@ impl Parser {
         mut f: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
         debug_assert!(
-            self.done || self.pos % PAGE == 0,
+            self.done || self.pos.is_multiple_of(PAGE),
             "chunks must be whole pages"
         );
         let mut at = 0usize;

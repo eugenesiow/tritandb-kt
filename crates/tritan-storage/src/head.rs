@@ -403,11 +403,11 @@ impl Head {
         if buf.ts.len() >= policy.chunk_rows && buf.len() < policy.block_rows {
             self.rows -= buf.freeze();
         }
-        if buf.len() >= policy.block_rows || buf.bytes() >= MAX_BUFFER_BYTES {
-            if let Some(b) = sh.buffers.remove(&hour) {
-                self.rows -= b.len();
-                seal.push((series, b));
-            }
+        if (buf.len() >= policy.block_rows || buf.bytes() >= MAX_BUFFER_BYTES)
+            && let Some(b) = sh.buffers.remove(&hour)
+        {
+            self.rows -= b.len();
+            seal.push((series, b));
         }
         if advanced {
             let due: Vec<i64> = sh

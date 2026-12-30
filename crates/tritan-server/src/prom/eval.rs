@@ -193,10 +193,10 @@ impl Ctx<'_> {
                 .time(self.ms_to_units(from)..=self.ms_to_units(to))
                 .fields(metrics.iter().map(|(_, f)| def.fields[*f].name.clone()));
             for (i, m) in tag_matchers.iter().enumerate() {
-                if all_have[i] {
-                    if let Some(vs) = values.remove(m.label.as_str()) {
-                        q = q.filter(TagFilter::In(m.label.clone(), vs.into_iter().collect()));
-                    }
+                if all_have[i]
+                    && let Some(vs) = values.remove(m.label.as_str())
+                {
+                    q = q.filter(TagFilter::In(m.label.clone(), vs.into_iter().collect()));
                 }
             }
             let rows = self

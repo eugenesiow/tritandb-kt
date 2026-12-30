@@ -474,7 +474,7 @@ pub mod read {
             if len == 0 {
                 return (b.len() == 8).then_some((schema?, batches));
             }
-            if len % 8 != 0 {
+            if !len.is_multiple_of(8) {
                 return None;
             }
             let meta = b.get(8..8 + len)?;

@@ -299,16 +299,16 @@ struct Schema {
 
 impl Schema {
     fn load(&mut self, db: &Db, table: &str) -> Result<(), WriteError> {
-        if !self.tables.contains_key(table) {
-            if let Some(def) = db.table(table).map_err(engine_error)? {
-                let fields = def
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| (f.name.clone(), (i, f.column_type)))
-                    .collect();
-                self.tables.insert(table.to_owned(), fields);
-            }
+        if !self.tables.contains_key(table)
+            && let Some(def) = db.table(table).map_err(engine_error)?
+        {
+            let fields = def
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (f.name.clone(), (i, f.column_type)))
+                .collect();
+            self.tables.insert(table.to_owned(), fields);
         }
         Ok(())
     }
@@ -346,13 +346,13 @@ fn stage(
     let mut new: Vec<(&str, Vec<(&str, ColumnType)>)> = Vec::new();
     for p in points.rows() {
         for &(name_id, v) in p.fields {
-            if let Field::U64(u) = v {
-                if i64::try_from(u).is_err() {
-                    return Err(WriteError::Invalid(format!(
-                        "field {:?}: unsigned value {u} exceeds the integer range",
-                        points.name(name_id)
-                    )));
-                }
+            if let Field::U64(u) = v
+                && i64::try_from(u).is_err()
+            {
+                return Err(WriteError::Invalid(format!(
+                    "field {:?}: unsigned value {u} exceeds the integer range",
+                    points.name(name_id)
+                )));
             }
             let ty = column_type(&v);
             let have = match seen.get(&(p.table, name_id)) {

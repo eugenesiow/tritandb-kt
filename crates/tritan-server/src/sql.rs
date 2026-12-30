@@ -1143,10 +1143,9 @@ fn compile_select(
                 Item::Bucket(d) => Some(*d),
                 _ => None,
             }),
-        ) {
-            if a != b {
-                return Err("the selected time_bucket differs from the grouped one".into());
-            }
+        ) && a != b
+        {
+            return Err("the selected time_bucket differs from the grouped one".into());
         }
         let mut aggs = Vec::new();
         let mut index = 0;

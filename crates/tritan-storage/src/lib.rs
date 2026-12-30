@@ -185,6 +185,9 @@ pub enum Error {
     /// An earlier write-path failure left the database in an unknown state: drop it and
     /// reopen, which recovers from the WAL. Never retry an fsync.
     Poisoned,
+    /// Another handle (in this process or another) has the database directory open. Share
+    /// one handle instead: `tritan::Db` clones are cheap.
+    Locked(std::path::PathBuf),
 }
 
 impl fmt::Display for Error {
@@ -194,6 +197,9 @@ impl fmt::Display for Error {
             Error::Corrupt(why) => write!(f, "corrupt data: {why}"),
             Error::Invalid(why) => write!(f, "invalid request: {why}"),
             Error::Poisoned => write!(f, "database poisoned by an earlier I/O failure; reopen it"),
+            Error::Locked(dir) => {
+                write!(f, "{} is open in another handle or process", dir.display())
+            }
         }
     }
 }

@@ -17,9 +17,9 @@
 //! Every random choice comes from one seeded generator, so a failing seed replays exactly,
 //! provided the code under test issues I/O in a deterministic order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tritan_format::io::{Clock, Io, IoFile, parent};
@@ -201,6 +201,22 @@ struct State {
     crashed: bool,
     next_dir: DirId,
     stats: SimStats,
+    /// Paths locked by [`Io::try_lock`]: held in memory, like OS locks, so a crash (the
+    /// process dying) releases them once their holders are dropped.
+    locks: BTreeSet<PathBuf>,
+}
+
+/// A held simulated lock.
+#[derive(Debug)]
+struct SimLock {
+    state: Arc<Mutex<State>>,
+    path: PathBuf,
+}
+
+impl Drop for SimLock {
+    fn drop(&mut self) {
+        lock(&self.state).locks.remove(&self.path);
+    }
 }
 
 fn err(kind: io::ErrorKind, msg: &str) -> io::Error {
@@ -271,6 +287,7 @@ impl SimIo {
                 crashed: false,
                 next_dir: 1,
                 stats: SimStats::default(),
+                locks: BTreeSet::new(),
             })),
         }
     }
@@ -440,6 +457,16 @@ impl IoFile for SimFile {
 
 impl Io for SimIo {
     type File = SimFile;
+
+    fn try_lock(&self, path: &Path) -> io::Result<Option<tritan_format::io::LockGuard>> {
+        if !self.lock().locks.insert(path.to_path_buf()) {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(SimLock {
+            state: Arc::clone(&self.state),
+            path: path.to_path_buf(),
+        })))
+    }
 
     fn create_new(&self, path: &Path) -> io::Result<SimFile> {
         let mut st = self.lock();

@@ -34,6 +34,9 @@ pub trait IoFile: Send + Sync + fmt::Debug {
     fn set_len(&self, len: u64) -> io::Result<()>;
 }
 
+/// An exclusive lock, held until it is dropped.
+pub type LockGuard = Box<dyn fmt::Debug + Send + Sync>;
+
 /// A file system.
 pub trait Io: Send + Sync + fmt::Debug {
     /// File handle type.
@@ -55,6 +58,14 @@ pub trait Io: Send + Sync + fmt::Debug {
     fn list_dir(&self, path: &Path) -> io::Result<Vec<(String, bool)>>;
     /// Makes entries created, renamed or removed in `dir` durable.
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
+
+    /// Takes an exclusive lock on `path` (created if missing), held until the guard is dropped
+    /// and released by the system if the process dies. `Ok(None)` if another holder has it.
+    /// The default locks nothing.
+    fn try_lock(&self, path: &Path) -> io::Result<Option<LockGuard>> {
+        let _ = path;
+        Ok(Some(Box::new(())))
+    }
 
     /// Reads a whole file.
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
@@ -206,6 +217,25 @@ impl Io for StdIo {
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         fs::read(path)
+    }
+
+    /// An OS advisory lock (`flock` on Unix, `LockFileEx` on Windows) on an open file.
+    fn try_lock(&self, path: &Path) -> io::Result<Option<LockGuard>> {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match f.try_lock() {
+            Ok(()) => Ok(Some(Box::new(f))),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            // A file system without locks: run unlocked, as before locks existed.
+            Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {
+                Ok(Some(Box::new(f)))
+            }
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
     }
 }
 

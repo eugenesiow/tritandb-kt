@@ -117,14 +117,14 @@ fn token<'a>(s: &'a str, stops: &[u8], escapes: &[u8]) -> (Cow<'a, str>, &'a str
         let mut out = String::with_capacity(raw.len());
         let mut chars = raw.chars().peekable();
         while let Some(c) = chars.next() {
-            if c == '\\' {
-                if let Some(&n) = chars.peek() {
-                    if n.is_ascii() && escapes.contains(&(n as u8)) {
-                        out.push(n);
-                        chars.next();
-                        continue;
-                    }
-                }
+            if c == '\\'
+                && let Some(&n) = chars.peek()
+                && n.is_ascii()
+                && escapes.contains(&(n as u8))
+            {
+                out.push(n);
+                chars.next();
+                continue;
             }
             out.push(c);
         }

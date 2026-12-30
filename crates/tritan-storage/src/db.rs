@@ -117,7 +117,12 @@ pub struct Db<I: Io = StdIo, C: Clock = SystemClock> {
     /// Days written within the quiet period: when (clock ms).
     written: BTreeMap<i32, i64>,
     stats: DbStats,
+    /// The directory lock, released on drop.
+    _lock: tritan_format::io::LockGuard,
 }
+
+/// The lock file in the database directory.
+const LOCK_FILE: &str = "LOCK";
 
 /// A segment reader, shared with compaction plans.
 type Reader<F> = Arc<SegmentReader<F>>;
@@ -170,6 +175,10 @@ impl<I: Io, C: Clock> Db<I, C> {
         }
         let dir = dir.as_ref().to_path_buf();
         ensure_dir(&io, &dir)?;
+        // One handle per directory: two writers would corrupt it.
+        let lock = io
+            .try_lock(&dir.join(LOCK_FILE))?
+            .ok_or_else(|| Error::Locked(dir.clone()))?;
         ensure_dir(&io, &dir.join(WAL_DIR))?;
         let (manifest, catalog) = match Manifest::load(&io, &dir)? {
             Some(m) => {
@@ -219,6 +228,7 @@ impl<I: Io, C: Clock> Db<I, C> {
             compacted: BTreeSet::new(),
             written: BTreeMap::new(),
             stats: DbStats::default(),
+            _lock: lock,
         };
         db.collect_garbage()?;
         db.load_segments()?;
@@ -293,7 +303,8 @@ impl<I: Io, C: Clock> Db<I, C> {
             .collect();
         for (name, is_dir) in self.io.list_dir(&self.dir)? {
             let path = self.dir.join(&name);
-            if name == tritan_format::manifest::FILE_NAME || name == WAL_DIR {
+            // (Deleting a held lock file would let the next process lock a new one.)
+            if name == tritan_format::manifest::FILE_NAME || name == WAL_DIR || name == LOCK_FILE {
                 continue;
             }
             if is_dir {
@@ -620,15 +631,15 @@ impl<I: Io, C: Clock> Db<I, C> {
                 )));
             }
             for (v, f) in values.iter().zip(fields) {
-                if let Some(v) = v {
-                    if v.column_type() != f.column_type {
-                        return Err(Error::Invalid(format!(
-                            "field {:?} is {:?}, got {:?}",
-                            f.name,
-                            f.column_type,
-                            v.column_type()
-                        )));
-                    }
+                if let Some(v) = v
+                    && v.column_type() != f.column_type
+                {
+                    return Err(Error::Invalid(format!(
+                        "field {:?} is {:?}, got {:?}",
+                        f.name,
+                        f.column_type,
+                        v.column_type()
+                    )));
                 }
             }
             if day_of(ts, self.catalog.precision)? < self.manifest.partition_floor {

@@ -243,7 +243,7 @@ fn route(req: &Request, st: &State, conn: &mut Conn, keep: bool) -> Handled {
             let polls = std::cell::Cell::new(0u32);
             let cancel = || {
                 polls.set(polls.get().wrapping_add(1));
-                polls.get() % 16 == 0 && conn.peer_closed()
+                polls.get().is_multiple_of(16) && conn.peer_closed()
             };
             Handled::Whole(influx::query_v1(req, st, &cancel))
         }
@@ -251,7 +251,7 @@ fn route(req: &Request, st: &State, conn: &mut Conn, keep: bool) -> Handled {
             let polls = std::cell::Cell::new(0u32);
             let cancel = || {
                 polls.set(polls.get().wrapping_add(1));
-                polls.get() % 16 == 0 && conn.peer_closed()
+                polls.get().is_multiple_of(16) && conn.peer_closed()
             };
             match prom::route(req, st, &cancel) {
                 Some(r) => Handled::Whole(r),
@@ -553,7 +553,7 @@ fn sql_query(req: &Request, st: &State, conn: &mut Conn, keep: bool) -> Handled 
     let polls = std::cell::Cell::new(0u32);
     let cancel = || {
         polls.set(polls.get().wrapping_add(1));
-        polls.get() % 16 == 0 && conn.peer_closed()
+        polls.get().is_multiple_of(16) && conn.peer_closed()
     };
     let batches = match db.query_with(&plan.query, &cancel) {
         Ok(rows) => rows.collect(),

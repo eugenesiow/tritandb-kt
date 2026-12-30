@@ -169,7 +169,7 @@ fn vector_decoders_never_panic_on_mutations() {
                 if !m.is_empty() {
                     let i = (rng.next() as usize) % m.len();
                     m[i] ^= 1 << (rng.next() % 8);
-                    if rng.next() % 4 == 0 {
+                    if rng.next().is_multiple_of(4) {
                         m.truncate(i);
                     }
                 }

@@ -453,3 +453,39 @@ fn quiet_period_defers_until_the_day_rests() {
     assert_eq!(db.compact().unwrap(), 0, "close compacted the day");
     assert_eq!(rows_on_day(&db), Some(Value::I64(6 * 360)));
 }
+
+#[test]
+fn one_handle_per_directory() {
+    let dir = std::env::temp_dir().join(format!("tritan-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir, Options::default()).unwrap();
+    // A second open (its own file handle, as another process would have) is refused, even
+    // after the first open ran its cleanup of unlisted files.
+    match Db::open(&dir, Options::default()) {
+        Err(Error::Locked(d)) => assert_eq!(d, dir),
+        other => panic!("expected Locked, got {other:?}"),
+    }
+    // Clones share the one handle.
+    let db2 = db.clone();
+    db2.create_table("m", &[("v", ColumnType::I64)]).unwrap();
+    db.close().unwrap();
+    // Closing releases the lock.
+    let db = Db::open(&dir, Options::default()).unwrap();
+    assert!(db.table("m").unwrap().is_some());
+    drop(db); // dropping without close releases it too
+    let db = Db::open(&dir, Options::default()).unwrap();
+    db.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn simulated_disk_locks_too() {
+    let (io, clock) = (SimIo::new(3), SimClock::new(T0));
+    let db = Db::open_with(io.clone(), clock.clone(), "db", Options::default()).unwrap();
+    assert!(matches!(
+        Db::open_with(io.clone(), clock.clone(), "db", Options::default()),
+        Err(Error::Locked(_))
+    ));
+    db.close().unwrap();
+    Db::open_with(io, clock, "db", Options::default()).unwrap();
+}

@@ -621,12 +621,11 @@ impl P {
                 if lower == "nan" {
                     return Ok(Expr::Num(f64::NAN));
                 }
-                if let Some(op) = AggOp::from_name(&lower) {
-                    if matches!(self.peek(), Some(Tok::Sym("(")))
-                        || matches!(self.peek(), Some(Tok::Ident(k)) if k == "by" || k == "without")
-                    {
-                        return self.aggregation(op);
-                    }
+                if let Some(op) = AggOp::from_name(&lower)
+                    && (matches!(self.peek(), Some(Tok::Sym("(")))
+                        || matches!(self.peek(), Some(Tok::Ident(k)) if k == "by" || k == "without"))
+                {
+                    return self.aggregation(op);
                 }
                 if matches!(self.peek(), Some(Tok::Sym("("))) {
                     self.at += 1;

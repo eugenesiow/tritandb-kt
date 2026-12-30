@@ -151,8 +151,8 @@ pub fn unpack(input: &[u8], n: usize, width: u32, out: &mut [u64; VECTOR_SIZE]) 
         return Err(DecodeError::Corrupt("bitpack: payload length mismatch"));
     }
     let mut packed = [0u64; VECTOR_SIZE];
-    for (w, c) in packed.iter_mut().zip(input.chunks_exact(8)) {
-        *w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+    for (w, c) in packed.iter_mut().zip(input.as_chunks::<8>().0) {
+        *w = u64::from_le_bytes(*c);
     }
     let packed = &packed[..words];
     if n == VECTOR_SIZE {
