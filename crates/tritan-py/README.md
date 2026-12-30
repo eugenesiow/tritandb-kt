@@ -70,4 +70,6 @@ python -m venv .venv && . .venv/bin/activate
 pip install maturin
 maturin develop --release
 python -m unittest discover -s tests
+pip install pyarrow pandas polars    # optional: also runs the interop and zero-copy tests
+python -m unittest discover -s tests
 ```

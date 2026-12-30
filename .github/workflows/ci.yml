@@ -57,7 +57,13 @@ jobs:
           . .venv/bin/activate
           pip install maturin
           maturin develop --release
-      - run: .venv/bin/python -m unittest discover -s tests -v
+      - name: tests (no optional dependencies)
+        run: .venv/bin/python -m unittest discover -s tests -v
+      - name: tests with pyarrow, pandas and Polars (zero-copy check included)
+        run: |
+          .venv/bin/pip install pyarrow pandas polars
+          .venv/bin/python -c "import pyarrow, pandas, polars; print(pyarrow.__version__, pandas.__version__, polars.__version__)"
+          .venv/bin/python -m unittest discover -s tests -v
 
   msrv:
     name: MSRV (rust-version in Cargo.toml) + package

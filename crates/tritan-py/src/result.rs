@@ -415,6 +415,27 @@ impl Result {
         Ok(self.fetchall(py)?.try_iter()?.into_any())
     }
 
+    /// Test hook: the address of each column's first data buffer in the first batch (values,
+    /// or offsets for strings), so tests can check that Arrow consumers did not copy.
+    fn _value_addresses(&self) -> PyResult<Vec<usize>> {
+        let batches = self
+            .batches
+            .lock()
+            .map_err(|_| InternalError::new_err("result lock poisoned"))?;
+        let first = batches.as_ref().and_then(|b| b.first());
+        Ok(first.map_or_else(Vec::new, |b| {
+            b.columns()
+                .iter()
+                .map(|c| {
+                    c.to_data()
+                        .buffers()
+                        .first()
+                        .map_or(0, |x| x.as_ptr() as usize)
+                })
+                .collect()
+        }))
+    }
+
     fn __repr__(&self) -> String {
         let state = match self.batches.lock() {
             Ok(b) if b.is_some() => "",

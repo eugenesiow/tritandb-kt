@@ -234,11 +234,10 @@ Most of these need a **SQLAlchemy dialect** too, which is a separate piece of wo
 - One of them is the Arrow round trip `Result` → C stream → `Db.write`, which exercises export and import through the C Data Interface without pyarrow.
 - Another opens the directory from a second process and expects a lock error.
 - Tests that need pyarrow, pandas or Polars skip when those packages are missing.
-- CI runs the suite on Linux and macOS with Python 3.10 and 3.14.
+- CI runs the suite on Linux and macOS with Python 3.10 and 3.14, first without them and then with them. Python 3.10 gets older pyarrow and pandas releases (pandas 3 needs 3.11), so both old and new versions are covered. Local run: pyarrow 27.0, pandas 3.1, Polars 2.2.
+- **Zero copy, verified:** the test `test_results_reach_pyarrow_without_a_copy` compares each column's data-buffer address in Rust (`Result._value_addresses()`, a test hook) with the address pyarrow reports after importing the stream. They are equal for time, tag (offsets), float and integer columns.
 
 **Still open for the M5b gate (Python):**
-- The pyarrow, pandas and Polars tests in CI.
-- A zero-copy check by buffer address.
 - Wheels: manylinux, musllinux, macOS and `cp314t`, plus PyPI trusted publishing.
 - The overhead benchmark against Rust.
 - The shared conformance suite (§8).

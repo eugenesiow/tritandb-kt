@@ -349,6 +349,17 @@ class WithPyArrow(Base):
                          [pa.string(), pa.float64(), pa.int64(), pa.bool_()])
         self.assertEqual(t.num_rows, 12)
 
+    def test_results_reach_pyarrow_without_a_copy(self):
+        import pyarrow as pa
+
+        self.db.write_lp(LP)
+        r = self.db.sql("SELECT time, station, temp, wind, ok FROM weather")
+        ours = r._value_addresses()
+        t = pa.RecordBatchReader.from_stream(r).read_next_batch()
+        # pyarrow's buffers: [validity, values] (or [validity, offsets, data] for strings).
+        theirs = [t.column(i).buffers()[1].address for i in range(t.num_columns)]
+        self.assertEqual(theirs, ours)
+
     def test_write_from_pyarrow(self):
         import pyarrow as pa
 
