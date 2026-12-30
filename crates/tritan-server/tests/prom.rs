@@ -504,3 +504,53 @@ fn remote_read_returns_samples() {
         ]
     );
 }
+
+#[test]
+fn metric_names_are_dropped_at_the_end() {
+    let ts = TestServer::new();
+    load(&ts);
+    let t = T0 + 300_000;
+    let names = |v: &[(Json, f64)]| -> Vec<Option<String>> {
+        let mut n: Vec<Option<String>> = v.iter().map(|(m, _)| label(m, "__name__")).collect();
+        n.sort();
+        n
+    };
+    // `by (__name__)` sees the names of series a function has marked (as TSBS queries do).
+    let v = instant(
+        &ts,
+        r#"max(max_over_time({__name__=~"http_requests_total|temp", job="api"}[1m])) by (__name__)"#,
+        t,
+    );
+    assert_eq!(
+        names(&v),
+        [Some("http_requests_total".into()), Some("temp".into())]
+    );
+    // Functions, arithmetic and unary minus still drop the name; a filter keeps it.
+    for q in [
+        "rate(http_requests_total[1m])",
+        "http_requests_total * 2",
+        "-temp",
+        "sum by (job) (temp)",
+    ] {
+        assert_eq!(
+            names(&instant(&ts, q, t)),
+            vec![None; instant(&ts, q, t).len()],
+            "{q}"
+        );
+        assert!(!instant(&ts, q, t).is_empty(), "{q}");
+    }
+    assert_eq!(names(&instant(&ts, "temp > 0", t)), [Some("temp".into())]);
+    // Two series that become one label set once the name goes: refused, as in Prometheus.
+    let r = ts.req(
+        "GET",
+        &format!(
+            "/api/v1/query?query={}&time={}",
+            enc(r#"max_over_time({__name__=~"http_requests_total|temp", job="api"}[1m])"#),
+            t as f64 / 1000.0
+        ),
+        &[],
+        b"",
+    );
+    assert_eq!(r.status, 422, "{}", r.text());
+    assert!(r.text().contains("same labelset"), "{}", r.text());
+}

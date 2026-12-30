@@ -24,6 +24,9 @@ pub struct Series {
     pub labels: Labels,
     /// Value per step.
     pub values: Vec<Option<f64>>,
+    /// The metric name is to be dropped at the end of evaluation (Prometheus 3's delayed name
+    /// removal: `by (__name__)` still sees it).
+    pub drop_name: bool,
 }
 
 /// The value of an expression.
@@ -99,7 +102,7 @@ impl Ctx<'_> {
                 Val::Vector(v) => Val::Vector(
                     v.into_iter()
                         .map(|mut s| {
-                            drop_name(&mut s.labels);
+                            s.drop_name = true;
                             s.values.iter_mut().flatten().for_each(|x| *x = -*x);
                             s
                         })
@@ -214,7 +217,11 @@ impl Ctx<'_> {
                 });
             }
             if values.iter().any(Option::is_some) {
-                out.push(Series { labels, values });
+                out.push(Series {
+                    labels,
+                    values,
+                    drop_name: false,
+                });
             }
         }
         Ok(Val::Vector(out))
@@ -228,7 +235,7 @@ impl Ctx<'_> {
         let from = self.start - sel.offset_ms - range + 1;
         let to = self.t(self.steps - 1) - sel.offset_ms;
         let mut out = Vec::new();
-        for (mut labels, samples) in self.select(sel, from, to)? {
+        for (labels, samples) in self.select(sel, from, to)? {
             let samples: Vec<(i64, f64)> = samples.into_iter().filter(|s| !is_stale(s.1)).collect();
             let mut values = Vec::with_capacity(self.steps);
             let (mut lo, mut hi) = (0, 0);
@@ -247,10 +254,11 @@ impl Ctx<'_> {
                 });
             }
             if values.iter().any(Option::is_some) {
-                if !keep_name {
-                    drop_name(&mut labels);
-                }
-                out.push(Series { labels, values });
+                out.push(Series {
+                    labels,
+                    values,
+                    drop_name: !keep_name,
+                });
             }
         }
         Ok(Val::Vector(out))
@@ -415,6 +423,7 @@ impl Ctx<'_> {
                 Ok(Val::Vector(vec![Series {
                     labels: Vec::new(),
                     values: s.into_iter().map(Some).collect(),
+                    drop_name: false,
                 }]))
             }
             "time" => {
@@ -454,7 +463,11 @@ impl Ctx<'_> {
                     .map(|i| (!v.iter().any(|s| s.values[i].is_some())).then_some(1.0))
                     .collect();
                 Ok(Val::Vector(if values.iter().any(Option::is_some) {
-                    vec![Series { labels, values }]
+                    vec![Series {
+                        labels,
+                        values,
+                        drop_name: false,
+                    }]
                 } else {
                     Vec::new()
                 }))
@@ -512,6 +525,7 @@ impl Ctx<'_> {
                 .map(|s| Series {
                     labels: s.labels.clone(),
                     values: vec![None; self.steps],
+                    drop_name: s.drop_name,
                 })
                 .collect();
             for members in groups.values() {
@@ -571,7 +585,11 @@ impl Ctx<'_> {
                 }));
             }
             if values.iter().any(Option::is_some) {
-                out.push(Series { labels, values });
+                out.push(Series {
+                    labels,
+                    values,
+                    drop_name: false,
+                });
             }
         }
         Ok(Val::Vector(out))
@@ -701,14 +719,47 @@ fn resolve_name(
     Ok(None)
 }
 
-fn drop_name(l: &mut Labels) {
-    l.retain(|(k, _)| k != "__name__");
+/// Ends evaluation: drops the metric names marked for removal; series whose labels then
+/// coincide merge, unless both have a value at one step (Prometheus: "vector cannot contain
+/// metrics with the same labelset").
+pub fn finish(v: Vec<Series>) -> Result<Vec<Series>, String> {
+    let mut out: BTreeMap<Labels, Vec<Option<f64>>> = BTreeMap::new();
+    for mut s in v {
+        if s.drop_name {
+            s.labels.retain(|(k, _)| k != "__name__");
+        }
+        match out.get_mut(&s.labels) {
+            None => {
+                out.insert(s.labels, s.values);
+            }
+            Some(acc) => {
+                for (a, x) in acc.iter_mut().zip(s.values) {
+                    if x.is_some() {
+                        if a.is_some() {
+                            return Err(
+                                "vector cannot contain metrics with the same labelset".into()
+                            );
+                        }
+                        *a = x;
+                    }
+                }
+            }
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|(labels, values)| Series {
+            labels,
+            values,
+            drop_name: false,
+        })
+        .collect())
 }
 
 fn map_values(v: Vec<Series>, f: impl Fn(f64, usize) -> Option<f64>) -> Vec<Series> {
     v.into_iter()
         .filter_map(|mut s| {
-            drop_name(&mut s.labels);
+            s.drop_name = true;
             for (i, x) in s.values.iter_mut().enumerate() {
                 *x = x.and_then(|v| f(v, i));
             }
@@ -872,7 +923,7 @@ fn vector_scalar(
     v.into_iter()
         .filter_map(|mut ser| {
             if !op.is_comparison() || return_bool {
-                drop_name(&mut ser.labels);
+                ser.drop_name = true;
             }
             for (i, x) in ser.values.iter_mut().enumerate() {
                 *x = x.and_then(|v| {
@@ -933,6 +984,7 @@ fn set_op(op: BinOp, a: Vec<Series>, b: Vec<Series>, m: &Matching, steps: usize)
             out.push(Series {
                 labels: s.labels.clone(),
                 values,
+                drop_name: s.drop_name,
             });
         }
     }
@@ -951,6 +1003,7 @@ fn set_op(op: BinOp, a: Vec<Series>, b: Vec<Series>, m: &Matching, steps: usize)
                 out.push(Series {
                     labels: s.labels.clone(),
                     values,
+                    drop_name: s.drop_name,
                 });
             }
         }
@@ -973,7 +1026,7 @@ fn vector_vector(
     };
     let sig_one: Vec<Labels> = one.iter().map(|s| signature(&s.labels, m)).collect();
     let sig_many: Vec<Labels> = many.iter().map(|s| signature(&s.labels, m)).collect();
-    let mut out: BTreeMap<Labels, Vec<Option<f64>>> = BTreeMap::new();
+    let mut out: BTreeMap<(Labels, bool), Vec<Option<f64>>> = BTreeMap::new();
     for step in 0..steps {
         // Signature -> the one-side series with a value now.
         let mut idx: BTreeMap<&Labels, usize> = BTreeMap::new();
@@ -1011,9 +1064,7 @@ fn vector_vector(
                 v
             };
             let mut labels = s.labels.clone();
-            if !op.is_comparison() || return_bool {
-                drop_name(&mut labels);
-            }
+            let drop = s.drop_name || !op.is_comparison() || return_bool;
             match &m.group {
                 None => match &m.on {
                     Some((true, keys)) => labels.retain(|(k, _)| keys.contains(k)),
@@ -1030,12 +1081,17 @@ fn vector_vector(
                     labels.sort();
                 }
             }
-            out.entry(labels).or_insert_with(|| vec![None; steps])[step] = Some(v);
+            out.entry((labels, drop))
+                .or_insert_with(|| vec![None; steps])[step] = Some(v);
         }
     }
     Ok(out
         .into_iter()
-        .map(|(labels, values)| Series { labels, values })
+        .map(|((labels, drop_name), values)| Series {
+            labels,
+            values,
+            drop_name,
+        })
         .collect())
 }
 
@@ -1073,7 +1129,11 @@ fn histogram_quantile(q: &[f64], v: Vec<Series>, steps: usize) -> Vec<Series> {
             })
             .collect();
         if values.iter().any(Option::is_some) {
-            out.push(Series { labels, values });
+            out.push(Series {
+                labels,
+                values,
+                drop_name: false,
+            });
         }
     }
     out

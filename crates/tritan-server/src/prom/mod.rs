@@ -303,7 +303,10 @@ fn query(req: &Request, st: &State, range: bool, cancel: &dyn Fn() -> bool) -> R
         lookback,
         cancel,
     };
-    let val = match ctx.eval(&expr) {
+    let val = match ctx.eval(&expr).and_then(|v| match v {
+        Val::Vector(v) => eval::finish(v).map(Val::Vector),
+        v => Ok(v),
+    }) {
         Ok(v) => v,
         Err(e) => {
             st.metrics.inc(&st.metrics.query_errors);
