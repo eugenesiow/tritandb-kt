@@ -4,3 +4,5 @@
 /crates/tritan-py/.venv/
 __pycache__/
 *.so
+.env
+/.claude/worktrees/
