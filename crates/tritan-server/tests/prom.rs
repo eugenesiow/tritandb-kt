@@ -554,3 +554,27 @@ fn metric_names_are_dropped_at_the_end() {
     assert_eq!(r.status, 422, "{}", r.text());
     assert!(r.text().contains("same labelset"), "{}", r.text());
 }
+
+#[test]
+fn selectors_match_series_missing_a_label() {
+    let ts = TestServer::new();
+    let s = |inst: Option<&str>, v: f64| {
+        let mut l = vec![("__name__", "up"), ("job", "j")];
+        if let Some(i) = inst {
+            l.push(("instance", i));
+        }
+        Series {
+            labels: labels(&l),
+            samples: vec![(T0, v)],
+        }
+    };
+    let r = remote_write(&ts, &[s(Some("i1"), 1.0), s(Some("i2"), 2.0), s(None, 3.0)]);
+    assert_eq!(r.status, 204, "{}", r.text());
+    let sum = |q: &str| -> f64 { instant(&ts, q, T0).iter().map(|(_, x)| x).sum() };
+    // A missing label has the value "": these must reach the series without `instance`.
+    assert_eq!(sum(r#"up{instance=~"i1|"}"#), 4.0);
+    assert_eq!(sum(r#"up{instance=""}"#), 3.0);
+    assert_eq!(sum(r#"up{instance!="i2"}"#), 4.0);
+    assert_eq!(sum(r#"up{instance=~"i.*"}"#), 3.0);
+    assert_eq!(sum(r#"{__name__="up", job="j"}"#), 6.0);
+}

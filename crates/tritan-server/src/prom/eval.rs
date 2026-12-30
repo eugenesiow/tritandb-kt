@@ -12,7 +12,7 @@
 
 use super::parse::{AggOp, BinOp, Expr, Grouping, MatchOp, Matcher, Matching, Selector};
 use std::collections::BTreeMap;
-use tritan::{ColumnType, Db, TagFilter, Value};
+use tritan::{Array, ColumnType, Db, Query, TagFilter, Values};
 
 /// Labels, sorted by name.
 pub type Labels = Vec<(String, String)>;
@@ -141,59 +141,87 @@ impl Ctx<'_> {
     ) -> Result<Vec<(Labels, Samples)>, String> {
         let mut out = Vec::new();
         let mut loaded = 0usize;
-        for (metric, table, field, ty) in resolve(self.db, &sel.matchers)? {
-            // Push equality matchers on tags down to the catalog.
-            let filters: Vec<TagFilter> = sel
-                .matchers
-                .iter()
-                .filter(|m| m.label != "__name__" && m.op == MatchOp::Eq && !m.value.is_empty())
-                .map(|m| TagFilter::Eq(m.label.clone(), m.value.clone()))
-                .collect();
-            let series = self
+        // The selected metrics, per table: one columnar query per table reads them all.
+        let mut tables: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
+        for (metric, table, field, _) in resolve(self.db, &sel.matchers)? {
+            tables.entry(table).or_default().push((metric, field));
+        }
+        let tag_matchers: Vec<&Matcher> = sel
+            .matchers
+            .iter()
+            .filter(|m| m.label != "__name__")
+            .collect();
+        for (table, metrics) in tables {
+            let Some(def) = self.db.table(&table).map_err(|e| e.to_string())? else {
+                continue;
+            };
+            // The series the label matchers select, and tag filters that keep the scan to them:
+            // equalities, plus for each matched label the values the selected series have
+            // (exact when every selected series has the label).
+            let mut ids = std::collections::BTreeSet::new();
+            let mut values: BTreeMap<&str, std::collections::BTreeSet<String>> = BTreeMap::new();
+            let mut all_have = vec![true; tag_matchers.len()];
+            for (id, tags) in self
                 .db
-                .series_list(&table, &filters)
-                .map_err(|e| e.to_string())?;
-            for (id, tags) in series {
-                if !sel
-                    .matchers
+                .series_list(&table, &[])
+                .map_err(|e| e.to_string())?
+            {
+                let value_of = |k: &str| tags.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+                if !tag_matchers
                     .iter()
-                    .filter(|m| m.label != "__name__")
-                    .all(|m| {
-                        m.matches(
-                            tags.iter()
-                                .find(|(k, _)| *k == m.label)
-                                .map_or("", |(_, v)| v.as_str()),
-                        )
-                    })
+                    .all(|m| m.matches(value_of(&m.label).unwrap_or("")))
                 {
                     continue;
                 }
-                if (self.cancel)() {
-                    return Err("query cancelled".into());
+                ids.insert(id);
+                for (i, m) in tag_matchers.iter().enumerate() {
+                    match value_of(&m.label) {
+                        Some(v) => {
+                            values
+                                .entry(m.label.as_str())
+                                .or_default()
+                                .insert(v.to_owned());
+                        }
+                        None => all_have[i] = false,
+                    }
                 }
-                let rows = self
-                    .db
-                    .scan(id, self.ms_to_units(from), self.ms_to_units(to))
-                    .map_err(|e| e.to_string())?;
-                let mut samples = Vec::with_capacity(rows.len());
-                for r in rows {
-                    let v = match r.values.get(field) {
-                        Some(Some(Value::F64(x))) => *x,
-                        Some(Some(Value::I64(x))) => *x as f64,
-                        Some(Some(Value::Bool(x))) => f64::from(u8::from(*x)),
-                        _ => continue,
-                    };
-                    samples.push((self.units_to_ms(r.ts), v));
+            }
+            if ids.is_empty() {
+                continue;
+            }
+            let mut q = Query::table(&table)
+                .time(self.ms_to_units(from)..=self.ms_to_units(to))
+                .fields(metrics.iter().map(|(_, f)| def.fields[*f].name.clone()));
+            for (i, m) in tag_matchers.iter().enumerate() {
+                if all_have[i] {
+                    if let Some(vs) = values.remove(m.label.as_str()) {
+                        q = q.filter(TagFilter::In(m.label.clone(), vs.into_iter().collect()));
+                    }
                 }
-                let _ = ty;
-                loaded += samples.len();
-                if loaded > MAX_SAMPLES {
-                    return Err(format!("the query would load over {MAX_SAMPLES} samples"));
+            }
+            let rows = self
+                .db
+                .query_with(&q, self.cancel)
+                .map_err(|e| e.to_string())?;
+            for b in rows.collect() {
+                if !b.series.is_some_and(|id| ids.contains(&id)) {
+                    continue;
                 }
-                let mut labels: Labels = tags;
-                labels.push(("__name__".into(), metric.clone()));
-                labels.sort();
-                out.push((labels, samples));
+                let ts: Vec<i64> = b.ts.iter().map(|&t| self.units_to_ms(t)).collect();
+                for ((metric, _), col) in metrics.iter().zip(&b.columns) {
+                    let samples = samples_of(&ts, col);
+                    if samples.is_empty() {
+                        continue;
+                    }
+                    loaded += samples.len();
+                    if loaded > MAX_SAMPLES {
+                        return Err(format!("the query would load over {MAX_SAMPLES} samples"));
+                    }
+                    let mut labels: Labels = b.tags.clone();
+                    labels.push(("__name__".into(), metric.clone()));
+                    labels.sort();
+                    out.push((labels, samples));
+                }
             }
         }
         Ok(out)
@@ -661,6 +689,23 @@ fn resolve(
         .into_iter()
         .filter(|(n, ..)| names.iter().all(|m| m.matches(n)))
         .collect())
+}
+
+/// A column's non-null values as samples (integers and booleans as floats).
+fn samples_of(ts: &[i64], col: &Array) -> Samples {
+    let valid = |i: usize| col.validity.as_ref().is_none_or(|v| v[i]);
+    let pick = |f: &dyn Fn(usize) -> f64| -> Samples {
+        (0..ts.len())
+            .filter(|&i| valid(i))
+            .map(|i| (ts[i], f(i)))
+            .collect()
+    };
+    match &col.values {
+        Values::F64(v) => pick(&|i| v[i]),
+        Values::I64(v) => pick(&|i| v[i] as f64),
+        Values::Bool(v) => pick(&|i| f64::from(u8::from(v[i]))),
+        Values::Str(_) => Vec::new(),
+    }
 }
 
 fn numeric(t: ColumnType) -> bool {
