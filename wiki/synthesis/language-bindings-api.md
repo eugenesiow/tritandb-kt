@@ -132,7 +132,7 @@ for await (const batch of db.stream(sql)) { ... }   // streaming, with backpress
 ```
 - **Async by default.** Opening, writing, querying, syncing and checkpointing return Promises backed by napi-rs `AsyncTask`, so they run on the libuv thread pool and accept an `AbortSignal`. Writer `append` is synchronous because it only buffers in memory; only `commit` touches disk.
 - **Typed-array columns.** Numeric columns are handed to JS as external `Float64Array`/`BigInt64Array`/`Uint8Array` views of Rust memory, without copying. Strings are copied, because JS strings must be.
-- **Runtimes.** Node 20, 22 and 24 LTS through Node-API, which also covers Bun and Deno's npm compatibility. CI tests Node; Bun and Deno are best-effort.
+- **Runtimes.** The maintained Node lines through Node-API, which also covers Bun and Deno's npm compatibility. CI tests Node; Bun and Deno are best-effort. (Updated 2026-12-30: Node 20 reached end of life in April 2026, so the package needs Node 22+, and CI runs 22, 24 and 26.)
 
 ## 6. Rust prerequisites (do in M5 so M5b only wraps)
 1. **Shared SQL and line protocol.** Move `sql.rs`, `timefmt.rs` and `lp.rs` from `tritan-server` into a core-side crate (`tritan-sql`), so the server and both bindings share one dialect and one parser. Add **bound parameters** (`$name` and positional `$1`, values typed as in §3) so no caller has to build SQL strings from user input. The server's `/api/v1/sql` gets them too, and the DB-API `paramstyle` later maps onto them. It keeps the `regex-lite` dependency it has now, which stays out of `tritan` itself. **Done (2026-12-30):** `tritan-sql` (crate root = the SQL/InfluxQL compiler, with `lp` and `timefmt`); `Params` binds `$1`/`$name` as literal tokens that only constant positions accept, so a value can never become query text; the server takes InfluxDB-style `params` (JSON object or array) on every query endpoint.
@@ -297,6 +297,74 @@ Most of these need a **SQLAlchemy dialect** too, which is a separate piece of wo
   - connect/close races;
   - on free-threaded builds, the GIL stays off under that load.
 - Found on the way: `SELECT count(v)` on a table with no series returns no row, not a row with 0. With no series there is no group. SQL databases return 0, so this is worth revisiting in the engine.
+
+## 12. Progress: Node v1 slice (2026-12-30)
+`crates/tritan-node` (branch `rebuild/m5b`). Like the Python binding, it sits outside the Cargo workspace, with its own lock file. It has two layers:
+- **The native core (Rust, napi-rs 3):** `open`, `NativeDb`, `NativeWriter` and `NativeResult`.
+  - Every call that touches disk or runs a query is an `AsyncTask` on the libuv pool.
+  - Panics become `TRITAN_INTERNAL`.
+- **The public API (`index.js`, plus `index.mjs` and `index.d.ts`):**
+  - `open`, `Db`, `Writer`, `transaction(fn)`, the `Query` builder and its aggregates, `Result`, `TritanError` and `AbortError`;
+  - time and duration conversion;
+  - `Symbol.asyncDispose`.
+- A local build needs only cargo (`scripts/build.mjs`); `native.js` loads a local build or the platform package.
+
+**Shared with Python, by moving it into `tritan-sql`:**
+- `handle::connect`: one handle per directory and process. Worker threads share it too, because the registry is process-wide.
+- `table_info`, `query_plan`, and `ingest::write_lp` / `ensure_schema`.
+- The builder travels as the conformance suite's JSON steps. One Rust function maps them to a `Query`.
+
+**Departures from §5, and why:**
+- **Error codes travel as a message prefix** (`"TRITAN_SQL: ..."`). The JS layer turns the prefix into `err.code`, because an `AsyncTask` can reject only with napi's own statuses.
+- **Arrow in reads only what the server's IPC writer writes:** int64, float64, bool, utf8 and UTC timestamps, without compression or dictionaries. This reuses `tritan-server`'s reader instead of adding `arrow-ipc` and `flatbuffers`. A general reader is the next step if apache-arrow users need other types.
+- **Columnar writes also take plain objects of columns** (typed arrays or arrays, nulls allowed), so writing needs no Arrow.
+- **Results can be read any number of times** (rows, columns, IPC), unlike Python's one-shot stream. Node has no consuming protocol to honour.
+  - `getColumns()` gives `BigInt64Array` and `Float64Array` over Rust memory (`napi` external buffers), plus a separate `getNulls()`.
+  - `getRows()` gives Dates, which are millisecond-precise; `getColumns()` keeps exact units.
+- **No `stream()` yet:** results come whole, as in Python.
+
+**Strings cross dictionary-encoded** in both directions: each distinct value once, plus `Uint32Array` codes. Writes encode every string column in JS; results encode tag columns.
+- On ingest this took Node from 4.51 to 5.92 M rows/s: 100k-row chunks had paid one JS-to-Rust string conversion per row.
+
+**Cancellation:**
+- `AbortSignal` sets a flag that the query's cancel hook polls between series.
+- A signal that has already aborted rejects before the query starts.
+- Measured: 20 of 20 queries aborted about 2.3 ms after the signal, against 41 ms for the full query (1M rows, 5,000 series).
+
+**Tests (`node --test test/`, 81):**
+- The 50 conformance cases through the public API, builder included. The runner parses the cases with `JSON.parse`'s source text, so `1` arrives as an i64 bigint and `1.0` as an f64, as the format requires. Mutating a case fails the runner.
+- 24 API tests:
+  - handles, precision, and a lock against another process;
+  - transactions and rollbacks;
+  - time forms, and safe-integer coercion into i64 fields;
+  - columnar and IPC writes, and line protocol;
+  - parameters, including Dates;
+  - error codes and aborts;
+  - result forms after `close()`;
+  - 64 concurrent queries;
+  - 4 worker threads writing through the shared handle.
+- CI: Linux on Node 22, 24 and 26, macOS on 24, and the MSRV check.
+
+**Overhead against Rust** (our measurements, Apple M, 2026-12-30). Same data and queries as §11: `bench/overhead.mjs` against `bulk_ingest` and `cold_query 50 2 1`.
+
+| Path | Rust | Node | Python (§11) |
+|---|---|---|---|
+| Bulk ingest, 100k-row chunks | 7.36 M rows/s (`abort`); about 6.9 (`unwind`) | 5.92 M rows/s | 6.2–6.5 M rows/s |
+| Cold raw 1 h (3,600 rows), p50 | 50 µs | 190–220 µs | 120–160 µs |
+| Cold 1-min buckets (60 rows), p50 | 97 µs | 150–220 µs | 126–176 µs |
+| Cold whole-hour aggregate, p50 | 43 µs | 90–110 µs | 70–117 µs |
+
+- Ingest is about 14% behind the like-for-like `unwind` build: over the 10% target.
+  - Each chunk copies its tag strings once in JS (`Map` lookups to build the dictionary).
+  - Each chunk also fetches the table's schema (`db.table`) to coerce numbers into i64 fields.
+- Queries carry about 50 µs of fixed cost (scheduling on the libuv pool and settling the Promise) plus building the columns.
+
+**Still open for the M5b gate (Node):**
+- npm packaging: `@tritandb/<platform>` packages built in CI (napi-rs CLI or a matrix like `python-wheels.yml`), then publishing with npm provenance. Needs an npm account and a trusted-publisher setup.
+- Leak tests (`--expose-gc`).
+- Closing the ingest gap.
+- `tsc --noEmit` on the examples.
+- A general Arrow IPC reader.
 
 ## Relevance to a lightweight TSDB
 - **Adopt:** Arrow-first results (the PyCapsule protocol in Python), columnar bulk writes, transactions as context managers or callbacks, and typed stubs.

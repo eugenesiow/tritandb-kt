@@ -174,3 +174,7 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2026-12-30] build | Lifetime, leak and thread tests (M5b)
 - `crates/tritan-py/tests/test_lifetime.py`, 15 cases: writer and result lifetimes, steady memory over 800 rounds of each workload (checked against an injected leak), and 8+3 threads on one `Db`. The free-threaded case runs on CI's `cp314t` wheels. [[language-bindings-api]] §11.
+
+## [2026-12-30] build | Node binding v1 (M5b)
+- `crates/tritan-node`: a napi-rs native core plus a JS API (ESM, CJS and `.d.ts`). It passes the 50 conformance cases and 24 API tests. Strings cross the boundary dictionary-encoded. Overhead: ingest 5.92 M rows/s (Rust 7.36), a raw 1 h query about 200 µs (Rust 50). [[language-bindings-api]] §12.
+- `tritan-sql::handle` now holds the one-handle-per-directory registry, used by both bindings. The server can return a result as an in-memory Arrow IPC stream.

@@ -12,6 +12,17 @@ release; breaking changes are listed under each release.
   output layout of a builder query) and the `ingest` module (`write_lp`, `ensure_schema`,
   `positions`, `convert_ts`, `type_name`). Additive; no behaviour changes.
 - Python: lifetime, leak and many-thread tests (`tests/test_lifetime.py`).
+- **Node binding** (`crates/tritan-node`, the future `tritandb` npm package; built from source
+  for now):
+  - Promise-based `open`, writers, `transaction`, columnar and Arrow IPC writes, line
+    protocol, SQL with bound parameters, the `Query` builder, `latest`, and `AbortSignal`
+    cancellation.
+  - Results come as rows, typed-array columns or Arrow IPC.
+  - Errors carry `TRITAN_*` codes.
+  - It runs the shared conformance suite.
+- `tritan-sql` also gains `handle` (one shared database handle per directory and process,
+  now used by both bindings). `tritan-server` gains `output::arrow_stream`, a result as one
+  Arrow IPC stream in memory.
 
 ## 0.2.1 (2026-12-30)
 
