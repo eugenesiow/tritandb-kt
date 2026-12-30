@@ -21,8 +21,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use tritan_sim::{Faults, Rng, SimClock, SimFile, SimIo};
 use tritan_storage::{
-    Batch, ColumnType, CompactedDay, CompactionMode, CompactionPlan, Db, Error, Options, SyncMode,
-    Value,
+    Batch, ColumnType, CompactedDay, Compaction, CompactionMode, CompactionPlan, Db, Error,
+    Options, SyncMode, Value,
 };
 
 const DAY: i64 = 86_400_000;
@@ -234,6 +234,12 @@ impl Sim {
             } else {
                 CompactionMode::Auto
             },
+            // Steps advance the clock 0-30 ms: up to a few hundred steps of quiet.
+            compaction_quiet: Duration::from_millis(if rng.chance(0.5) {
+                0
+            } else {
+                rng.below(3000)
+            }),
             ..Options::default()
         };
         let io = SimIo::new(seed);
@@ -473,11 +479,15 @@ impl Sim {
                 r.map(|_| ())
             }
             None => {
-                let force = self.rng.chance(0.3).then(|| {
-                    let t0 = self.clock_ts - (self.rng.below(5) as i64) * DAY;
-                    (t0, t0 + DAY)
-                });
-                db.plan_compaction(force)
+                let which = match self.rng.below(10) {
+                    0..=2 => {
+                        let t0 = self.clock_ts - (self.rng.below(5) as i64) * DAY;
+                        Compaction::Range(t0, t0 + DAY)
+                    }
+                    3..=4 => Compaction::Now,
+                    _ => Compaction::Due,
+                };
+                db.plan_compaction(which)
                     .map(|p| self.background = p.map(Background::Planned))
             }
             Some(Background::Planned(plan)) => {

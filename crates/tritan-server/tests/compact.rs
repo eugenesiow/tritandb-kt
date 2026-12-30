@@ -11,11 +11,12 @@ use tritan_server::Config;
 
 const T0_MS: i64 = 1_767_225_600_000; // 2026-01-01T00:00:00Z, long closed by the clock
 
-fn manual(interval: Option<Duration>) -> TestServer {
+fn manual(interval: Option<Duration>, quiet: Duration) -> TestServer {
     let opts = Options {
         sync: SyncMode::Never,
         block_rows: 64,
         compaction: CompactionMode::Manual,
+        compaction_quiet: quiet,
         ..Options::default()
     };
     TestServer::start_with(
@@ -54,7 +55,8 @@ fn count(ts: &TestServer) -> String {
 
 #[test]
 fn admin_endpoint_compacts_on_request() {
-    let ts = manual(None);
+    // The day was just written: an explicit request does not wait for it to turn quiet.
+    let ts = manual(None, Duration::from_secs(3600));
     load_fragmented(&ts);
     let before = count(&ts);
     assert!(before.contains("1440"), "{before}");
@@ -103,14 +105,16 @@ fn admin_endpoint_compacts_on_request() {
 }
 
 #[test]
-fn background_compaction_follows_checkpoints() {
-    // A long interval: only the checkpoints wake the compactor.
-    let ts = manual(Some(Duration::from_secs(3600)));
+fn background_compaction_waits_for_quiet() {
+    // A long interval: the checkpoints find the day not yet quiet, so only the wake-up for
+    // the end of its quiet period can compact it.
+    let ts = manual(Some(Duration::from_secs(3600)), Duration::from_secs(1));
+    let loaded = Instant::now();
     load_fragmented(&ts);
     let deadline = Instant::now() + Duration::from_secs(10);
     while ts.db.stats().unwrap().compactions == 0 {
         assert!(Instant::now() < deadline, "the compactor never ran");
-        // Writes keep flowing meanwhile.
+        // Writes to another day keep flowing meanwhile.
         let r = ts.req(
             "POST",
             "/write?precision=ms",
@@ -120,5 +124,14 @@ fn background_compaction_follows_checkpoints() {
         assert_eq!(r.status, 204);
         std::thread::sleep(Duration::from_millis(50));
     }
+    assert!(
+        loaded.elapsed() >= Duration::from_secs(1),
+        "compacted before the quiet period"
+    );
+    assert_eq!(
+        ts.db.stats().unwrap().compactions,
+        1,
+        "compacted once, not per checkpoint"
+    );
     assert!(count(&ts).contains("1441"));
 }

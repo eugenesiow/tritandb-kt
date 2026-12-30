@@ -10,7 +10,7 @@ mod compact;
 use crate::{
     Batch, ColumnType, Error, Options, Precision, Result, SeriesId, SyncMode, TableId, Value,
 };
-pub use compact::{CompactedDay, CompactionPlan};
+pub use compact::{CompactedDay, Compaction, CompactionPlan};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -114,6 +114,8 @@ pub struct Db<I: Io = StdIo, C: Clock = SystemClock> {
     compacting: HashMap<i32, Weak<()>>,
     /// Segments written by compaction in this process.
     compacted: BTreeSet<u32>,
+    /// Days written within the quiet period: when (clock ms).
+    written: BTreeMap<i32, i64>,
     stats: DbStats,
 }
 
@@ -215,6 +217,7 @@ impl<I: Io, C: Clock> Db<I, C> {
             max_ts: i64::MIN,
             compacting: HashMap::new(),
             compacted: BTreeSet::new(),
+            written: BTreeMap::new(),
             stats: DbStats::default(),
         };
         db.collect_garbage()?;
@@ -649,12 +652,19 @@ impl<I: Io, C: Clock> Db<I, C> {
 
     fn insert(&mut self, b: &Batch) -> Result<()> {
         let mut seal = std::mem::take(&mut self.seal_buf);
+        let per_day = 86_400 * self.catalog.precision.per_second();
+        let mut days: Vec<i64> = Vec::new();
         for (series, ts, values) in b.rows() {
             self.max_ts = self.max_ts.max(ts);
+            let day = ts.div_euclid(per_day);
+            if days.last() != Some(&day) && !days.contains(&day) {
+                days.push(day);
+            }
             let fields = self.catalog.fields_of(series).unwrap_or(&[]);
             self.head
                 .insert(series, ts, values, fields, self.policy, &mut seal);
         }
+        self.note_written(days.into_iter().filter_map(|d| i32::try_from(d).ok()));
         let r = seal
             .drain(..)
             .try_for_each(|(series, buf)| self.seal(series, &buf));
@@ -780,7 +790,7 @@ impl<I: Io, C: Clock> Db<I, C> {
             self.stats.checkpoints += 1;
         }
         if self.auto_compaction() {
-            self.compact_due(None)?;
+            self.compact_due(Compaction::Due)?;
         }
         if let Some(days) = self.opts.retention_days {
             let today = self.clock.now_ms().div_euclid(86_400_000);
@@ -868,7 +878,12 @@ impl<I: Io, C: Clock> Db<I, C> {
 
     /// Checkpoints (making everything durable and the WAL empty) and closes the database.
     pub fn close(mut self) -> Result<()> {
-        self.checkpoint()
+        self.checkpoint()?;
+        // No more writes from this handle: days still in their quiet period are done.
+        if self.auto_compaction() {
+            self.guard(|db| db.compact_due(Compaction::Now))?;
+        }
+        Ok(())
     }
 
     /// Last WAL record written (including records whose write later failed).

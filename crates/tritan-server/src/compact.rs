@@ -3,9 +3,9 @@
 //! The server opens its database with `CompactionMode::Manual`, so checkpoints (on the writer
 //! thread) never compact. A compactor thread instead calls [`Db::compact_next`], which holds
 //! the database only to choose a day and to publish it; the merge runs while writes and queries
-//! carry on. It runs after every checkpoint (it polls the checkpoint count each second) and at
-//! a fixed interval, so a quiet database compacts too. `POST /api/v1/admin/compact` runs it on
-//! demand.
+//! carry on. It looks for due days after every checkpoint (it polls the checkpoint count each
+//! second), when a recently written day turns quiet, and at a fixed interval.
+//! `POST /api/v1/admin/compact` compacts on demand, quiet or not.
 
 use crate::metrics::Metrics;
 use std::io;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tritan::Db;
+use tritan::{Compaction, Db};
 
 /// How often the compactor looks for a new checkpoint.
 const POLL: Duration = Duration::from_secs(1);
@@ -38,8 +38,10 @@ impl Compactor {
                     let checkpoints = db.stats().ok().map(|s| s.checkpoints);
                     if checkpoints != seen || Instant::now() >= due {
                         seen = checkpoints;
-                        due = Instant::now() + interval;
-                        let _ = run(&db, None, &metrics, &stop2);
+                        let _ = run(&db, Compaction::Due, &metrics, &stop2);
+                        // Next: the interval, or sooner when a written day turns quiet.
+                        let quiet = db.compaction_due_in().ok().flatten();
+                        due = Instant::now() + quiet.map_or(interval, |q| q.min(interval));
                     }
                     std::thread::park_timeout(POLL);
                 }
@@ -60,22 +62,19 @@ impl Compactor {
     }
 }
 
-/// Compacts days until none is due (or `stop` is set), each holding the database only to plan
-/// and to publish. `range` forces closed days overlapping `[t0, t1]` (database units). Returns
-/// the days compacted, or the first error, which is counted and logged.
+/// Compacts days until none qualifies (or `stop` is set), each holding the database only to
+/// plan and to publish. Returns the days compacted, or the first error, which is counted and
+/// logged.
 pub fn run(
     db: &Db,
-    range: Option<(i64, i64)>,
+    which: Compaction,
     metrics: &Metrics,
     stop: &AtomicBool,
 ) -> Result<Vec<i32>, tritan::Error> {
     let mut days = Vec::new();
     while !stop.load(Ordering::SeqCst) {
         let start = Instant::now();
-        let r = match range {
-            None => db.compact_next(),
-            Some((t0, t1)) => db.compact_next_within(t0, t1),
-        };
+        let r = db.compact_next(which);
         metrics.add(
             &metrics.compaction_micros,
             start.elapsed().as_micros() as u64,

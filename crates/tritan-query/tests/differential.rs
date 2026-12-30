@@ -36,6 +36,12 @@ fn build(rng: &mut Rng) -> (SimIo, SimDb, Vec<i64>) {
         block_rows: 2 + rng.below(30) as usize,
         head_chunk_rows: 1 + rng.below(8) as usize,
         reorder_window: Duration::from_secs(rng.below(600)),
+        // The clock stands still: with a quiet period, recently written days never fall due.
+        compaction_quiet: if rng.chance(0.5) {
+            Duration::ZERO
+        } else {
+            Options::default().compaction_quiet
+        },
         ..Options::default()
     };
     let mut db = Db::open(io.clone(), clock, "db", opts).unwrap();
@@ -769,7 +775,10 @@ fn paper_aggregations_use_summaries() {
         io.clone(),
         SimClock::new(T0 + 86_400_000 + 43_200_000),
         "db",
-        Options::default(),
+        Options {
+            compaction_quiet: Duration::ZERO,
+            ..Options::default()
+        },
     )
     .unwrap();
     db.create_table("m", &FIELDS).unwrap();

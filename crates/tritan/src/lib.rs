@@ -33,13 +33,14 @@ pub use tritan_query::{
     TagFilter, Window, schema,
 };
 pub use tritan_storage::{
-    ColumnType, CompactionMode, DbStats, Error, FieldDef, Options, Precision, Result, Row,
-    SeriesId, SyncMode, TableDef, Value, Values,
+    ColumnType, Compaction, CompactionMode, DbStats, Error, FieldDef, Options, Precision, Result,
+    Row, SeriesId, SyncMode, TableDef, Value, Values,
 };
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 use tritan_format::io::{Clock, Io, StdIo, SystemClock};
 use tritan_storage::Batch;
 
@@ -197,39 +198,23 @@ impl<I: Io, C: Clock> Db<I, C> {
         self.write()?.db().compact_range(t0, t1)
     }
 
-    /// Compacts the next closed day that is due, holding the database only to choose it and to
-    /// publish the result: the merge runs on the calling thread meanwhile, while writes and
-    /// queries carry on. Returns the day compacted (days since the epoch), or `None` if no day
-    /// was due or the day changed meanwhile. A closed day with unpublished blocks is
-    /// checkpointed first. Call it from a background thread, with [`CompactionMode::Manual`] so
-    /// that checkpoints do not compact on the writer's thread.
-    pub fn compact_next(&self) -> Result<Option<i32>>
-    where
-        I: Clone,
-    {
-        self.compact_next_in(None)
-    }
-
-    /// Like [`compact_next`](Self::compact_next), for a closed day overlapping `[t0, t1]`
-    /// that holds more blocks than its rows need (as [`compact_range`](Self::compact_range)).
-    pub fn compact_next_within(&self, t0: i64, t1: i64) -> Result<Option<i32>>
-    where
-        I: Clone,
-    {
-        self.compact_next_in(Some((t0, t1)))
-    }
-
-    fn compact_next_in(&self, force: Option<(i64, i64)>) -> Result<Option<i32>>
+    /// Compacts the next day that qualifies (see [`Compaction`]), holding the database only to
+    /// choose it and to publish the result: the merge runs on the calling thread meanwhile,
+    /// while writes and queries carry on. Returns the day compacted (days since the epoch), or
+    /// `None` if no day qualified or the day changed meanwhile. A closed day with unpublished
+    /// blocks is checkpointed first. Call it from a background thread, with
+    /// [`CompactionMode::Manual`] so that checkpoints do not compact on the writer's thread.
+    pub fn compact_next(&self, which: Compaction) -> Result<Option<i32>>
     where
         I: Clone,
     {
         let (plan, io) = {
             let mut g = self.write()?;
             let db = g.db();
-            let mut plan = db.plan_compaction(force)?;
+            let mut plan = db.plan_compaction(which)?;
             if plan.is_none() && db.compaction_waits_for_checkpoint() {
                 db.checkpoint()?;
-                plan = db.plan_compaction(force)?;
+                plan = db.plan_compaction(which)?;
             }
             match plan {
                 Some(plan) => (plan, db.io().clone()),
@@ -243,6 +228,12 @@ impl<I: Io, C: Clock> Db<I, C> {
             Err(e) => return Err(e),
         };
         Ok(self.write()?.db().commit_compaction(built)?.then_some(day))
+    }
+
+    /// How long until a recently written closed day turns quiet and may be due
+    /// ([`Compaction::Due`]); `None` if none is waiting.
+    pub fn compaction_due_in(&self) -> Result<Option<Duration>> {
+        Ok(self.read()?.db().compaction_due_in())
     }
 
     /// Deletes every day partition before the day of `ts` (retention).

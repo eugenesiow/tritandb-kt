@@ -289,6 +289,7 @@ fn manual_compaction_runs_beside_writes() {
     let opts = Options {
         block_rows: 64,
         compaction: tritan::CompactionMode::Manual,
+        compaction_quiet: Duration::ZERO,
         ..Options::default()
     };
     let db = Db::open_with(SimIo::new(7), SimClock::new(T0 + 3 * DAY), "db", opts).unwrap();
@@ -316,7 +317,7 @@ fn manual_compaction_runs_beside_writes() {
         let db = db.clone();
         std::thread::spawn(move || {
             let mut days = Vec::new();
-            while let Some(d) = db.compact_next().unwrap() {
+            while let Some(d) = db.compact_next(tritan::Compaction::Due).unwrap() {
                 days.push(d);
             }
             days
@@ -358,4 +359,97 @@ fn manual_compaction_runs_beside_writes() {
     check(&db);
     // Nothing is left to compact until new late data fragments the day again.
     assert_eq!(db.compact().unwrap(), 0);
+}
+
+/// One round of a backfill of 2026-12-28 (closed by the clock): 15 rows an hour, offset by the
+/// round so rounds never overwrite each other.
+fn backfill_round(db: &Db<SimIo, SimClock>, round: i64) {
+    let mut w = db.writer();
+    for h in 0..24 {
+        for i in 0..15 {
+            let ts = T0 + h * 3_600_000 + (i * 16 + round) * 1000;
+            w.append("m", &[("host", "a")], ts, &[Value::I64(round)])
+                .unwrap();
+        }
+    }
+    w.commit().unwrap();
+    db.checkpoint().unwrap();
+}
+
+fn rows_on_day(db: &Db<SimIo, SimClock>) -> Option<Value> {
+    let out = db
+        .query(
+            &Query::table("m")
+                .time(T0..T0 + 86_400_000)
+                .aggregate([Agg::count("v")])
+                .group_by(GroupBy::All),
+        )
+        .unwrap()
+        .collect();
+    out[0].column("count(v)").unwrap().get(0)
+}
+
+#[test]
+fn size_ratio_bounds_backfill_compactions() {
+    let opts = Options {
+        block_rows: 64,
+        compaction_quiet: Duration::ZERO,
+        ..Options::default()
+    };
+    let db = Db::open_with(
+        SimIo::new(8),
+        SimClock::new(T0 + 3 * 86_400_000),
+        "db",
+        opts,
+    )
+    .unwrap();
+    db.create_table("m", &[("v", ColumnType::I64)]).unwrap();
+    let mut at = Vec::new();
+    for round in 1..=16 {
+        let before = db.stats().unwrap().compactions;
+        backfill_round(&db, round);
+        if db.stats().unwrap().compactions > before {
+            at.push(round);
+        }
+    }
+    // Each rewrite waits until the rows added match the rows compacted: they double.
+    assert_eq!(at, vec![1, 2, 4, 8, 16]);
+    assert_eq!(rows_on_day(&db), Some(Value::I64(16 * 360)));
+}
+
+#[test]
+fn quiet_period_defers_until_the_day_rests() {
+    let opts = Options {
+        block_rows: 64,
+        compaction_quiet: Duration::from_secs(600),
+        ..Options::default()
+    };
+    let (io, clock) = (SimIo::new(9), SimClock::new(T0 + 3 * 86_400_000));
+    let db = Db::open_with(io.clone(), clock.clone(), "db", opts).unwrap();
+    db.create_table("m", &[("v", ColumnType::I64)]).unwrap();
+    for round in 1..=4 {
+        backfill_round(&db, round);
+        clock.advance_ms(60_000);
+    }
+    assert_eq!(db.stats().unwrap().compactions, 0, "still being written");
+    let wait = db.compaction_due_in().unwrap().unwrap();
+    assert_eq!(wait, Duration::from_secs(600 - 60));
+    clock.advance_ms(wait.as_millis() as u64);
+    assert_eq!(db.compaction_due_in().unwrap(), None);
+    db.checkpoint().unwrap();
+    assert_eq!(
+        db.stats().unwrap().compactions,
+        1,
+        "compacted once, when quiet"
+    );
+    assert_eq!(rows_on_day(&db), Some(Value::I64(4 * 360)));
+
+    // close() does not wait: this handle writes no more.
+    backfill_round(&db, 5);
+    backfill_round(&db, 6);
+    assert_eq!(db.stats().unwrap().compactions, 1);
+    db.close().unwrap();
+    let db = Db::open_with(io, clock, "db", opts).unwrap();
+    assert_eq!(db.compact().unwrap(), 0, "close compacted the day");
+    assert_eq!(rows_on_day(&db), Some(Value::I64(6 * 360)));
 }

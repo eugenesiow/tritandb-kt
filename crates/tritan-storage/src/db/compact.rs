@@ -35,6 +35,32 @@ use tritan_format::io::{Clock, Io, IoFile};
 use tritan_format::manifest::{FileEntry, FileKind, Manifest};
 use tritan_format::segment::{self, SegmentReader, SegmentWriter};
 
+/// Which days [`Db::plan_compaction`] may choose. Only closed days qualify: a day ends a
+/// reorder window before the newest timestamp written, or the clock (which closes the days of
+/// a backfill).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compaction {
+    /// Days that are due: fragmented (at least twice the blocks their rows need), within the
+    /// size ratio (once compacted, a day is rewritten only when the rows added since at least
+    /// match the rows compaction wrote, which bounds compaction's writes to about twice the
+    /// day's final size), and quiet (no write for [`Options::compaction_quiet`], so a day still
+    /// being backfilled is not compacted over and over).
+    ///
+    /// [`Options::compaction_quiet`]: crate::Options::compaction_quiet
+    Due,
+    /// Like [`Due`](Self::Due), quiet or not: an explicit request.
+    Now,
+    /// Every closed day overlapping `[t0, t1]` with more blocks than its rows need.
+    Range(i64, i64),
+}
+
+/// Per day: per series, (blocks, rows); per segment, rows.
+#[derive(Debug, Default)]
+struct DayStats {
+    series: BTreeMap<SeriesId, (usize, u64)>,
+    segments: BTreeMap<u32, u64>,
+}
+
 /// Marks a day as being compacted while a plan or its result is alive.
 pub(super) type DayToken = Arc<()>;
 
@@ -172,65 +198,80 @@ impl<F: IoFile> CompactionPlan<F> {
 }
 
 impl<I: Io, C: Clock> Db<I, C> {
-    /// Chooses the next day to compact, if any, and reserves its new file id. `force` takes
-    /// closed days overlapping `[t0, t1]` that have more blocks than their rows need, instead
-    /// of only those with at least twice as many. Days with unpublished segments wait for the
-    /// next checkpoint, and a day already planned is skipped while its plan is alive.
+    /// Chooses the next day to compact, if any, and reserves its new file id (see
+    /// [`Compaction`] for which days qualify). Days with unpublished segments wait for the next
+    /// checkpoint, and a day already planned is skipped while its plan is alive.
     pub fn plan_compaction(
         &mut self,
-        force: Option<(i64, i64)>,
+        which: Compaction,
     ) -> Result<Option<CompactionPlan<I::File>>> {
         self.check()?;
         self.compacting.retain(|_, t| t.strong_count() > 0);
         let p = self.catalog.precision;
         let per_day = 86_400 * p.per_second();
+        let now = self.clock.now_ms();
+        let quiet = i64::try_from(self.opts.compaction_quiet.as_millis()).unwrap_or(i64::MAX);
+        // Days quiet for long enough need no entry.
+        self.written.retain(|_, t| t.saturating_add(quiet) > now);
         let open_days: BTreeSet<i32> = self.open.keys().copied().collect();
-        // Days whose only segment came from a compaction: rewriting them again gains nothing
-        // (and k-hour alignment can leave more blocks than the rows strictly need).
-        let mut segments: BTreeMap<i32, Vec<u32>> = BTreeMap::new();
-        for (&id, (day, _)) in &self.readers {
-            segments.entry(*day).or_default().push(id);
-        }
-        let settled = |day: i32| {
-            segments
-                .get(&day)
-                .is_some_and(|ids| ids.len() == 1 && self.compacted.contains(&ids[0]))
-        };
         let eligible = |day: i32| {
             let start = i64::from(day).saturating_mul(per_day);
             let end = start.saturating_add(per_day);
             self.closed(day)
                 && !open_days.contains(&day)
                 && !self.compacting.contains_key(&day)
-                && !settled(day)
                 && day >= self.manifest.partition_floor
-                && force.is_none_or(|(t0, t1)| start <= t1 && end > t0)
+                && match which {
+                    Compaction::Due => !self.written.contains_key(&day),
+                    Compaction::Now => true,
+                    Compaction::Range(t0, t1) => start <= t1 && end > t0,
+                }
         };
-        // Per day: per series, (blocks, rows).
-        let mut days: BTreeMap<i32, BTreeMap<SeriesId, (usize, u64)>> = BTreeMap::new();
+        // Per day: per series, (blocks, rows); and per segment, rows.
+        let mut days: BTreeMap<i32, DayStats> = BTreeMap::new();
         for s in self.index.series_ids() {
             for e in self.index.blocks(s) {
                 if let Some((day, _)) = self.readers.get(&e.file_id)
                     && eligible(*day)
                 {
-                    let n = days.entry(*day).or_default().entry(s).or_default();
+                    let d = days.entry(*day).or_default();
+                    let n = d.series.entry(s).or_default();
                     n.0 += 1;
                     n.1 += u64::from(e.meta.n_rows);
+                    *d.segments.entry(e.file_id).or_default() += u64::from(e.meta.n_rows);
                 }
             }
         }
         let block_rows = self.opts.block_rows as u64;
-        let ratio = if force.is_some() { 1 } else { 2 };
-        let Some((day, series)) = days.into_iter().find(|(_, series)| {
-            let blocks: usize = series.values().map(|n| n.0).sum();
-            let needed: u64 = series
+        let Some((day, stats)) = days.into_iter().find(|(_, d)| {
+            let blocks = d.series.values().map(|n| n.0 as u64).sum::<u64>();
+            let needed: u64 = d
+                .series
                 .values()
                 .map(|n| n.1.div_ceil(block_rows).max(1))
                 .sum();
-            blocks as u64 >= ratio * needed && (force.is_none() || blocks as u64 > needed)
+            // The day's largest segment, if compaction wrote it, and the rows beside it.
+            let (base, base_rows) = d
+                .segments
+                .iter()
+                .max_by_key(|&(id, rows)| (*rows, *id))
+                .map_or((0, 0), |(&id, &rows)| (id, rows));
+            let rest: u64 = d.segments.values().sum::<u64>() - base_rows;
+            let compacted = self.compacted.contains(&base);
+            match which {
+                // Fragmented, and (size ratio) rows added since the last compaction at least
+                // match the rows it wrote: each rewrite at least doubles what it rewrites.
+                Compaction::Due | Compaction::Now => {
+                    blocks >= 2 * needed && (!compacted || rest >= base_rows)
+                }
+                // More blocks than needed, unless compaction wrote the day's only segment
+                // (k-hour alignment can leave more blocks than the rows strictly need).
+                Compaction::Range(..) => blocks > needed && !(compacted && rest == 0),
+            }
         }) else {
             return Ok(None);
         };
+        let series = stats.series;
         let readers: HashMap<u32, Arc<SegmentReader<I::File>>> = self
             .readers
             .iter()
@@ -354,13 +395,13 @@ impl<I: Io, C: Clock> Db<I, C> {
         Ok(())
     }
 
-    /// Checkpoints, then compacts every day that is due, on this thread. Returns the days
-    /// compacted. With [`CompactionMode::Auto`] checkpoints do this already.
+    /// Checkpoints, then compacts every day that is due, quiet or not
+    /// ([`Compaction::Now`]), on this thread. Returns the days compacted.
     pub fn compact(&mut self) -> Result<u64> {
         self.check()?;
         self.guard(|db| {
             db.checkpoint_inner()?;
-            db.compact_due(None)
+            db.compact_due(Compaction::Now)
         })
     }
 
@@ -370,7 +411,7 @@ impl<I: Io, C: Clock> Db<I, C> {
         self.check()?;
         self.guard(|db| {
             db.checkpoint_inner()?;
-            db.compact_due(Some((t0, t1)))
+            db.compact_due(Compaction::Range(t0, t1))
         })
     }
 
@@ -382,6 +423,31 @@ impl<I: Io, C: Clock> Db<I, C> {
         let newest = self.max_ts.max(i64::try_from(now).unwrap_or(i64::MAX));
         let end = (i64::from(day) + 1).saturating_mul(86_400 * p.per_second());
         end.saturating_add(self.policy.window) <= newest
+    }
+
+    /// How long until a closed day written recently turns quiet and may be due
+    /// ([`Compaction::Due`]); `None` if no day is waiting to turn quiet.
+    pub fn compaction_due_in(&self) -> Option<std::time::Duration> {
+        let now = self.clock.now_ms();
+        let quiet = i64::try_from(self.opts.compaction_quiet.as_millis()).unwrap_or(i64::MAX);
+        self.written
+            .iter()
+            .filter(|&(&d, _)| self.closed(d))
+            .map(|(_, &t)| t.saturating_add(quiet).saturating_sub(now))
+            .filter(|&ms| ms > 0)
+            .min()
+            .map(|ms| std::time::Duration::from_millis(ms as u64))
+    }
+
+    /// Records that `days` were written to now (for the quiet period).
+    pub(super) fn note_written(&mut self, days: impl IntoIterator<Item = i32>) {
+        if self.opts.compaction_quiet.is_zero() {
+            return;
+        }
+        let now = self.clock.now_ms();
+        for d in days {
+            self.written.insert(d, now);
+        }
     }
 
     /// Whether a closed day has an unpublished segment: it cannot be planned until the next
@@ -402,9 +468,9 @@ impl<I: Io, C: Clock> Db<I, C> {
     }
 
     /// Plans, builds and commits days until none is due.
-    pub(super) fn compact_due(&mut self, force: Option<(i64, i64)>) -> Result<u64> {
+    pub(super) fn compact_due(&mut self, which: Compaction) -> Result<u64> {
         let mut n = 0;
-        while let Some(plan) = self.plan_compaction(force)? {
+        while let Some(plan) = self.plan_compaction(which)? {
             let built = plan.build(&self.io)?;
             if !self.commit_compaction(built)? {
                 break;

@@ -289,11 +289,11 @@ fn route_whole(req: &Request, st: &State) -> Response {
     }
 }
 
-/// `POST /api/v1/admin/compact`: compacts due days (or, with `start` and `end`, every closed
-/// day in that range with more blocks than its rows need) and lists them.
+/// `POST /api/v1/admin/compact`: compacts due days, quiet or not (or, with `start` and `end`,
+/// every closed day in that range with more blocks than its rows need) and lists them.
 fn admin_compact(req: &Request, st: &State) -> Response {
     let range = match (req.param("start"), req.param("end")) {
-        (None, None) => None,
+        (None, None) => tritan::Compaction::Now,
         (Some(a), Some(b)) => match (prom::parse_time(a), prom::parse_time(b)) {
             // Milliseconds to database units, widened to whole units.
             (Some(a), Some(b)) => {
@@ -307,7 +307,7 @@ fn admin_compact(req: &Request, st: &State) -> Response {
                         i64::MIN
                     })
                 };
-                Some((unit(a, false), unit(b, true)))
+                tritan::Compaction::Range(unit(a, false), unit(b, true))
             }
             _ => return Response::text(400, "bad start or end\n"),
         },

@@ -30,7 +30,7 @@ mod time;
 mod wal;
 
 pub use catalog::{FieldDef, SeriesDef, TableDef, TagFilter};
-pub use db::{CompactedDay, CompactionPlan, Db, DbStats, Row, Sources};
+pub use db::{CompactedDay, Compaction, CompactionPlan, Db, DbStats, Row, Sources};
 pub use record::Batch;
 pub use tritan_format::ColumnType;
 pub use tritan_format::index::IndexEntry;
@@ -139,6 +139,10 @@ pub struct Options {
     pub retention_days: Option<u32>,
     /// When closed days are compacted.
     pub compaction: CompactionMode,
+    /// A closed day written within this long is not yet due for compaction
+    /// ([`Compaction::Due`]): a backfill compacts once it pauses, not at every checkpoint.
+    /// Explicit requests and [`Db::close`] ignore it. Zero turns it off.
+    pub compaction_quiet: Duration,
 }
 
 /// When day-close compaction runs.
@@ -164,6 +168,7 @@ impl Default for Options {
             cache_bytes: 64 << 20,
             retention_days: None,
             compaction: CompactionMode::Auto,
+            compaction_quiet: Duration::from_secs(60),
         }
     }
 }
