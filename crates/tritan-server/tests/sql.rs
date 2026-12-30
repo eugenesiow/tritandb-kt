@@ -159,7 +159,7 @@ fn aggregates_order_limit() {
         })
         .unwrap();
     assert_eq!(a0.get("u"), Some(&Json::Num(29.5)));
-    assert_eq!(a0.get("count(n)"), Some(&Json::Num(60.0)));
+    assert_eq!(a0.get("count(n)"), Some(&Json::Int(60)));
     // Overall, with LIMIT/OFFSET on raw rows.
     let v = rows(&get(&ts, "SELECT max(usage), min(n) FROM cpu", "json"));
     assert_eq!(v.len(), 1);
@@ -263,4 +263,67 @@ fn peer_closed_detects_a_gone_client() {
     drop(client);
     std::thread::sleep(std::time::Duration::from_millis(50));
     assert!(conn.peer_closed());
+}
+
+#[test]
+fn bound_parameters_over_http() {
+    let ts = TestServer::new();
+    load(&ts);
+    let sql = "SELECT count(usage) FROM cpu WHERE host = $host AND usage >= $1";
+    let count = |r: &common::Resp| rows(r)[0].get("count(usage)").cloned();
+    // InfluxDB 3 style: params in the JSON body (an object; digit names are positional).
+    let body = format!(
+        r#"{{"q": {}, "params": {{"host": "a", "1": 100}}}}"#,
+        tritan_server::json_str(sql)
+    );
+    let r = ts.req(
+        "POST",
+        "/api/v3/query_sql",
+        &[("Content-Type", "application/json")],
+        body.as_bytes(),
+    );
+    assert_eq!(count(&r), Some(Json::Int(20)), "{}", r.text());
+    // As a URL parameter, JSON text; an array is positional.
+    let r = ts.req(
+        "GET",
+        &format!(
+            "/api/v1/sql?q={}&params={}",
+            enc("SELECT count(usage) FROM cpu WHERE host = $1 AND usage >= $2"),
+            enc(r#"["b", 100.5]"#)
+        ),
+        &[],
+        b"",
+    );
+    assert_eq!(count(&r), Some(Json::Int(20)), "{}", r.text()); // usage = m + 0.5 for b
+    // A value is data, never SQL.
+    let r = ts.req(
+        "GET",
+        &format!(
+            "/api/v1/sql?q={}&params={}",
+            enc("SELECT count(usage) FROM cpu WHERE host = $1"),
+            enc(r#"["a' OR host = 'b"]"#)
+        ),
+        &[],
+        b"",
+    );
+    assert_eq!(rows(&r).len(), 0, "no host has that name");
+    // Errors: missing value, bad JSON, wrong value type.
+    for (params, want) in [
+        (r#"{}"#, "no value for parameter $1"),
+        (r#"{"1": "#, "params is not valid JSON"),
+        (r#"{"1": [1]}"#, "expected a string, number or boolean"),
+    ] {
+        let r = ts.req(
+            "GET",
+            &format!(
+                "/api/v1/sql?q={}&params={}",
+                enc("SELECT * FROM cpu WHERE host = $1"),
+                enc(params)
+            ),
+            &[],
+            b"",
+        );
+        assert_eq!(r.status, 400, "{params}");
+        assert!(r.text().contains(want), "{params}: {}", r.text());
+    }
 }

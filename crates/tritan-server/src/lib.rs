@@ -14,6 +14,11 @@
 //!   body. Results stream in chunks of about 1 MB ([`output`]); a client that disconnects
 //!   cancels the query.
 //!
+//! - Both query languages take bound parameters, as InfluxDB does: `params`, a JSON object of
+//!   values by placeholder (`{"host": "a"}` for `$host`, `{"1": 5}` for `$1`) or an array of
+//!   positional values, as a URL or form parameter or, for SQL, in the JSON body. Values are
+//!   data, never query text ([`sql::Params`]).
+//!
 //! - InfluxQL ([`influx`]) on `GET|POST /query` (InfluxDB 1.x JSON, `epoch`, several
 //!   statements, `SHOW` metadata) and, for one `SELECT`, `/api/v3/query_influxql` with the SQL
 //!   endpoint's formats.
@@ -490,10 +495,54 @@ fn query_error(st: &State, status: u16, msg: &str) -> Handled {
     ))
 }
 
-/// The SQL text and format of a request.
-fn sql_params(req: &Request) -> Result<(String, Option<String>), String> {
+/// Query parameters from a `params` value, as InfluxDB takes them: a JSON object of values by
+/// placeholder name (`{"station": "KLAS"}` for `$station`, `{"1": 5}` for `$1`) or an array of
+/// positional values. Values are strings, numbers or booleans.
+pub(crate) fn query_params(v: Option<&json::Json>) -> Result<sql::Params, String> {
+    let value = |name: &str, v: &json::Json| -> Result<tritan::Value, String> {
+        Ok(match v {
+            json::Json::Str(s) => tritan::Value::Str(s.clone()),
+            json::Json::Int(i) => tritan::Value::I64(*i),
+            json::Json::Num(x) => tritan::Value::F64(*x),
+            json::Json::Bool(b) => tritan::Value::Bool(*b),
+            _ => {
+                return Err(format!(
+                    "parameter {name}: expected a string, number or boolean"
+                ));
+            }
+        })
+    };
+    let mut p = sql::Params::new();
+    match v {
+        None => {}
+        Some(json::Json::Obj(m)) => {
+            for (k, v) in m {
+                p = p.set(k.clone(), value(k, v)?);
+            }
+        }
+        Some(json::Json::Arr(a)) => {
+            for (i, v) in a.iter().enumerate() {
+                p = p.push(value(&format!("{}", i + 1), v)?);
+            }
+        }
+        Some(_) => return Err("params must be a JSON object or array".into()),
+    }
+    Ok(p)
+}
+
+/// Parses a `params` request parameter (JSON text).
+pub(crate) fn params_param(req: &Request) -> Result<sql::Params, String> {
+    match req.param("params") {
+        None => Ok(sql::Params::new()),
+        Some(t) => query_params(Some(&json::parse(t).ok_or("params is not valid JSON")?)),
+    }
+}
+
+/// The SQL text, format and parameters of a request.
+fn sql_params(req: &Request) -> Result<(String, Option<String>, sql::Params), String> {
     let mut q = req.param("q").map(str::to_owned);
     let mut format = req.param("format").map(str::to_owned);
+    let mut params = params_param(req)?;
     let ctype = req
         .header("content-type")
         .unwrap_or("")
@@ -503,6 +552,9 @@ fn sql_params(req: &Request) -> Result<(String, Option<String>), String> {
         if ctype.starts_with("application/json") {
             let v = json::parse(body).ok_or("the body is not valid JSON")?;
             q = v.get("q").and_then(json::Json::as_str).map(str::to_owned);
+            if params.is_empty() {
+                params = query_params(v.get("params"))?;
+            }
             if format.is_none() {
                 format = v
                     .get("format")
@@ -516,11 +568,11 @@ fn sql_params(req: &Request) -> Result<(String, Option<String>), String> {
         }
     }
     let q = q.ok_or("missing the query (parameter q)")?;
-    Ok((q, format))
+    Ok((q, format, params))
 }
 
 fn sql_query(req: &Request, st: &State, conn: &mut Conn, keep: bool) -> Handled {
-    let (q, format) = match sql_params(req) {
+    let (q, format, params) = match sql_params(req) {
         Ok(x) => x,
         Err(e) => return query_error(st, 400, &e),
     };
@@ -539,13 +591,13 @@ fn sql_query(req: &Request, st: &State, conn: &mut Conn, keep: bool) -> Handled 
     let db = &st.db;
     let table_of = |name: &str| table_info(db, name);
     let compiled = if req.path == "/api/v3/query_influxql" {
-        match sql::compile_influxql(&q, &table_of, ps, now) {
+        match sql::compile_influxql(&q, &params, &table_of, ps, now) {
             Ok(sql::Statement::Select(p)) => Ok(*p),
             Ok(_) => Err("only SELECT is served here; use /query for SHOW".to_owned()),
             Err(e) => Err(e),
         }
     } else {
-        sql::compile(&q, &table_of, ps, now)
+        sql::compile(&q, &params, &table_of, ps, now)
     };
     let plan = match compiled {
         Ok(p) => p,

@@ -7,7 +7,9 @@ pub enum Json {
     Null,
     /// `true` / `false`.
     Bool(bool),
-    /// A number.
+    /// An integer literal (no fraction or exponent) that fits `i64`, kept exact.
+    Int(i64),
+    /// Any other number.
     Num(f64),
     /// A string.
     Str(String),
@@ -22,6 +24,15 @@ impl Json {
     pub fn get(&self, k: &str) -> Option<&Json> {
         match self {
             Json::Obj(m) => m.iter().find(|(n, _)| n == k).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// The number, if this is one (an integer converted, maybe inexactly).
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Int(i) => Some(*i as f64),
+            Json::Num(x) => Some(*x),
             _ => None,
         }
     }
@@ -142,7 +153,13 @@ impl Parser<'_> {
                     && !t.starts_with('+')
                     && !t.starts_with('.')
                     && !t.ends_with('.');
-                ok.then(|| t.parse().ok().map(Json::Num)).flatten()
+                if !ok {
+                    return None;
+                }
+                match t.parse::<i64>() {
+                    Ok(i) if !t.contains(['.', 'e', 'E']) => Some(Json::Int(i)),
+                    _ => t.parse().ok().map(Json::Num),
+                }
             }
         }
     }
@@ -213,17 +230,19 @@ mod tests {
     #[test]
     fn values() {
         let v = parse(
-            r#" {"q": "SELECT \"a\" \u00e9 \ud83d\ude00", "n": [1, -2.5e3, true, null], "o": {}} "#,
+            r#" {"q": "SELECT \"a\" \u00e9 \ud83d\ude00", "n": [1, -2.5e3, true, null, 1767225600000000001, 1.0], "o": {}} "#,
         )
         .unwrap();
         assert_eq!(v.get("q").unwrap().as_str(), Some("SELECT \"a\" é 😀"));
         assert_eq!(
             v.get("n"),
             Some(&Json::Arr(vec![
-                Json::Num(1.0),
+                Json::Int(1),
                 Json::Num(-2500.0),
                 Json::Bool(true),
-                Json::Null
+                Json::Null,
+                Json::Int(1_767_225_600_000_000_001),
+                Json::Num(1.0),
             ]))
         );
         for bad in [

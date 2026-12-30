@@ -192,3 +192,25 @@ fn show_statements_and_errors() {
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(r.text(), "time,max\r\n2026-01-01T00:00:00.000Z,11.0\r\n");
 }
+
+#[test]
+fn bound_parameters() {
+    // InfluxDB 1.x: `params` is a JSON object of `$name` values, for every statement.
+    let ts = TestServer::new();
+    load(&ts);
+    let q = format!(
+        "SELECT count(usage) FROM cpu WHERE hostname = $h AND {RANGE}; SELECT max(n) FROM cpu WHERE hostname = $h AND {RANGE}"
+    );
+    let (s, body) = self::q(&ts, &q, &format!("&params={}", enc(r#"{"h":"b"}"#)));
+    assert_eq!(s, 200, "{body}");
+    assert!(
+        body.contains(r#""values":[["2026-01-01T00:00:00Z",10]]"#),
+        "{body}"
+    );
+    assert!(
+        body.contains(r#""values":[["2026-01-01T00:00:00Z",9]]"#),
+        "{body}"
+    );
+    let (s, body) = self::q(&ts, &q, &format!("&params={}", enc("not json")));
+    assert_eq!(s, 400, "{body}");
+}

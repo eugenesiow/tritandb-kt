@@ -172,6 +172,7 @@ fn type_name(t: ColumnType) -> &'static str {
 /// Runs one statement; `Ok` holds the result's series (JSON objects).
 fn run(
     stmt: &str,
+    params: &sql::Params,
     st: &State,
     epoch: Option<(i128, i128)>,
     db_name: &str,
@@ -188,98 +189,102 @@ fn run(
             None => tables()?.into_iter().map(|t| t.name).collect(),
         })
     };
-    Ok(match sql::compile_influxql(stmt, &table_of, ps, now)? {
-        Statement::Select(plan) => {
-            let batches = db
-                .query_with(&plan.query, cancel)
-                .map_err(|e| e.to_string())?
-                .collect();
-            select_series(&plan, &batches, ps, epoch)
-        }
-        Statement::ShowDatabases => vec![simple(
-            "databases",
-            &["name"],
-            vec![vec![json_str(db_name)]],
-        )],
-        Statement::ShowRetentionPolicies => vec![simple(
-            "",
-            &[
-                "name",
-                "duration",
-                "shardGroupDuration",
-                "replicaN",
-                "default",
-            ],
-            vec![vec![
-                json_str("autogen"),
-                json_str("0s"),
-                json_str("168h0m0s"),
-                "1".into(),
-                "true".into(),
-            ]],
-        )],
-        Statement::ShowMeasurements(limit) => {
-            let mut names: Vec<String> = tables()?.into_iter().map(|t| t.name).collect();
-            names.sort();
-            names.truncate(limit.unwrap_or(usize::MAX));
-            if names.is_empty() {
-                Vec::new()
-            } else {
-                vec![simple(
-                    "measurements",
-                    &["name"],
-                    names.iter().map(|n| vec![json_str(n)]).collect(),
-                )]
-            }
-        }
-        Statement::ShowTagKeys(m) => {
-            let mut out = Vec::new();
-            for t in one_or_all(&m)? {
-                let info = table_of(&t)?;
-                if !info.tags.is_empty() {
-                    out.push(simple(
-                        &t,
-                        &["tagKey"],
-                        info.tags.keys().map(|k| vec![json_str(k)]).collect(),
-                    ));
-                }
-            }
-            out
-        }
-        Statement::ShowTagValues(m, sel) => {
-            let mut out = Vec::new();
-            for t in one_or_all(&m)? {
-                let info = table_of(&t)?;
-                let rows: Vec<Vec<String>> = info
-                    .tags
-                    .iter()
-                    .filter(|(k, _)| sel.matches(k))
-                    .flat_map(|(k, vs)| vs.iter().map(move |v| vec![json_str(k), json_str(v)]))
+    Ok(
+        match sql::compile_influxql(stmt, params, &table_of, ps, now)? {
+            Statement::Select(plan) => {
+                let batches = db
+                    .query_with(&plan.query, cancel)
+                    .map_err(|e| e.to_string())?
                     .collect();
-                if !rows.is_empty() {
-                    out.push(simple(&t, &["key", "value"], rows));
+                select_series(&plan, &batches, ps, epoch)
+            }
+            Statement::ShowDatabases => vec![simple(
+                "databases",
+                &["name"],
+                vec![vec![json_str(db_name)]],
+            )],
+            Statement::ShowRetentionPolicies => vec![simple(
+                "",
+                &[
+                    "name",
+                    "duration",
+                    "shardGroupDuration",
+                    "replicaN",
+                    "default",
+                ],
+                vec![vec![
+                    json_str("autogen"),
+                    json_str("0s"),
+                    json_str("168h0m0s"),
+                    "1".into(),
+                    "true".into(),
+                ]],
+            )],
+            Statement::ShowMeasurements(limit) => {
+                let mut names: Vec<String> = tables()?.into_iter().map(|t| t.name).collect();
+                names.sort();
+                names.truncate(limit.unwrap_or(usize::MAX));
+                if names.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![simple(
+                        "measurements",
+                        &["name"],
+                        names.iter().map(|n| vec![json_str(n)]).collect(),
+                    )]
                 }
             }
-            out
-        }
-        Statement::ShowFieldKeys(m) => {
-            let mut out = Vec::new();
-            for t in one_or_all(&m)? {
-                let info = table_of(&t)?;
-                if !info.fields.is_empty() {
-                    out.push(simple(
-                        &t,
-                        &["fieldKey", "fieldType"],
-                        info.fields
-                            .iter()
-                            .map(|f| vec![json_str(&f.name), json_str(type_name(f.column_type))])
-                            .collect(),
-                    ));
+            Statement::ShowTagKeys(m) => {
+                let mut out = Vec::new();
+                for t in one_or_all(&m)? {
+                    let info = table_of(&t)?;
+                    if !info.tags.is_empty() {
+                        out.push(simple(
+                            &t,
+                            &["tagKey"],
+                            info.tags.keys().map(|k| vec![json_str(k)]).collect(),
+                        ));
+                    }
                 }
+                out
             }
-            out
-        }
-    })
+            Statement::ShowTagValues(m, sel) => {
+                let mut out = Vec::new();
+                for t in one_or_all(&m)? {
+                    let info = table_of(&t)?;
+                    let rows: Vec<Vec<String>> = info
+                        .tags
+                        .iter()
+                        .filter(|(k, _)| sel.matches(k))
+                        .flat_map(|(k, vs)| vs.iter().map(move |v| vec![json_str(k), json_str(v)]))
+                        .collect();
+                    if !rows.is_empty() {
+                        out.push(simple(&t, &["key", "value"], rows));
+                    }
+                }
+                out
+            }
+            Statement::ShowFieldKeys(m) => {
+                let mut out = Vec::new();
+                for t in one_or_all(&m)? {
+                    let info = table_of(&t)?;
+                    if !info.fields.is_empty() {
+                        out.push(simple(
+                            &t,
+                            &["fieldKey", "fieldType"],
+                            info.fields
+                                .iter()
+                                .map(|f| {
+                                    vec![json_str(&f.name), json_str(type_name(f.column_type))]
+                                })
+                                .collect(),
+                        ));
+                    }
+                }
+                out
+            }
+        },
+    )
 }
 
 /// `GET|POST /query`.
@@ -291,10 +296,14 @@ pub(crate) fn query_v1(req: &Request, st: &State, cancel: &dyn Fn() -> bool) -> 
         Ok(e) => e,
         Err(e) => return Response::json(400, format!(r#"{{"error":{}}}"#, json_str(&e))),
     };
+    let params = match crate::params_param(req) {
+        Ok(p) => p,
+        Err(e) => return Response::json(400, format!(r#"{{"error":{}}}"#, json_str(&e))),
+    };
     let db_name = req.param("db").unwrap_or("tritan");
     let mut results = Vec::new();
     for (i, stmt) in sql::split_statements(q).into_iter().enumerate() {
-        match run(stmt, st, epoch, db_name, cancel) {
+        match run(stmt, &params, st, epoch, db_name, cancel) {
             Ok(series) => {
                 st.metrics.inc(&st.metrics.queries);
                 if series.is_empty() {

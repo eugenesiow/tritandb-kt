@@ -296,7 +296,7 @@ fn range_queries_metadata_and_errors() {
     let Json::Arr(first) = &values[0] else {
         panic!()
     };
-    assert_eq!(first[0], Json::Num((T0 / 1000 + 60) as f64));
+    assert_eq!(first[0], Json::Int(T0 / 1000 + 60));
     assert!(close(
         first[1].as_str().unwrap().parse::<f64>().unwrap(),
         1.0

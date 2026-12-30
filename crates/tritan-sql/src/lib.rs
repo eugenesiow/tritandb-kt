@@ -171,6 +171,68 @@ enum Tok {
     /// An InfluxQL `/regex/` (after `=~` or `!~`).
     Regex(String),
     Sym(&'static str),
+    /// A placeholder: `$1` (positional, from 1) or `$name`.
+    Param(String),
+    /// A bound parameter's value: a constant, never a name or keyword.
+    Lit(Value),
+}
+
+/// Values for the placeholders of a query: `$1`, `$2`, ... in order, and `$name` by name.
+/// A value stands where a constant may: compared with a field, as a tag value, or as a time
+/// (an integer in database units, or an RFC 3339 string). It is never parsed as query text, so
+/// it cannot change the query's structure. Values a query does not use are ignored (an InfluxQL
+/// request applies one set to all its statements).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Params {
+    positional: Vec<Value>,
+    named: BTreeMap<String, Value>,
+}
+
+impl Params {
+    /// No values.
+    pub fn new() -> Params {
+        Params::default()
+    }
+
+    /// Adds the next positional value (`$1` first).
+    pub fn push(mut self, v: impl Into<Value>) -> Params {
+        self.positional.push(v.into());
+        self
+    }
+
+    /// Sets the value of `$name` (a name of digits, such as `"1"`, sets `$1`).
+    pub fn set(mut self, name: impl Into<String>, v: impl Into<Value>) -> Params {
+        self.named.insert(name.into(), v.into());
+        self
+    }
+
+    /// True if no value is set.
+    pub fn is_empty(&self) -> bool {
+        self.positional.is_empty() && self.named.is_empty()
+    }
+
+    fn get(&self, name: &str) -> Option<&Value> {
+        self.named.get(name).or_else(|| {
+            let i = name.parse::<usize>().ok()?.checked_sub(1)?;
+            self.positional.get(i)
+        })
+    }
+}
+
+/// Replaces placeholders with their values.
+fn bind(toks: Vec<Tok>, params: &Params) -> Result<Vec<Tok>, String> {
+    toks.into_iter()
+        .map(|t| match t {
+            Tok::Param(name) => match params.get(&name) {
+                Some(Value::F64(x)) if !x.is_finite() => {
+                    Err(format!("parameter ${name}: {x} is not a finite number"))
+                }
+                Some(v) => Ok(Tok::Lit(v.clone())),
+                None => Err(format!("no value for parameter ${name}")),
+            },
+            t => Ok(t),
+        })
+        .collect()
 }
 
 fn lex(s: &str) -> Result<Vec<Tok>, String> {
@@ -240,6 +302,17 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
                     out.push(Tok::Num(s[i..i + n].to_owned()));
                 }
                 i += n + letters;
+            }
+            b'$' => {
+                let n = b[i + 1..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+                    .count();
+                if n == 0 {
+                    return Err("expected a parameter name or number after $".into());
+                }
+                out.push(Tok::Param(s[i + 1..i + 1 + n].to_owned()));
+                i += 1 + n;
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let n = b[i..]
@@ -439,6 +512,8 @@ impl P<'_> {
             Some(Tok::Num(s)) | Some(Tok::Dur(s)) => s.clone(),
             Some(Tok::Regex(s)) => format!("/{s}/"),
             Some(Tok::Sym(s)) => format!("{s:?}"),
+            Some(Tok::Param(s)) => format!("${s}"),
+            Some(Tok::Lit(v)) => format!("a bound {v:?}"),
         }
     }
 
@@ -469,6 +544,7 @@ impl P<'_> {
                 }
             }
             Some(Tok::Str(s)) if !neg => Ok(Value::Str(s)),
+            Some(Tok::Lit(v)) if !neg => Ok(v),
             Some(Tok::Ident(b, false)) if !neg && b.eq_ignore_ascii_case("true") => {
                 Ok(Value::Bool(true))
             }
@@ -484,7 +560,7 @@ impl P<'_> {
 
     fn string(&mut self) -> Result<String, String> {
         match self.next() {
-            Some(Tok::Str(s)) => Ok(s),
+            Some(Tok::Str(s)) | Some(Tok::Lit(Value::Str(s))) => Ok(s),
             _ => {
                 self.at -= 1;
                 Err(format!("expected a 'string', found {}", self.here()))
@@ -535,7 +611,9 @@ impl P<'_> {
                 Some(Tok::Num(n)) => int(&n, true, self.per_second)?,
                 _ => return Err("bad time".into()),
             },
-            Some(Tok::Str(s)) => {
+            // A bound integer is a time in database units, in either dialect.
+            Some(Tok::Lit(Value::I64(v))) => v,
+            Some(Tok::Str(s)) | Some(Tok::Lit(Value::Str(s))) => {
                 let t = parse_rfc3339(&s, self.per_second)
                     .ok_or_else(|| format!("bad timestamp '{s}'"))?;
                 if self.sym("::") {
@@ -808,14 +886,21 @@ impl P<'_> {
     }
 }
 
-/// Compiles a SQL query; `table_of` looks up the table it names.
+/// Compiles a SQL query with its parameters; `table_of` looks up the table it names.
 pub fn compile(
     sql: &str,
+    params: &Params,
     table_of: &TableOf<'_>,
     per_second: i64,
     now: i64,
 ) -> Result<Plan, String> {
-    compile_select(lex(sql)?, table_of, per_second, now, Dialect::Sql)
+    compile_select(
+        bind(lex(sql)?, params)?,
+        table_of,
+        per_second,
+        now,
+        Dialect::Sql,
+    )
 }
 
 /// Splits InfluxQL text into statements at top-level `;`.
@@ -840,14 +925,15 @@ pub fn split_statements(q: &str) -> Vec<&str> {
     out.into_iter().filter(|s| !s.trim().is_empty()).collect()
 }
 
-/// Compiles one InfluxQL statement.
+/// Compiles one InfluxQL statement with its parameters (`$name`, as InfluxDB's `params`).
 pub fn compile_influxql(
     stmt: &str,
+    params: &Params,
     table_of: &TableOf<'_>,
     per_second: i64,
     now: i64,
 ) -> Result<Statement, String> {
-    let toks = lex(stmt)?;
+    let toks = bind(lex(stmt)?, params)?;
     let word = |i: usize| match toks.get(i) {
         Some(Tok::Ident(s, false)) => s.to_ascii_lowercase(),
         _ => String::new(),
@@ -1450,7 +1536,7 @@ mod tests {
     }
 
     fn c(sql: &str) -> Result<Plan, String> {
-        compile(sql, &schema, 1000, 1_000_000)
+        compile(sql, &Params::new(), &schema, 1000, 1_000_000)
     }
 
     #[test]
@@ -1571,6 +1657,88 @@ mod tests {
     }
 
     #[test]
+    fn bound_parameters() {
+        let with = |q: &str, ps: Params| compile(q, &ps, &schema, 1000, 1_000_000);
+        // Positional and named, in every constant position: tag, field, time.
+        let p = with(
+            "SELECT * FROM cpu WHERE host = $1 AND usage > $min AND time >= $since AND time < $2",
+            Params::new()
+                .push("a")
+                .push(5000)
+                .set("min", 90.5)
+                .set("since", "1970-01-01T00:00:01Z"),
+        )
+        .unwrap();
+        let literal = c("SELECT * FROM cpu WHERE host = 'a' AND usage > 90.5 AND time >= '1970-01-01T00:00:01Z' AND time < 5000").unwrap();
+        assert_eq!(p.query.filters, literal.query.filters);
+        assert_eq!(p.query.field_filters, literal.query.field_filters);
+        assert_eq!((p.query.t0, p.query.t1), (1000, 4999));
+        // A float stays a float, a name of digits sets a positional value, tag lists work.
+        let p = with(
+            "SELECT * FROM cpu WHERE usage = $1 AND host IN ($2, 'b')",
+            Params::new().set("1", 2.0).set("2", "a"),
+        )
+        .unwrap();
+        assert_eq!(p.query.field_filters[0].value, Value::F64(2.0));
+        assert_eq!(
+            p.query.filters,
+            [TagFilter::In("host".into(), vec!["a".into(), "b".into()])]
+        );
+        // A value is never query text: quotes and keywords inside it stay a string.
+        let p = with(
+            "SELECT * FROM cpu WHERE host = $1",
+            Params::new().push("a' OR '1'='1"),
+        )
+        .unwrap();
+        assert_eq!(
+            p.query.filters,
+            [TagFilter::Eq("host".into(), "a' OR '1'='1".into())]
+        );
+        // ... and never a name: a bound value cannot select a column or table.
+        assert!(with("SELECT $1 FROM cpu", Params::new().push("usage")).is_err());
+        assert!(with("SELECT * FROM $1", Params::new().push("cpu")).is_err());
+        assert!(
+            with(
+                "SELECT * FROM cpu WHERE $1 = 'a'",
+                Params::new().push("host")
+            )
+            .is_err()
+        );
+        // Missing, non-finite and malformed placeholders.
+        let e = with("SELECT * FROM cpu WHERE host = $host", Params::new()).unwrap_err();
+        assert!(e.contains("no value for parameter $host"), "{e}");
+        let e = with(
+            "SELECT * FROM cpu WHERE usage > $1",
+            Params::new().push(f64::NAN),
+        )
+        .unwrap_err();
+        assert!(e.contains("not a finite number"), "{e}");
+        assert!(with("SELECT * FROM cpu WHERE host = $", Params::new()).is_err());
+        assert!(with("SELECT * FROM cpu WHERE host = $0", Params::new().push("a")).is_err());
+        // Unused values are ignored; `$` inside a string literal is text.
+        let p = with(
+            "SELECT * FROM cpu WHERE host = '$1'",
+            Params::new().push("a").set("x", 1),
+        )
+        .unwrap();
+        assert_eq!(p.query.filters, [TagFilter::Eq("host".into(), "$1".into())]);
+        // InfluxQL: `$name`, as InfluxDB's params; a bound integer time is in database units.
+        let s = compile_influxql(
+            "SELECT max(usage) FROM cpu WHERE host = $h AND time >= $t GROUP BY time(1m)",
+            &Params::new().set("h", "a").set("t", 2000),
+            &schema,
+            1000,
+            0,
+        )
+        .unwrap();
+        let Statement::Select(p) = s else {
+            panic!("not a select")
+        };
+        assert_eq!(p.query.filters, [TagFilter::Eq("host".into(), "a".into())]);
+        assert_eq!(p.query.t0, 2000);
+    }
+
+    #[test]
     fn errors() {
         for bad in [
             "SELECT usage, avg(n) FROM cpu",
@@ -1596,7 +1764,7 @@ mod tests {
     }
 
     fn iq(q: &str) -> Result<Plan, String> {
-        match compile_influxql(q, &schema, 1000, 1_000_000)? {
+        match compile_influxql(q, &Params::new(), &schema, 1000, 1_000_000)? {
             Statement::Select(p) => Ok(*p),
             other => panic!("not a select: {other:?}"),
         }
@@ -1635,7 +1803,7 @@ mod tests {
             "SELECT usage FROM cpu WHERE host =~ /(/",
         ] {
             assert!(
-                compile_influxql(bad, &schema, 1000, 1_000_000).is_err(),
+                compile_influxql(bad, &Params::new(), &schema, 1000, 1_000_000).is_err(),
                 "accepted {bad:?}"
             );
         }
@@ -1643,7 +1811,7 @@ mod tests {
 
     #[test]
     fn influxql_show() {
-        let s = |q: &str| compile_influxql(q, &schema, 1000, 0).unwrap();
+        let s = |q: &str| compile_influxql(q, &Params::new(), &schema, 1000, 0).unwrap();
         assert_eq!(s("SHOW DATABASES"), Statement::ShowDatabases);
         assert_eq!(
             s("show measurements limit 3"),
