@@ -70,27 +70,7 @@ impl Format {
     }
 }
 
-/// The rows to output, as (batch, row) in output order, after ORDER BY, OFFSET and LIMIT.
-pub fn row_order(plan: &Plan, batches: &[RecordBatch]) -> Vec<(usize, usize)> {
-    let mut rows: Vec<(usize, usize)> = batches
-        .iter()
-        .enumerate()
-        .flat_map(|(b, batch)| (0..batch.len()).map(move |r| (b, r)))
-        .collect();
-    match plan.order {
-        // Stable: equal times keep group order.
-        Some(false) => rows.sort_by_key(|&(b, r)| batches[b].ts[r]),
-        Some(true) => rows.sort_by_key(|&(b, r)| std::cmp::Reverse(batches[b].ts[r])),
-        None => {}
-    }
-    let start = plan.offset.min(rows.len());
-    let end = plan
-        .limit
-        .map_or(rows.len(), |l| start.saturating_add(l).min(rows.len()));
-    rows.truncate(end);
-    rows.drain(..start);
-    rows
-}
+pub use crate::sql::row_order;
 
 /// Row `r`'s value of column `c`; `fixed` replaces the time (InfluxQL aggregates without
 /// `GROUP BY time` report the range start).

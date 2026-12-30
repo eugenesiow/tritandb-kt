@@ -25,6 +25,24 @@ Prometheus remote-write protobuf and snappy decoding, PromQL and SQL parsers, an
 writer are hand-written (rebuild-plan open decision 6): each is small next to the crates that
 would replace it (`hyper` + `tokio`, `prost`, `promql-parser`, `sqlparser`, `arrow`).
 
+### Python binding (`crates/tritan-py`; outside the Cargo workspace, never published to crates.io)
+Built by maturin into the `tritandb` wheel. It has its own lock file, so none of these reach a
+core crate, the server or `cargo publish`. Owner's decision (2026-12-30): the Arrow C Data
+Interface lives here, through the Arrow crates' FFI, so the core crates stay free of `unsafe`.
+
+| Crate | Why |
+|---|---|
+| `pyo3` (`abi3-py310`) | The CPython API, the GIL release and the stable ABI, so one wheel per platform covers Python 3.10 and later. Hand-written CPython bindings would be thousands of lines of `unsafe`. |
+| `arrow-array` (`ffi`), `arrow-buffer`, `arrow-schema` (`ffi`) | The Arrow C Data Interface, both ways: results leave as an `ArrowArrayStream` PyCapsule that pyarrow, pandas and Polars take without a copy, and `Db.write` reads any producer's stream. These are the pieces of `arrow` we need, not the umbrella crate (no compute kernels, IPC or CSV); `default-features = false`. |
+
+These bring in about 30 crates in all (`cargo tree -e normal`):
+- PyO3's macros (`syn`, `quote`, `proc-macro2`) and `pyo3-ffi`;
+- the helpers `arrow-array` always uses: `chrono` (for its temporal types), `half`, `num-*`,
+  `hashbrown` and `ahash`.
+
+The binding has one `unsafe` block: importing a caller's Arrow stream from its capsule
+(`src/ingest.rs`).
+
 Pre-approved for later milestones: `roaring` (postings),
 `zstd` and `lz4_flex` (optional cold-tier and transport compression, behind features).
 

@@ -235,6 +235,7 @@ Until now, other languages reach TritanDB only through the server: Python and No
   - Zero copy verified: Arrow buffers handed over are not copied (checked by buffer address or allocation count).
   - Prebuilt wheels / npm binaries for Linux (x86_64, aarch64; glibc and musl) and macOS (x86_64, arm64), built and tested in CI.
   - Binding overhead measured against the Rust API on the M4 cold-query and ingest benchmarks.
+- **Progress (2026-12-30):** the Python v1 slice is built in `crates/tritan-py`, on branch `rebuild/m5b`. It covers `connect`, writes (point, Arrow and line protocol), SQL with parameters, the builder, and Arrow PyCapsule results. Detail and departures from the design: [[language-bindings-api]] §11. Gate items still open: wheels, zero-copy and overhead measurements, pyarrow, pandas and Polars tests in CI, and the conformance suite.
 
 ### M6: Tiering and operations, **v0.3**
 - Day close: fold the late overlays into the partition, and optionally re-sort the segment.

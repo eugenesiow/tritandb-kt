@@ -1,0 +1,405 @@
+"""Tests of the Python binding (unittest, no dependencies). Tests that need pyarrow, pandas or
+Polars run only when those are installed."""
+
+import datetime as dt
+import importlib.util
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+import tritan
+
+UTC = dt.timezone.utc
+T0 = dt.datetime(2026, 1, 1, tzinfo=UTC)
+T0_MS = 1767225600000
+
+HAVE_PYARROW = importlib.util.find_spec("pyarrow") is not None
+HAVE_PANDAS = HAVE_PYARROW and importlib.util.find_spec("pandas") is not None
+HAVE_POLARS = importlib.util.find_spec("polars") is not None
+
+LP = "\n".join(
+    f"weather,station={s} temp={20 + i}.5,wind={i}i,ok={'t' if i % 2 else 'f'} "
+    f"{(T0_MS + i * 3_600_000) * 1_000_000}"
+    for s in ("KLAS", "KSFO")
+    for i in range(6)
+)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.db = tritan.connect(self.dir, precision="ms")
+
+    def tearDown(self):
+        self.db.close()
+
+
+class Connect(Base):
+    def test_one_handle_per_directory(self):
+        again = tritan.connect(self.dir)
+        self.db.create_table("t", {"v": "f64"})
+        self.assertEqual(again.tables(), ["t"])
+        self.assertEqual(again.precision, "ms")
+
+    def test_precision_must_match(self):
+        with self.assertRaises(tritan.InvalidError):
+            tritan.connect(self.dir, precision="ns")
+
+    def test_reopen_after_close_keeps_data(self):
+        self.db.write_lp(LP)
+        self.db.close()
+        with tritan.connect(self.dir) as db:
+            self.assertEqual(len(db.sql("SELECT temp FROM weather")), 12)
+        self.db = tritan.connect(self.dir)
+
+    def test_dropped_handle_releases_the_directory(self):
+        import gc
+
+        d = tempfile.mkdtemp()
+        db = tritan.connect(d)
+        db.write_lp("m v=1 1")
+        del db
+        gc.collect()
+        with tritan.connect(d) as again:
+            self.assertEqual(len(again.sql("SELECT v FROM m")), 1)
+
+    def test_closed_handle_refuses(self):
+        self.db.close()
+        with self.assertRaises(tritan.InvalidError):
+            self.db.tables()
+        self.db = tritan.connect(self.dir)
+
+    def test_other_process_is_locked_out(self):
+        code = (
+            "import sys, tritan\n"
+            "try:\n    tritan.connect(sys.argv[1])\nexcept tritan.LockedError:\n    sys.exit(3)\n"
+        )
+        rc = subprocess.run([sys.executable, "-c", code, self.dir]).returncode
+        self.assertEqual(rc, 3)
+
+    def test_errors_follow_pep_249(self):
+        self.assertTrue(issubclass(tritan.SqlError, tritan.InvalidError))
+        self.assertTrue(issubclass(tritan.InvalidError, tritan.ProgrammingError))
+        self.assertTrue(issubclass(tritan.LockedError, tritan.OperationalError))
+        self.assertTrue(issubclass(tritan.OperationalError, tritan.DatabaseError))
+        self.assertTrue(issubclass(tritan.DatabaseError, tritan.Error))
+
+    def test_sync_options(self):
+        for sync in ("always", "never", "250ms", dt.timedelta(seconds=1)):
+            d = tempfile.mkdtemp()
+            with tritan.connect(d, sync=sync) as db:
+                db.write_lp("m v=1 1")
+        with self.assertRaises(tritan.InvalidError):
+            tritan.connect(tempfile.mkdtemp(), sync="sometimes")
+
+
+class Writes(Base):
+    def setUp(self):
+        super().setUp()
+        self.db.create_table("weather", {"temp": "f64", "wind": "i64", "ok": "bool", "note": "str"})
+
+    def rows(self, sql="SELECT time, station, temp, wind, ok, note FROM weather ORDER BY time"):
+        return self.db.sql(sql).fetchall()
+
+    def test_writer_commits_on_exit(self):
+        with self.db.writer() as w:
+            w.append("weather", {"station": "KLAS"}, time=T0, fields={"temp": 1.5, "wind": 2})
+            w.append("weather", {"station": "KLAS"}, time=T0_MS + 1000,
+                     fields={"ok": True, "note": "hi"})
+            self.assertEqual(len(w), 2)
+        self.assertEqual(self.rows(), [
+            (T0, "KLAS", 1.5, 2, None, None),
+            (T0 + dt.timedelta(seconds=1), "KLAS", None, None, True, "hi"),
+        ])
+
+    def test_writer_rolls_back_on_exception(self):
+        with self.assertRaises(RuntimeError):
+            with self.db.writer() as w:
+                w.append("weather", {"station": "KLAS"}, time=T0, fields={"temp": 1.0})
+                raise RuntimeError("boom")
+        self.assertEqual(self.rows(), [])
+
+    def test_explicit_commit_and_rollback(self):
+        w = self.db.writer()
+        w.append("weather", time=T0, fields={"temp": 1.0})
+        w.rollback()
+        self.assertEqual(len(w), 0)
+        w.append("weather", time=T0, fields={"temp": 2.0})
+        w.commit()
+        self.assertEqual(self.db.sql("SELECT temp FROM weather").fetchall(), [(2.0,)])
+
+    def test_bad_points_are_refused(self):
+        w = self.db.writer()
+        with self.assertRaises(tritan.InvalidError):
+            w.append("weather", time=T0, fields={"nope": 1.0})
+        with self.assertRaises(tritan.InvalidError):
+            w.append("weather", time=dt.datetime(2026, 1, 1), fields={"temp": 1.0})
+        with self.assertRaises(tritan.InvalidError):
+            w.append("weather", time=T0, fields={"wind": 2**63})
+        with self.assertRaises(TypeError):
+            w.append("weather", time=T0, fields={"temp": [1.0]})
+        with self.assertRaises(TypeError):
+            w.append("weather", {"station": 5}, time=T0, fields={"temp": 1.0})
+        with self.assertRaises(tritan.InvalidError):
+            w.append("missing", time=T0, fields={"temp": 1.0})
+
+    def test_time_forms(self):
+        tz = dt.timezone(dt.timedelta(hours=8))
+        with self.db.writer() as w:
+            w.append("weather", time=T0_MS, fields={"wind": 1})
+            w.append("weather", time="2026-01-01T00:00:01Z", fields={"wind": 2})
+            w.append("weather", time=dt.datetime(2026, 1, 1, 8, 0, 2, tzinfo=tz), fields={"wind": 3})
+        got = [r[0] for r in self.db.sql("SELECT time, wind FROM weather ORDER BY time")]
+        self.assertEqual(got, [T0 + dt.timedelta(seconds=s) for s in range(3)])
+
+    def test_fields_added_after_the_writer_started(self):
+        w = self.db.writer()
+        w.append("weather", time=T0, fields={"temp": 1.0})
+        self.db.add_fields("weather", {"gust": "f64"})
+        w.append("weather", time=T0_MS + 1, fields={"gust": 3.0})
+        w.commit()
+        self.assertEqual(self.db.table("weather")["gust"], "f64")
+
+    def test_line_protocol(self):
+        self.assertEqual(self.db.write_lp(LP), 12)
+        self.assertEqual(self.db.table("weather")["wind"], "i64")
+        rows = self.db.sql("SELECT time, temp, wind, ok FROM weather WHERE station = 'KSFO' "
+                           "ORDER BY time LIMIT 2").fetchall()
+        self.assertEqual(rows, [(T0, 20.5, 0, False),
+                                (T0 + dt.timedelta(hours=1), 21.5, 1, True)])
+
+    def test_line_protocol_creates_tables_and_checks_types(self):
+        self.db.write_lp("cpu,host=a usage=1.5,n=3i 1000", precision="s")
+        self.assertEqual(self.db.table("cpu"), {"usage": "f64", "n": "i64"})
+        self.assertEqual(self.db.sql("SELECT time FROM cpu").fetchall(),
+                         [(dt.datetime(1970, 1, 1, 0, 16, 40, tzinfo=UTC),)])
+        with self.assertRaises(tritan.InvalidError):
+            self.db.write_lp("cpu,host=a usage=1i 2000", precision="s")
+        with self.assertRaises(tritan.InvalidError):
+            self.db.write_lp("cpu,host=a usage=1.0,usage2=1 2000\ncpu usage2=\"x\" 3")
+        with self.assertRaises(tritan.InvalidError):
+            self.db.write_lp("not line protocol")
+        # Nothing of a refused request is written.
+        self.assertEqual(len(self.db.sql("SELECT usage FROM cpu")), 1)
+
+
+class Queries(Base):
+    def setUp(self):
+        super().setUp()
+        self.db.write_lp(LP)
+
+    def test_bound_parameters(self):
+        named = self.db.sql("SELECT temp FROM weather WHERE station = $s AND temp > $t",
+                            {"s": "KLAS", "t": 23.0}).fetchall()
+        self.assertEqual(named, [(23.5,), (24.5,), (25.5,)])
+        positional = self.db.sql("SELECT temp FROM weather WHERE station = $1 AND time >= $2",
+                                 ("KSFO", T0 + dt.timedelta(hours=4))).fetchall()
+        self.assertEqual(positional, [(24.5,), (25.5,)])
+
+    def test_parameters_are_never_query_text(self):
+        evil = "KLAS' OR station = 'KSFO"
+        self.assertEqual(len(self.db.sql("SELECT temp FROM weather WHERE station = $1", [evil])), 0)
+        with self.assertRaises(tritan.SqlError):
+            self.db.sql("SELECT temp FROM weather WHERE station = $1", [])
+        with self.assertRaises(TypeError):
+            self.db.sql("SELECT temp FROM weather WHERE station = $1", "KLAS")
+
+    def test_sql_errors(self):
+        with self.assertRaises(tritan.SqlError):
+            self.db.sql("SELEC temp FROM weather")
+        with self.assertRaises(tritan.SqlError):
+            self.db.sql("SELECT temp FROM nowhere")
+
+    def test_builder_buckets_and_groups(self):
+        q = (tritan.Query("weather").where(station="KLAS").time(T0, T0 + dt.timedelta(hours=4))
+             .bucket("2h", tritan.avg("temp"), tritan.max("wind"), tritan.count("ok")))
+        r = self.db.query(q)
+        self.assertEqual(r.columns, ["time", "station", "avg(temp)", "max(wind)", "count(ok)"])
+        self.assertEqual(r.fetchall(), [
+            (T0, "KLAS", 21.0, 1, 2),
+            (T0 + dt.timedelta(hours=2), "KLAS", 23.0, 3, 2),
+        ])
+        all_ = self.db.query(tritan.Query("weather").aggregate(tritan.sum("wind")).group_by())
+        self.assertEqual(all_.fetchall(), [(30,)])
+
+    def test_builder_matches_sql(self):
+        q = tritan.Query("weather").bucket("3h", tritan.avg("temp")).group_by("station")
+        sql = ("SELECT time_bucket(INTERVAL '3 hours', time) AS t, station, avg(temp) "
+               "FROM weather GROUP BY t, station")
+        self.assertEqual(sorted(self.db.query(q).fetchall()), sorted(self.db.sql(sql).fetchall()))
+
+    def test_builder_filters(self):
+        q = tritan.Query("weather").where_not(station="KLAS").filter("temp", ">=", 24.0).fields("temp")
+        self.assertEqual(self.db.query(q).fetchall(), [
+            (T0 + dt.timedelta(hours=4), "KSFO", 24.5),
+            (T0 + dt.timedelta(hours=5), "KSFO", 25.5),
+        ])
+        q = tritan.Query("weather").where(station=["KLAS", "KSFO"]).aggregate(tritan.count("temp"))
+        self.assertEqual(sorted(self.db.query(q).fetchall()), [("KLAS", 6), ("KSFO", 6)])
+        with self.assertRaises(tritan.InvalidError):
+            tritan.Query("weather").filter("temp", "~", 1.0)
+
+    def test_builder_fill_and_windows(self):
+        self.db.write_lp("gap v=1 0\ngap v=3 7200000000000")
+        q = tritan.Query("gap").time(0, 3 * 3_600_000).bucket("1h", tritan.avg("v")).fill("linear")
+        self.assertEqual([r[-1] for r in self.db.query(q)], [1.0, 2.0, 3.0])
+        q = (tritan.Query("gap").time(0, 3 * 3_600_000)
+             .bucket(dt.timedelta(hours=1), tritan.avg("v")).fill("null"))
+        self.assertEqual([r[-1] for r in self.db.query(q)], [1.0, None, 3.0])
+        q = tritan.Query("gap").sma("v", "3h")
+        self.assertEqual(self.db.query(q).columns[-1], "sma(v)")
+        with self.assertRaises(tritan.InvalidError):
+            tritan.Query("gap").fill("sideways")
+
+    def test_latest(self):
+        self.assertEqual(sorted(self.db.latest("weather", ["temp"]).fetchall()),
+                         [("KLAS", 25.5), ("KSFO", 25.5)])
+
+    def test_series_and_admin(self):
+        self.assertEqual(sorted(s["station"] for s in self.db.series("weather")), ["KLAS", "KSFO"])
+        self.assertEqual(self.db.series("weather", where={"station": "KLAS"}), [{"station": "KLAS"}])
+        self.db.sync()
+        self.db.checkpoint()
+        self.assertGreater(self.db.stats()["blocks"], 0)
+        self.db.drop_before(T0 + dt.timedelta(days=1))
+        self.assertEqual(len(self.db.sql("SELECT temp FROM weather")), 0)
+        self.assertEqual(self.db.compact(), 0)
+
+    def test_parallel_queries(self):
+        out, errors = [], []
+
+        def run():
+            try:
+                for _ in range(20):
+                    out.append(len(self.db.sql("SELECT avg(temp) FROM weather GROUP BY station")))
+            except Exception as e:  # noqa: BLE001 - surfaced below
+                errors.append(e)
+
+        threads = [threading.Thread(target=run) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(out, [2] * 80)
+
+
+class Results(Base):
+    def setUp(self):
+        super().setUp()
+        self.db.write_lp(LP)
+
+    def test_one_shot(self):
+        r = self.db.sql("SELECT temp FROM weather")
+        self.assertEqual(len(r), 12)
+        self.assertEqual(r.columns, ["temp"])
+        r.fetchall()
+        with self.assertRaises(ValueError):
+            r.fetchall()
+        with self.assertRaises(ValueError):
+            r.__arrow_c_stream__()
+        self.assertEqual(len(r), 12)
+
+    def test_outlives_close(self):
+        r = self.db.sql("SELECT temp FROM weather WHERE station = 'KLAS' LIMIT 1")
+        self.db.close()
+        self.assertEqual(r.fetchall(), [(20.5,)])
+        self.db = tritan.connect(self.dir)
+
+    def test_empty_result_keeps_its_schema(self):
+        r = self.db.sql("SELECT time, temp FROM weather WHERE temp > 1000")
+        self.assertEqual((len(r), r.columns), (0, ["time", "temp"]))
+        self.assertEqual(r.fetchall(), [])
+
+    def test_capsules(self):
+        r = self.db.sql("SELECT time, station, temp FROM weather")
+        self.assertIn("arrow_schema", repr(r.__arrow_c_schema__()))
+        self.assertIn("arrow_array_stream", repr(r.__arrow_c_stream__()))
+
+    def test_arrow_round_trip(self):
+        # Result -> Arrow C stream -> Db.write: the C Data Interface both ways.
+        src = self.db.sql("SELECT time, station, temp, wind, ok FROM weather")
+        self.assertEqual(self.db.write("copy", src, tags=["station"]), 12)
+        self.assertEqual(self.db.table("copy"), {"temp": "f64", "wind": "i64", "ok": "bool"})
+        a = sorted(self.db.sql("SELECT time, station, temp, wind, ok FROM weather").fetchall())
+        b = sorted(self.db.sql("SELECT time, station, temp, wind, ok FROM copy").fetchall())
+        self.assertEqual(a, b)
+
+    def test_write_checks_its_input(self):
+        with self.assertRaises(TypeError):
+            self.db.write("copy", [1, 2, 3])
+        with self.assertRaises(tritan.InvalidError):
+            self.db.write("copy", self.db.sql("SELECT time, temp FROM weather"), time="ts")
+        with self.assertRaises(tritan.InvalidError):
+            self.db.write("weather", self.db.sql("SELECT time, station AS temp FROM weather"))
+
+
+@unittest.skipUnless(HAVE_PYARROW, "pyarrow is not installed")
+class WithPyArrow(Base):
+    def test_to_arrow_types(self):
+        import pyarrow as pa
+
+        self.db.write_lp(LP)
+        t = self.db.sql("SELECT time, station, temp, wind, ok FROM weather").to_arrow()
+        self.assertEqual(t.schema.field("time").type, pa.timestamp("ms", tz="UTC"))
+        self.assertFalse(t.schema.field("time").nullable)
+        self.assertEqual([t.schema.field(n).type for n in ("station", "temp", "wind", "ok")],
+                         [pa.string(), pa.float64(), pa.int64(), pa.bool_()])
+        self.assertEqual(t.num_rows, 12)
+
+    def test_write_from_pyarrow(self):
+        import pyarrow as pa
+
+        t = pa.table({
+            "ts": pa.array([T0_MS * 1000, T0_MS * 1000 + 1], pa.timestamp("us", tz="UTC")),
+            "host": ["a", "b"],
+            "v": pa.array([1.0, None]),
+            "n": pa.array([1, 2], pa.int32()),
+            "s": pa.array(["x", "y"], pa.large_string()),
+        })
+        self.assertEqual(self.db.write("m", t, tags=["host"], time="ts"), 2)
+        self.assertEqual(self.db.table("m"), {"v": "f64", "n": "i64", "s": "str"})
+        self.assertEqual(sorted(self.db.sql("SELECT host, v, n, s FROM m").fetchall()),
+                         [("a", 1.0, 1, "x"), ("b", None, 2, "y")])
+        naive = pa.table({"time": pa.array([1], pa.timestamp("ms")), "v": [1.0]})
+        with self.assertRaises(tritan.InvalidError):
+            self.db.write("m", naive)
+
+
+@unittest.skipUnless(HAVE_PANDAS, "pandas is not installed")
+class WithPandas(Base):
+    def test_round_trip(self):
+        import pandas as pd
+
+        df = pd.DataFrame({
+            "time": pd.to_datetime([T0_MS, T0_MS + 60_000], unit="ms", utc=True),
+            "station": ["KLAS", "KLAS"],
+            "temp": [1.5, 2.5],
+        })
+        self.db.write("weather", df, tags=["station"])
+        out = self.db.sql("SELECT time, station, temp FROM weather").to_pandas()
+        pd.testing.assert_frame_equal(out, df.astype({"time": "datetime64[ms, UTC]"}),
+                                      check_dtype=False)
+
+
+@unittest.skipUnless(HAVE_POLARS, "polars is not installed")
+class WithPolars(Base):
+    def test_round_trip(self):
+        import polars as pl
+
+        df = pl.DataFrame({
+            "time": [T0, T0 + dt.timedelta(minutes=1)],
+            "station": ["KLAS", "KSFO"],
+            "temp": [1.5, None],
+        })
+        self.db.write("weather", df, tags=["station"])
+        out = self.db.sql("SELECT time, station, temp FROM weather ORDER BY time").to_polars()
+        self.assertEqual(out["temp"].to_list(), [1.5, None])
+        self.assertEqual(out["station"].to_list(), ["KLAS", "KSFO"])
+        self.assertEqual(pl.DataFrame(self.db.sql("SELECT temp FROM weather")).height, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

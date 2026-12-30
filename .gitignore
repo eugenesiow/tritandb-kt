@@ -1,2 +1,6 @@
 .DS_Store
 /target/
+/crates/tritan-py/target/
+/crates/tritan-py/.venv/
+__pycache__/
+*.so

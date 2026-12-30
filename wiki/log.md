@@ -152,3 +152,8 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2026-12-30] decision | Native histogram type
 - Owner's decision: exponential histograms get a native histogram type (option A in [[otlp-metrics-design]] §4.6), shared with Prometheus native histograms, in M6 with OTLP. One scale per block (sealed when the scale changes), merged histograms as block summaries. [[rebuild-plan]] M6 is updated with its gate.
+
+## [2026-12-30] build | Python binding, first slice (M5b)
+- `crates/tritan-py` (PyO3 0.30 abi3-py310, maturin, `arrow-array` FFI), outside the Cargo workspace.
+- What it covers, its departures from the design (utf8 tags, row iteration, no time column for whole-range builder aggregates) and the remaining gate items: [[language-bindings-api]] §11. [[rebuild-plan]] M5b has a progress line.
+- `row_order` moved from the server into `tritan-sql`, so the server and the bindings share it.

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "tritandb"
+description = "TritanDB: a fast, compact time-series database, embedded in Python"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dynamic = ["version"]
+keywords = ["time-series", "database", "tsdb", "arrow", "sql"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Database :: Database Engines/Servers",
+]
+
+[project.optional-dependencies]
+arrow = ["pyarrow>=15"]
+pandas = ["pandas>=2.2", "pyarrow>=15"]
+polars = ["polars>=1.0"]
+
+[project.urls]
+Repository = "https://github.com/eugenesiow/tritandb-kt"
+
+[tool.maturin]
+python-source = "python"
+module-name = "tritan._native"
+features = []

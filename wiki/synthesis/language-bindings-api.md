@@ -200,6 +200,51 @@ Most of these need a **SQLAlchemy dialect** too, which is a separate piece of wo
 
 **Gate:** the conformance suite (§8) runs in sync mode too, and a benchmark shows the gain for small queries (to justify the extra API).
 
+## 11. Progress: Python v1 slice (2026-12-30)
+`crates/tritan-py` (branch `rebuild/m5b`). It is built by maturin and kept out of the Cargo workspace, so the core's tests, cross builds and `cargo publish` need no Python. It has its own lock file and an unwinding release profile.
+
+**Built:**
+- `connect`, with one shared handle per directory and process (a registry of weak handles), and the precision check.
+- The §3 error classes, with their PEP 249 parents.
+- `Db`: tables, series, `writer()`, `write` (Arrow in), `write_lp`, `sql` (bound parameters), `query` (builder), `latest`, plus the admin calls.
+- `Writer` as a context manager.
+- `Result`:
+  - exports `__arrow_c_stream__` and `__arrow_c_schema__`;
+  - converts with `to_arrow`, `to_pandas`, `to_polars` and `fetchall`;
+  - has `len()` and `columns`;
+  - stays readable after `close()`.
+- `.pyi` stubs and `py.typed`.
+
+**Behaviour:**
+- Every call releases the GIL, and panics become `InternalError`.
+- Queries check for Ctrl-C through `query_with`: every 64 cancel-hook calls, they take the GIL briefly.
+- The Arrow C Data Interface comes from `arrow-array`'s FFI (DEPENDENCIES.md). The one `unsafe` block imports a caller's stream.
+- `Db.write` hands 64-bit numeric columns without nulls to `append_columns` as borrowed slices. Narrower integers and `float32` are widened, and booleans are unpacked.
+
+**Departures from §3 and §4, and why:**
+- **Tag columns are `utf8`, not dictionary-encoded.** This matches the server's Arrow output byte for byte, as §3 also asks; the two requirements conflicted. Dictionary encoding can come later, as an option.
+- **Iterating a `Result` yields rows (tuples), not batches.** That works without pyarrow and behaves like a DB-API cursor. Batch iteration is one `pyarrow.RecordBatchReader.from_stream(r)` away.
+- **Builder aggregates over the whole range have no time column.** The engine reports the start of the range there, which is `i64::MIN` when the range is unbounded. SQL `SELECT avg(x) FROM t` has no time column either.
+- **No `read_only` option yet**, because the engine has no read-only open.
+- `write_lp` defaults to nanosecond timestamps, as in InfluxDB.
+- `numpy.datetime64` is taken as UTC.
+
+**Tests:**
+- 36 `unittest` cases.
+- One of them is the Arrow round trip `Result` → C stream → `Db.write`, which exercises export and import through the C Data Interface without pyarrow.
+- Another opens the directory from a second process and expects a lock error.
+- Tests that need pyarrow, pandas or Polars skip when those packages are missing.
+- CI runs the suite on Linux and macOS with Python 3.10 and 3.14.
+
+**Still open for the M5b gate (Python):**
+- The pyarrow, pandas and Polars tests in CI.
+- A zero-copy check by buffer address.
+- Wheels: manylinux, musllinux, macOS and `cp314t`, plus PyPI trusted publishing.
+- The overhead benchmark against Rust.
+- The shared conformance suite (§8).
+- Leak tests.
+- Free-threaded 3.14t builds.
+
 ## Relevance to a lightweight TSDB
 - **Adopt:** Arrow-first results (the PyCapsule protocol in Python), columnar bulk writes, transactions as context managers or callbacks, and typed stubs.
 - **Adapt:** DuckDB's connection-and-relation style, cut down to a one-shot result stream, because we have no lazy relational algebra to expose.

@@ -925,6 +925,28 @@ pub fn split_statements(q: &str) -> Vec<&str> {
     out.into_iter().filter(|s| !s.trim().is_empty()).collect()
 }
 
+/// The rows to output, as (batch, row) in output order, after ORDER BY, OFFSET and LIMIT.
+pub fn row_order(plan: &Plan, batches: &[tritan::RecordBatch]) -> Vec<(usize, usize)> {
+    let mut rows: Vec<(usize, usize)> = batches
+        .iter()
+        .enumerate()
+        .flat_map(|(b, batch)| (0..batch.len()).map(move |r| (b, r)))
+        .collect();
+    match plan.order {
+        // Stable: equal times keep group order.
+        Some(false) => rows.sort_by_key(|&(b, r)| batches[b].ts[r]),
+        Some(true) => rows.sort_by_key(|&(b, r)| std::cmp::Reverse(batches[b].ts[r])),
+        None => {}
+    }
+    let start = plan.offset.min(rows.len());
+    let end = plan
+        .limit
+        .map_or(rows.len(), |l| start.saturating_add(l).min(rows.len()));
+    rows.truncate(end);
+    rows.drain(..start);
+    rows
+}
+
 /// Compiles one InfluxQL statement with its parameters (`$name`, as InfluxDB's `params`).
 pub fn compile_influxql(
     stmt: &str,

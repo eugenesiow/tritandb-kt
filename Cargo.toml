@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The Python binding is built by maturin, with its own lock file and release profile (it needs
+# unwinding panics and a Python interpreter); it depends on the crates here by path.
+exclude = ["crates/tritan-py"]
 
 [workspace.package]
 version = "0.2.0"
