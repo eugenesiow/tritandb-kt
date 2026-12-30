@@ -5,7 +5,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tritan::{Agg, ColumnType, Db, Error, Fill, GroupBy, Options, Query, SyncMode, Value, Window};
+use tritan::{
+    Agg, ColumnSlice, ColumnType, Db, Error, FieldColumn, Fill, GroupBy, Options, Query, SyncMode,
+    Value, Window,
+};
 use tritan_sim::{SimClock, SimIo};
 
 const T0: i64 = 20_815 * 86_400_000;
@@ -488,4 +491,157 @@ fn simulated_disk_locks_too() {
     ));
     db.close().unwrap();
     Db::open_with(io, clock, "db", Options::default()).unwrap();
+}
+
+/// (host, ts, temp, n, ok, note)
+type TestRow = (&'static str, i64, f64, Option<i64>, bool, &'static str);
+/// (table, tag columns, timestamps, field columns)
+type BadCall<'a> = (
+    &'a str,
+    &'a [(&'a str, &'a [&'a str])],
+    &'a [i64],
+    Vec<FieldColumn<'a>>,
+);
+
+#[test]
+fn columnar_writes_match_point_writes() {
+    let fields = [
+        ("temp", ColumnType::F64),
+        ("n", ColumnType::I64),
+        ("ok", ColumnType::Bool),
+        ("note", ColumnType::Str),
+    ];
+    let rows: Vec<TestRow> = (0..300)
+        .map(|i| {
+            // Hosts interleave (not sorted by series); every 7th n is null.
+            let host = ["a", "b", "c"][(i * 7 % 3) as usize];
+            (
+                host,
+                T0 + i * 1000,
+                i as f64 / 4.0,
+                (i % 7 != 0).then_some(i),
+                i % 2 == 0,
+                "x",
+            )
+        })
+        .collect();
+    let all = |db: &Db<SimIo, SimClock>| {
+        db.query(
+            &Query::table("m")
+                .time(T0..T0 + 300_000)
+                .fields(["temp", "n", "ok", "note"]),
+        )
+        .unwrap()
+        .collect()
+    };
+
+    let by_point = sim_db();
+    by_point.create_table("m", &fields).unwrap();
+    let mut w = by_point.writer();
+    for &(host, t, temp, n, ok, note) in &rows {
+        let vals = [
+            Some(Value::F64(temp)),
+            n.map(Value::I64),
+            Some(Value::Bool(ok)),
+            Some(Value::Str(note.into())),
+        ];
+        w.append("m", &[("host", host)], t, &vals).unwrap();
+    }
+    w.commit().unwrap();
+
+    let by_column = sim_db();
+    by_column.create_table("m", &fields).unwrap();
+    let hosts: Vec<&str> = rows.iter().map(|r| r.0).collect();
+    let ts: Vec<i64> = rows.iter().map(|r| r.1).collect();
+    let temp: Vec<f64> = rows.iter().map(|r| r.2).collect();
+    let n: Vec<i64> = rows.iter().map(|r| r.3.unwrap_or(0)).collect();
+    let n_valid: Vec<bool> = rows.iter().map(|r| r.3.is_some()).collect();
+    let ok: Vec<bool> = rows.iter().map(|r| r.4).collect();
+    let note: Vec<&str> = rows.iter().map(|r| r.5).collect();
+    let mut w = by_column.writer();
+    // Fields in another order than the table's.
+    w.append_columns(
+        "m",
+        &[("host", &hosts)],
+        &ts,
+        &[
+            FieldColumn::new("note", ColumnSlice::Str(&note)),
+            FieldColumn::new("n", ColumnSlice::I64(&n)).with_validity(&n_valid),
+            FieldColumn::new("temp", ColumnSlice::F64(&temp)),
+            FieldColumn::new("ok", ColumnSlice::Bool(&ok)),
+        ],
+    )
+    .unwrap();
+    assert_eq!(w.len(), 300);
+    w.commit().unwrap();
+    assert_eq!(all(&by_column), all(&by_point));
+    assert_eq!(all(&by_column).len(), 3, "one batch per host");
+
+    // Fields not given are null; errors leave the batch unchanged.
+    let mut w = by_column.writer();
+    w.append_columns(
+        "m",
+        &[("host", &["d"])],
+        &[T0],
+        &[FieldColumn::new("temp", ColumnSlice::F64(&[1.0]))],
+    )
+    .unwrap();
+    assert_eq!(w.len(), 1);
+    let bad: [BadCall<'_>; 6] = [
+        ("nope", &[], &[T0], vec![]),
+        (
+            "m",
+            &[],
+            &[T0],
+            vec![FieldColumn::new("nope", ColumnSlice::F64(&[1.0]))],
+        ),
+        (
+            "m",
+            &[],
+            &[T0],
+            vec![FieldColumn::new("temp", ColumnSlice::I64(&[1]))],
+        ),
+        (
+            "m",
+            &[],
+            &[T0, T0 + 1],
+            vec![FieldColumn::new("temp", ColumnSlice::F64(&[1.0]))],
+        ),
+        ("m", &[("host", &["a", "b"])], &[T0], vec![]),
+        (
+            "m",
+            &[],
+            &[T0],
+            vec![
+                FieldColumn::new("temp", ColumnSlice::F64(&[1.0])),
+                FieldColumn::new("temp", ColumnSlice::F64(&[2.0])),
+            ],
+        ),
+    ];
+    for (table, tags, ts, cols) in bad {
+        assert!(matches!(
+            w.append_columns(table, tags, ts, &cols),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(w.len(), 1);
+    }
+    assert!(matches!(
+        w.append_columns(
+            "m",
+            &[],
+            &[T0],
+            &[FieldColumn::new("temp", ColumnSlice::F64(&[1.0])).with_validity(&[true, false])]
+        ),
+        Err(Error::Invalid(_))
+    ));
+    w.commit().unwrap();
+    let out = by_column
+        .query(
+            &Query::table("m")
+                .filter_tag("host", "d")
+                .fields(["temp", "n"]),
+        )
+        .unwrap()
+        .collect();
+    assert_eq!(out[0].column("n").unwrap().get(0), None);
 }

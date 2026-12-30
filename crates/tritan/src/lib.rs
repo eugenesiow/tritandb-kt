@@ -284,6 +284,79 @@ pub type Tags = Vec<(String, String)>;
 /// A series as a writer names it: table and tags (as given).
 type SeriesKey = (String, Vec<(String, String)>);
 
+/// One column of values for [`Writer::append_columns`], borrowed (no copy until the batch).
+#[derive(Debug, Clone, Copy)]
+pub enum ColumnSlice<'a> {
+    /// Floats.
+    F64(&'a [f64]),
+    /// Integers.
+    I64(&'a [i64]),
+    /// Booleans.
+    Bool(&'a [bool]),
+    /// Strings.
+    Str(&'a [&'a str]),
+}
+
+impl ColumnSlice<'_> {
+    fn len(&self) -> usize {
+        match self {
+            ColumnSlice::F64(v) => v.len(),
+            ColumnSlice::I64(v) => v.len(),
+            ColumnSlice::Bool(v) => v.len(),
+            ColumnSlice::Str(v) => v.len(),
+        }
+    }
+
+    fn column_type(&self) -> ColumnType {
+        match self {
+            ColumnSlice::F64(_) => ColumnType::F64,
+            ColumnSlice::I64(_) => ColumnType::I64,
+            ColumnSlice::Bool(_) => ColumnType::Bool,
+            ColumnSlice::Str(_) => ColumnType::Str,
+        }
+    }
+
+    fn get(&self, i: usize) -> Value {
+        match self {
+            ColumnSlice::F64(v) => Value::F64(v[i]),
+            ColumnSlice::I64(v) => Value::I64(v[i]),
+            ColumnSlice::Bool(v) => Value::Bool(v[i]),
+            ColumnSlice::Str(v) => Value::Str(v[i].to_owned()),
+        }
+    }
+}
+
+/// A named field column for [`Writer::append_columns`]: its values and, if it has nulls, a
+/// validity mask (`false` = null).
+#[derive(Debug, Clone, Copy)]
+pub struct FieldColumn<'a> {
+    /// The field's name.
+    pub name: &'a str,
+    /// One value per row (any value where the row is null).
+    pub values: ColumnSlice<'a>,
+    /// Per row, whether the value is present; `None` = no nulls.
+    pub validity: Option<&'a [bool]>,
+}
+
+impl<'a> FieldColumn<'a> {
+    /// A column without nulls.
+    pub fn new(name: &'a str, values: ColumnSlice<'a>) -> FieldColumn<'a> {
+        FieldColumn {
+            name,
+            values,
+            validity: None,
+        }
+    }
+
+    /// The same column with a validity mask.
+    pub fn with_validity(self, validity: &'a [bool]) -> FieldColumn<'a> {
+        FieldColumn {
+            validity: Some(validity),
+            ..self
+        }
+    }
+}
+
 /// Buffers points and commits them as one atomic batch.
 #[derive(Debug)]
 pub struct Writer<I: Io = StdIo, C: Clock = SystemClock> {
@@ -327,6 +400,95 @@ impl<I: Io, C: Clock> Writer<I, C> {
             row.resize(n_fields, None);
         }
         self.batch.push_iter(id, ts, row);
+        Ok(())
+    }
+
+    /// Adds many points at once, column by column: for each row, its tags (one column per tag
+    /// key), its timestamp and the given fields by name, in any order (fields not given are
+    /// null). Every column has one entry per row. The call checks the columns (lengths,
+    /// names, types) before buffering anything: on error the batch is unchanged. Series are
+    /// created on first use, as with [`append`](Self::append).
+    pub fn append_columns(
+        &mut self,
+        table: &str,
+        tags: &[(&str, &[&str])],
+        ts: &[i64],
+        fields: &[FieldColumn<'_>],
+    ) -> Result<()> {
+        let n = ts.len();
+        let def = self
+            .db
+            .table(table)?
+            .ok_or_else(|| Error::Invalid(format!("no table {table:?}")))?;
+        // Per field of the table, in order: its column, if given.
+        let mut by_pos: Vec<Option<&FieldColumn<'_>>> = vec![None; def.fields.len()];
+        for c in fields {
+            let pos = def
+                .fields
+                .iter()
+                .position(|f| f.name == c.name)
+                .ok_or_else(|| {
+                    Error::Invalid(format!("table {table:?} has no field {:?}", c.name))
+                })?;
+            if by_pos[pos].is_some() {
+                return Err(Error::Invalid(format!("field {:?} given twice", c.name)));
+            }
+            let want = def.fields[pos].column_type;
+            if c.values.column_type() != want {
+                return Err(Error::Invalid(format!(
+                    "field {:?} is {want:?}, got a {:?} column",
+                    c.name,
+                    c.values.column_type()
+                )));
+            }
+            if c.values.len() != n || c.validity.is_some_and(|v| v.len() != n) {
+                return Err(Error::Invalid(format!(
+                    "field {:?}: every column needs {n} entries, one per timestamp",
+                    c.name
+                )));
+            }
+            by_pos[pos] = Some(c);
+        }
+        if let Some((k, _)) = tags.iter().find(|(_, v)| v.len() != n) {
+            return Err(Error::Invalid(format!(
+                "tag {k:?}: every column needs {n} entries, one per timestamp"
+            )));
+        }
+        // Series per run of equal tags (bulk data usually comes sorted by series).
+        let mut ids = Vec::with_capacity(n);
+        let mut known: HashMap<Vec<&str>, SeriesId> = HashMap::new();
+        let mut last: Option<(usize, SeriesId)> = None;
+        for r in 0..n {
+            let same = last.is_some_and(|(p, _)| tags.iter().all(|(_, v)| v[p] == v[r]));
+            let id = match last {
+                Some((_, id)) if same => id,
+                _ => {
+                    let key: Vec<&str> = tags.iter().map(|(_, v)| v[r]).collect();
+                    match known.get(&key) {
+                        Some(&id) => id,
+                        None => {
+                            let pairs: Vec<(&str, &str)> =
+                                tags.iter().map(|(k, v)| (*k, v[r])).collect();
+                            let id = self.series(table, &pairs)?;
+                            known.insert(key, id);
+                            id
+                        }
+                    }
+                }
+            };
+            last = Some((r, id));
+            ids.push(id);
+        }
+        for (r, (&id, &t)) in ids.iter().zip(ts).enumerate() {
+            self.batch.push_iter(
+                id,
+                t,
+                by_pos.iter().map(|c| {
+                    c.filter(|c| c.validity.is_none_or(|v| v[r]))
+                        .map(|c| c.values.get(r))
+                }),
+            );
+        }
         Ok(())
     }
 
