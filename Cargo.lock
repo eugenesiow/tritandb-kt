@@ -49,7 +49,7 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "tritan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tritan-format",
  "tritan-query",
@@ -59,11 +59,11 @@ dependencies = [
 
 [[package]]
 name = "tritan-codec"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "tritan-format"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32c",
  "tritan-codec",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "tritan-query"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tritan-format",
  "tritan-sim",
@@ -80,23 +80,32 @@ dependencies = [
 
 [[package]]
 name = "tritan-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "miniz_oxide",
  "regex-lite",
  "tritan",
+ "tritan-sql",
 ]
 
 [[package]]
 name = "tritan-sim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tritan-format",
 ]
 
 [[package]]
+name = "tritan-sql"
+version = "0.2.0"
+dependencies = [
+ "regex-lite",
+ "tritan",
+]
+
+[[package]]
 name = "tritan-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tritan-format",
  "tritan-sim",

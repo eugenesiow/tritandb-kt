@@ -1,0 +1,18 @@
+[package]
+name = "tritan-sql"
+description = "TritanDB's SQL and InfluxQL subset, InfluxDB line protocol parser and time helpers, shared by its server and language bindings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["time-series", "database", "sql", "influxql", "line-protocol"]
+categories = ["database-implementations", "parser-implementations"]
+
+[dependencies]
+tritan = { version = "0.2.0", path = "../tritan" }
+regex-lite = "0.1"
+
+[lints]
+workspace = true

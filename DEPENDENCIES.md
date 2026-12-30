@@ -11,11 +11,14 @@ never become reachable from a core crate.
 | `crc32c` | `tritan-format` | CRC32C checksums on every block, index, segment header and manifest, using SSE4.2 / ARMv8 CRC instructions with a software fallback. Build-time only: `rustc_version`, `semver` |
 
 
-### Server-only (`tritan-server`; never reachable from a core crate)
-| Crate | Why |
-|---|---|
-| `regex-lite` | PromQL `=~` / `!~` label matchers (RE2 syntax, fully anchored). From the Rust project, no dependencies, small and with linear-time matching; a regex engine is not worth hand-writing. |
-| `miniz_oxide` (+ `adler2`) | Inflates gzip request bodies (Telegraf and InfluxDB clients send gzip by default). Pure Rust, no `unsafe` in its inflate path, `default-features = false`. Hand-writing inflate is about 400 lines of subtle code for no gain. |
+### Language crates and server (`tritan-sql`, `tritan-server`; never reachable from a core crate)
+`tritan-sql` holds the SQL and InfluxQL compiler and the line-protocol parser, shared by the
+server and the language bindings. It sits on top of `tritan`, never under it.
+
+| Crate | Used by | Why |
+|---|---|---|
+| `regex-lite` | `tritan-sql`, `tritan-server` | InfluxQL `=~` / `!~` tag filters and PromQL label matchers (RE2 syntax, fully anchored). From the Rust project, no dependencies, small and with linear-time matching; a regex engine is not worth hand-writing. |
+| `miniz_oxide` (+ `adler2`) | `tritan-server` | Inflates gzip request bodies (Telegraf and InfluxDB clients send gzip by default). Pure Rust, no `unsafe` in its inflate path, `default-features = false`. Hand-writing inflate is about 400 lines of subtle code for no gain. |
 
 The HTTP/1.1 server, line-protocol parser, gzip framing (RFC 1952 header and CRC-32 trailer),
 Prometheus remote-write protobuf and snappy decoding, PromQL and SQL parsers, and the Arrow IPC

@@ -11,9 +11,9 @@ keywords = ["time-series", "database", "embedded", "tsdb"]
 categories = ["database-implementations"]
 
 [dependencies]
-tritan-format = { version = "0.1.0", path = "../tritan-format" }
-tritan-storage = { version = "0.1.0", path = "../tritan-storage" }
-tritan-query = { version = "0.1.0", path = "../tritan-query" }
+tritan-format = { version = "0.2.0", path = "../tritan-format" }
+tritan-storage = { version = "0.2.0", path = "../tritan-storage" }
+tritan-query = { version = "0.2.0", path = "../tritan-query" }
 
 [dev-dependencies]
 tritan-sim = { path = "../tritan-sim" }

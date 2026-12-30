@@ -37,12 +37,14 @@ pub mod http;
 pub mod influx;
 pub mod ingest;
 pub mod json;
-pub mod lp;
 pub mod metrics;
 pub mod output;
 pub mod prom;
-pub mod sql;
-pub mod timefmt;
+
+// The SQL and InfluxQL compiler, line protocol and time helpers live in `tritan-sql`, shared
+// with the language bindings.
+pub use tritan_sql as sql;
+pub use tritan_sql::{lp, timefmt};
 
 use http::{Conn, ReadError, Request, Response};
 use ingest::{Ingest, Points, WriteError};

@@ -1,3 +1,7 @@
+//! TritanDB's query and ingest languages, shared by `tritan-server` and the language bindings
+//! so they speak one dialect: SQL and InfluxQL compiled to a [`Query`] (this module), InfluxDB
+//! line protocol ([`lp`]) and time helpers ([`timefmt`]).
+//!
 //! A time-series SQL subset, compiled to a [`Query`]:
 //!
 //! ```text
@@ -20,6 +24,9 @@
 //! Identifiers may be double-quoted; keywords are case-insensitive. A query with aggregates
 //! returns one row per bucket and group: grouped by the listed tags (by series when they are
 //! every tag key), or overall.
+
+pub mod lp;
+pub mod timefmt;
 
 use crate::timefmt::{ns_to_units, parse_duration, parse_rfc3339};
 use regex_lite::Regex;
