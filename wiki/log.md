@@ -171,3 +171,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 ## [2026-12-30] build | Conformance suite (M5b)
 - `conformance/`: 50 JSON cases, with runners in Rust (`cargo test`) and Python. Both pass. Node will add a third runner. [[language-bindings-api]] §11.
 - `tritan-sql` took over `table_info`, the builder's output layout and the line-protocol write path from the binding and the server, so there is one copy.
+
+## [2026-12-30] build | Lifetime, leak and thread tests (M5b)
+- `crates/tritan-py/tests/test_lifetime.py`, 15 cases: writer and result lifetimes, steady memory over 800 rounds of each workload (checked against an injected leak), and 8+3 threads on one `Db`. The free-threaded case runs on CI's `cp314t` wheels. [[language-bindings-api]] §11.

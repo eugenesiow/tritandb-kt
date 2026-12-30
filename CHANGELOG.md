@@ -11,6 +11,7 @@ release; breaking changes are listed under each release.
 - `tritan-sql` gains what the bindings shared by copying: `table_info`, `query_plan` (the
   output layout of a builder query) and the `ingest` module (`write_lp`, `ensure_schema`,
   `positions`, `convert_ts`, `type_name`). Additive; no behaviour changes.
+- Python: lifetime, leak and many-thread tests (`tests/test_lifetime.py`).
 
 ## 0.2.1 (2026-12-30)
 

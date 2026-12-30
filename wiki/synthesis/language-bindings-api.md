@@ -278,8 +278,25 @@ Most of these need a **SQLAlchemy dialect** too, which is a separate piece of wo
 
 **Still open for the M5b gate (Python):**
 - Wheels are built and tested in CI (`python-wheels.yml`): abi3 for manylinux_2_28 and musllinux_1_2 on x86_64 and aarch64, macOS arm64 and x86_64, `cp314t` for Linux x86_64 and aarch64 and macOS arm64, and an sdist that builds outside the repository. Each wheel runs the test suite after it is installed.
-- Leak tests.
-- Free-threaded 3.14t: the wheels build and pass the tests, and a test checks that importing `tritan` leaves the GIL off. Still to do: a stress test of one `Db` used from many threads without the GIL.
+- Free-threaded stress: the tests below run in CI on the `cp314t` wheels. No free-threaded interpreter has run them locally yet.
+
+**Lifetime, leak and thread tests (2026-12-30), `tests/test_lifetime.py`, 15 cases:**
+- **Lifetimes:**
+  - a writer dropped mid-transaction writes nothing;
+  - a writer outliving `close()` fails with a `tritan.Error`, not a crash;
+  - a live writer keeps the directory open, so reconnecting shares the handle;
+  - an exported Arrow stream outlives both its `Result` and its database;
+  - unconsumed capsules are released.
+- **Leaks:** memory must stay within 24 MB while a workload runs 800 more rounds after warming up. Workloads: queries of every kind (including errors and never-consumed results), Arrow round trips, rolled-back and dropped writers, and open/close cycles.
+  - Memory is read as current RSS on Linux and peak RSS on macOS.
+  - Calibrated on 2026-12-30 (Apple M): the clean workload grew 1 MB; keeping one unconsumed 3,600-row result per round grew 66 MB and failed.
+- **Threads:**
+  - 8 writer threads commit while 3 readers query; readers never see part of a commit, and every row arrives;
+  - one writer shared by 8 threads;
+  - one result raced by 8 threads: exactly one consumes it;
+  - connect/close races;
+  - on free-threaded builds, the GIL stays off under that load.
+- Found on the way: `SELECT count(v)` on a table with no series returns no row, not a row with 0. With no series there is no group. SQL databases return 0, so this is worth revisiting in the engine.
 
 ## Relevance to a lightweight TSDB
 - **Adopt:** Arrow-first results (the PyCapsule protocol in Python), columnar bulk writes, transactions as context managers or callbacks, and typed stubs.
