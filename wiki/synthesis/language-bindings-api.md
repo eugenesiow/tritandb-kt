@@ -254,8 +254,12 @@ Most of these need a **SQLAlchemy dialect** too, which is a separate piece of wo
   - Dictionary-encoded tag columns would remove that copy, but the server's Arrow output (§3) uses plain strings.
   - Query times are noisy on this machine: the same Rust example varies by up to 20% between runs. Pinned runs come with the benchmark environment ([[benchmark-environment]]).
 
+**Released (2026-12-30): `tritandb` 0.2.1 on PyPI** (https://pypi.org/p/tritandb), along with the crates at 0.2.1. One `v*` tag publishes both.
+- `python.yml` builds and tests every wheel through `python-wheels.yml`, then uploads to TestPyPI and then PyPI. Each upload uses trusted publishing, with signed provenance, behind an environment approval.
+- Checked after the release: `pip install tritandb` in a fresh environment passes the test suite, with and without the pandas and Polars extras.
+
 **Still open for the M5b gate (Python):**
-- Publishing the wheels to PyPI with trusted publishing. Wheels are built and tested in CI (`python-wheels.yml`): abi3 for manylinux_2_28 and musllinux_1_2 on x86_64 and aarch64, macOS arm64 and x86_64, `cp314t` for Linux x86_64 and aarch64 and macOS arm64, and an sdist that builds outside the repository. Each wheel runs the test suite after it is installed.
+- Wheels are built and tested in CI (`python-wheels.yml`): abi3 for manylinux_2_28 and musllinux_1_2 on x86_64 and aarch64, macOS arm64 and x86_64, `cp314t` for Linux x86_64 and aarch64 and macOS arm64, and an sdist that builds outside the repository. Each wheel runs the test suite after it is installed.
 - The shared conformance suite (§8).
 - Leak tests.
 - Free-threaded 3.14t: the wheels build and pass the tests, and a test checks that importing `tritan` leaves the GIL off. Still to do: a stress test of one `Db` used from many threads without the GIL.
