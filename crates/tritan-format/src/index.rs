@@ -163,6 +163,19 @@ impl BlockIndex {
         }
     }
 
+    /// Keeps only the entries for which `keep` returns true.
+    pub fn retain(&mut self, mut keep: impl FnMut(&IndexEntry) -> bool) {
+        self.series.retain(|_, s| {
+            let before = s.entries.len();
+            s.entries.retain(&mut keep);
+            if s.entries.len() != before {
+                s.rebuild_prefix(0);
+            }
+            !s.entries.is_empty()
+        });
+        self.len = self.series.values().map(|s| s.entries.len()).sum();
+    }
+
     /// Number of blocks.
     pub fn len(&self) -> usize {
         self.len

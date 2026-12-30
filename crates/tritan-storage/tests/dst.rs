@@ -180,6 +180,8 @@ struct Sim {
     pending_drop: Option<(u64, i64)>,
     clock_ts: i64,
     crashes: u32,
+    /// Day partitions compacted, over every open.
+    compactions: u64,
     /// Injected-fault count when the current operation started.
     mark: u64,
     /// Recently written (series, timestamp) pairs, for rewrites.
@@ -233,6 +235,7 @@ impl Sim {
             pending_drop: None,
             clock_ts: T0,
             crashes: 0,
+            compactions: 0,
             mark: 0,
             written: Vec::new(),
         }
@@ -351,6 +354,7 @@ impl Sim {
         if std::env::var_os("TRITAN_DST_TRACE").is_some() {
             eprintln!("crash (scheduled: {})", self.io.has_crashed());
         }
+        self.compactions += db.stats().compactions;
         drop(db);
         self.power_or_process_crash();
         self.crashes += 1;
@@ -575,6 +579,7 @@ impl Sim {
         // A clean close must make everything durable.
         let last = db.last_lsn();
         self.mark = self.io.stats().faults;
+        self.compactions += db.stats().compactions; // before close's own checkpoint
         match db.close() {
             Ok(()) => self.durable = self.durable.max(last),
             Err(e) => self.expect_injected(&e),
@@ -599,7 +604,7 @@ fn simulation() {
     // Wall time only decides when to stop starting seeds; each seed itself stays deterministic.
     let budget = std::time::Duration::from_secs(env("TRITAN_DST_SECONDS", u64::MAX / 4));
     let start = std::time::Instant::now();
-    let (mut ran, mut crashes) = (0u64, 0);
+    let (mut ran, mut crashes, mut compactions) = (0u64, 0, 0);
     for seed in first..first.saturating_add(n) {
         if start.elapsed() >= budget {
             break;
@@ -608,8 +613,10 @@ fn simulation() {
         let steps = 100 + sim.rng.below(300) as usize;
         sim.run(steps);
         crashes += sim.crashes;
+        compactions += sim.compactions;
         ran += 1;
     }
     assert!(ran == 0 || crashes > 0);
-    println!("{ran} seeds from {first}, {crashes} crashes");
+    assert!(ran < 50 || compactions > 0, "no day was ever compacted");
+    println!("{ran} seeds from {first}, {crashes} crashes, {compactions} compactions");
 }

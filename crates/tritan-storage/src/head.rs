@@ -22,7 +22,7 @@ use tritan_format::{Block, Column, FormatError, Values};
 
 /// A buffer seals past this many bytes even if it has fewer than `block_rows` rows, so
 /// encoded blocks stay far below the format's size limit.
-const MAX_BUFFER_BYTES: usize = 16 << 20;
+pub(crate) const MAX_BUFFER_BYTES: usize = 16 << 20;
 
 #[derive(Debug)]
 enum ColData {
@@ -55,7 +55,7 @@ pub(crate) struct Buffer {
 }
 
 impl Buffer {
-    fn new(fields: &[FieldDef], late: bool) -> Self {
+    pub(crate) fn new(fields: &[FieldDef], late: bool) -> Self {
         let mut b = Buffer {
             ts: Vec::new(),
             cols: Vec::new(),
@@ -215,7 +215,7 @@ impl Buffer {
 
     /// Appends a row. `values` must match the fields' types (checked by the caller); missing
     /// trailing values are null.
-    fn push(&mut self, ts: i64, values: &[Option<Value>]) {
+    pub(crate) fn push(&mut self, ts: i64, values: &[Option<Value>]) {
         if self.ts.last().is_some_and(|&last| ts < last) {
             self.sorted = false;
         }

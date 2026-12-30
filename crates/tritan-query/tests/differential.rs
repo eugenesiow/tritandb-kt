@@ -41,6 +41,8 @@ fn build(rng: &mut Rng) -> (SimIo, SimDb, Vec<i64>) {
     let mut db = Db::open(io.clone(), clock, "db", opts).unwrap();
     // The last field is sometimes added part-way, so older blocks and head chunks lack it.
     let late_field = rng.chance(0.3);
+    // Sometimes points spread over two or three days, so closed days get compacted.
+    let step = if rng.chance(0.3) { 360_000 } else { 60_000 };
     let batches = rng.below(40);
     let add_at = rng.below(batches + 1);
     let n0 = if late_field {
@@ -79,7 +81,7 @@ fn build(rng: &mut Rng) -> (SimIo, SimDb, Vec<i64>) {
                     clock_ts - rng.below(3_600_000) as i64,
                 ),
                 _ => {
-                    clock_ts += rng.below(60_000) as i64;
+                    clock_ts += rng.below(step) as i64;
                     (ids[rng.below(ids.len() as u64) as usize], clock_ts)
                 }
             };
@@ -631,10 +633,11 @@ fn queries_match_the_oracle() {
             .unwrap_or(d)
     };
     let (first, n) = (env("TRITAN_QUERY_SEED", 0), env("TRITAN_QUERY_SEEDS", 200));
-    let mut queries = 0;
+    let (mut queries, mut compactions) = (0, 0);
     for seed in first..first + n {
         let mut rng = Rng::new(seed);
         let (_io, db, stamps) = build(&mut rng);
+        compactions += db.stats().compactions;
         for _ in 0..20 {
             let q = random_query(&mut rng, &stamps);
             let got = match execute(&db, &q) {
@@ -689,7 +692,8 @@ fn queries_match_the_oracle() {
             queries += 1;
         }
     }
-    println!("{queries} queries");
+    assert!(n < 100 || compactions > 0, "no day was ever compacted");
+    println!("{queries} queries, {compactions} day compactions");
 }
 
 /// Which output columns of `a` are floats.
@@ -753,15 +757,17 @@ fn aligned_aggregates_read_no_block() {
     );
 }
 
-/// The paper's aggregation workload on default options: blocks never span an hour, so hourly
-/// (and coarser, hour-aligned) resampling is answered from summaries alone, and an aggregate over
-/// an arbitrary range decodes only its two edge blocks per series.
+/// The paper's aggregation workload on default options, two days, the clock in the second:
+/// the open day's blocks never span an hour, so hourly (and coarser, hour-aligned) resampling is
+/// answered from summaries alone; the closed day is compacted into 12-hour blocks, so 12-hour and
+/// daily buckets still are. An aggregate over an arbitrary range decodes only its two edge blocks
+/// per series.
 #[test]
 fn paper_aggregations_use_summaries() {
     let io = SimIo::new(2);
     let mut db = Db::open(
         io.clone(),
-        SimClock::new(T0 + 3 * 86_400_000),
+        SimClock::new(T0 + 86_400_000 + 43_200_000),
         "db",
         Options::default(),
     )
@@ -806,11 +812,31 @@ fn paper_aggregations_use_summaries() {
         Agg::count("f"),
         Agg::time_weighted_avg("f"),
     ];
-    for width in [3_600, 6 * 3_600, 86_400] {
+    // Day 0 is closed and compacted into 12-hour blocks (8640 rows a day fit 12 hours in
+    // 8192-row blocks); day 1 is still open, in hourly blocks.
+    assert_eq!(db.stats().compactions, 1);
+    for width in [12 * 3_600, 86_400] {
         let q = Query::table("m")
             .time(T0..T0 + 2 * 86_400_000)
             .bucket(Duration::from_secs(width), aggs.clone());
         assert_eq!(reads(&q), 0, "{width} s buckets: summaries only");
+    }
+    for width in [3_600, 6 * 3_600] {
+        // Finer buckets decode each compacted block once (2 per series); the open day's
+        // hourly blocks still answer from summaries.
+        let q = Query::table("m")
+            .time(T0..T0 + 2 * 86_400_000)
+            .bucket(Duration::from_secs(width), aggs.clone());
+        let n = reads(&q);
+        let cold = width == 3_600; // later queries find the blocks in the cache
+        assert!(
+            n == 2 * ids.len() as u64 || (!cold && n == 0),
+            "{width} s buckets: {n} reads"
+        );
+        let day1 = Query::table("m")
+            .time(T0 + 86_400_000..T0 + 2 * 86_400_000)
+            .bucket(Duration::from_secs(width), aggs.clone());
+        assert_eq!(reads(&day1), 0, "{width} s buckets on the open day");
     }
     let whole_days = Query::table("m")
         .time(T0..T0 + 2 * 86_400_000)

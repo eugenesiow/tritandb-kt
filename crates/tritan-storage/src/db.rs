@@ -1,9 +1,9 @@
 //! The database: write path, sealing, checkpoints, retention, recovery and raw scans.
 
 use crate::catalog::{Catalog, FieldDef, SeriesDef, TableDef, TagFilter, normalize_tags};
-use crate::head::{Buffer, Head, SealPolicy};
+use crate::head::{Buffer, Head, MAX_BUFFER_BYTES, SealPolicy};
 use crate::record::{self, Record};
-use crate::time::{day_of, dir_name};
+use crate::time::{day_of, dir_name, hour_end, hour_of};
 use crate::wal::{self, WalWriter};
 use crate::{
     Batch, ColumnType, Error, Options, Precision, Result, SeriesId, SyncMode, TableId, Value,
@@ -66,6 +66,8 @@ pub struct DbStats {
     pub segment_bytes_written: u64,
     /// Checkpoints since open.
     pub checkpoints: u64,
+    /// Day partitions rewritten by compaction since open.
+    pub compactions: u64,
 }
 
 #[derive(Debug)]
@@ -101,6 +103,8 @@ pub struct Db<I: Io = StdIo, C: Clock = SystemClock> {
     poisoned: bool,
     buf: Vec<u8>,
     seal_buf: Vec<(SeriesId, Buffer)>,
+    /// Newest timestamp written or stored: days ending a reorder window before it are closed.
+    max_ts: i64,
     stats: DbStats,
 }
 
@@ -196,6 +200,7 @@ impl<I: Io, C: Clock> Db<I, C> {
             poisoned: false,
             buf: Vec::new(),
             seal_buf: Vec::new(),
+            max_ts: i64::MIN,
             stats: DbStats::default(),
         };
         db.collect_garbage()?;
@@ -336,6 +341,7 @@ impl<I: Io, C: Clock> Db<I, C> {
                     entries
                 }
             };
+            self.max_ts = entries.iter().fold(self.max_ts, |m, e| m.max(e.meta.t_max));
             self.index.extend(entries);
             self.readers.insert(seg.file_id, (seg.partition, reader));
             self.next_file_id = self.next_file_id.max(seg.file_id.saturating_add(1));
@@ -629,6 +635,7 @@ impl<I: Io, C: Clock> Db<I, C> {
     fn insert(&mut self, b: &Batch) -> Result<()> {
         let mut seal = std::mem::take(&mut self.seal_buf);
         for (series, ts, values) in b.rows() {
+            self.max_ts = self.max_ts.max(ts);
             let fields = self.catalog.fields_of(series).unwrap_or(&[]);
             self.head
                 .insert(series, ts, values, fields, self.policy, &mut seal);
@@ -754,6 +761,7 @@ impl<I: Io, C: Clock> Db<I, C> {
             self.roll_wal()?;
             self.stats.checkpoints += 1;
         }
+        self.compact_closed_days()?;
         if let Some(days) = self.opts.retention_days {
             let today = self.clock.now_ms().div_euclid(86_400_000);
             let floor = today - i64::from(days) + 1;
@@ -762,6 +770,181 @@ impl<I: Io, C: Clock> Db<I, C> {
                 self.drop_partitions(floor)?;
             }
         }
+        Ok(())
+    }
+
+    /// Day-close compaction. A closed day (it ends a reorder window before the newest
+    /// timestamp or the clock) whose blocks number at least twice what its rows need is rewritten: per
+    /// series, its blocks are merged (last write wins) and re-cut into blocks spanning `k` whole
+    /// hours aligned to multiples of `k` in UTC, where `k` is the largest divisor of 24 whose
+    /// blocks fit in `block_rows` (a longer group is split at `block_rows`). Buckets that are
+    /// multiples of `k` hours are then still answered from block summaries alone. Late data seals into small blocks that overlap the day's
+    /// others; every read of them merges row by row, and each costs a full set of summaries.
+    ///
+    /// Crash safety: the new segment and index are written and published in one manifest that
+    /// also drops the day's old files, which are deleted afterwards. A crash before the
+    /// manifest leaves the old files live (recovery deletes the unlisted new ones); after it,
+    /// recovery deletes any old file left. Runs at checkpoints, with the head empty.
+    fn compact_closed_days(&mut self) -> Result<()> {
+        let per_day = 86_400 * self.catalog.precision.per_second();
+        // Per day: per series, (blocks, rows).
+        let mut days: BTreeMap<i32, BTreeMap<SeriesId, (usize, u64)>> = BTreeMap::new();
+        let mut ids: Vec<SeriesId> = self.index.series_ids().collect();
+        ids.sort_unstable();
+        for &s in &ids {
+            for e in self.index.blocks(s) {
+                if let Some((day, _)) = self.readers.get(&e.file_id) {
+                    let n = days.entry(*day).or_default().entry(s).or_default();
+                    n.0 += 1;
+                    n.1 += u64::from(e.meta.n_rows);
+                }
+            }
+        }
+        let block_rows = self.opts.block_rows as u64;
+        // Newer data or the clock (for backfills of past days) closes a day.
+        let now = i128::from(self.clock.now_ms()) * i128::from(self.catalog.precision.per_second())
+            / 1000;
+        let newest = self.max_ts.max(i64::try_from(now).unwrap_or(i64::MAX));
+        for (day, series) in days {
+            let day_end = (i64::from(day) + 1).saturating_mul(per_day);
+            if day_end.saturating_add(self.policy.window) > newest {
+                continue; // still open
+            }
+            let blocks: usize = series.values().map(|n| n.0).sum();
+            let needed: u64 = series
+                .values()
+                .map(|n| n.1.div_ceil(block_rows).max(1))
+                .sum();
+            if (blocks as u64) < 2 * needed {
+                continue;
+            }
+            self.compact_day(day, &series.into_keys().collect::<Vec<_>>())?;
+        }
+        Ok(())
+    }
+
+    /// Rewrites day `day`, which holds blocks of exactly `series`, into one new segment.
+    fn compact_day(&mut self, day: i32, series: &[SeriesId]) -> Result<()> {
+        let old: BTreeSet<u32> = self
+            .readers
+            .iter()
+            .filter(|(_, (d, _))| *d == day)
+            .map(|(&id, _)| id)
+            .collect();
+        let file_id = self.next_file_id;
+        self.next_file_id += 1;
+        let path = self.partition_dir(day).join(segment::file_name(file_id));
+        let mut w = SegmentWriter::create(&self.io, &path, file_id)?;
+        let block_rows = self.opts.block_rows;
+        for &s in series {
+            let Some(fields) = self.catalog.fields_of(s).map(<[FieldDef]>::to_vec) else {
+                continue;
+            };
+            // Oldest write first, as `sources` orders them.
+            let mut blocks: Vec<IndexEntry> = self
+                .index
+                .blocks(s)
+                .iter()
+                .filter(|e| old.contains(&e.file_id))
+                .cloned()
+                .collect();
+            blocks.sort_by_key(|e| (e.file_id, e.offset));
+            // Rows per hour (estimated from the blocks, a multi-hour block spread evenly), and
+            // the hours a block may span.
+            let p = self.catalog.precision;
+            let mut per_hour: BTreeMap<i64, u64> = BTreeMap::new();
+            for e in &blocks {
+                let (h0, h1) = (hour_of(e.meta.t_min, p), hour_of(e.meta.t_max, p));
+                let share = u64::from(e.meta.n_rows).div_ceil((h1 - h0 + 1) as u64);
+                for h in h0..=h1 {
+                    *per_hour.entry(h).or_default() += share;
+                }
+            }
+            let busiest = per_hour.values().copied().max().unwrap_or(1).max(1);
+            let k = [24, 12, 8, 6, 4, 3, 2]
+                .into_iter()
+                .find(|&k| k * busiest <= block_rows as u64)
+                .unwrap_or(1) as i64;
+            let mut buf = Buffer::new(&fields, false);
+            let mut group = None;
+            for &hour in per_hour.keys() {
+                let (t0, t1) = (hour_end(hour - 1, p), hour_end(hour, p) - 1);
+                let here: Vec<IndexEntry> = blocks
+                    .iter()
+                    .filter(|e| e.meta.t_min <= t1 && e.meta.t_max >= t0)
+                    .cloned()
+                    .collect();
+                let rows = self.merge_rows(s, &here, Vec::new(), t0, t1)?;
+                if rows.is_empty() {
+                    continue;
+                }
+                // A block holds one group of `k` hours.
+                let g = hour.div_euclid(k);
+                if group != Some(g) && buf.len() > 0 {
+                    w.append(&buf.to_block(s)?)?;
+                    buf = Buffer::new(&fields, false);
+                }
+                group = Some(g);
+                for r in rows {
+                    buf.push(r.ts, &r.values);
+                    if buf.len() >= block_rows || buf.bytes() >= MAX_BUFFER_BYTES {
+                        w.append(&buf.to_block(s)?)?;
+                        buf = Buffer::new(&fields, false);
+                    }
+                }
+            }
+            if buf.len() > 0 {
+                w.append(&buf.to_block(s)?)?;
+            }
+        }
+        let len = w.len();
+        let entries = w.finish()?;
+        let tix = FileEntry {
+            kind: FileKind::Index,
+            file_id,
+            partition: day,
+            len: 0,
+        };
+        let bytes = index::encode(&entries)?;
+        self.io.write_atomic(&self.file_path(&tix), &bytes)?;
+        let (gone, mut files): (Vec<FileEntry>, Vec<FileEntry>) =
+            self.manifest.files.iter().partition(|f| {
+                f.kind != FileKind::Catalog && f.partition == day && old.contains(&f.file_id)
+            });
+        files.push(FileEntry {
+            kind: FileKind::Segment,
+            len,
+            ..tix
+        });
+        files.push(FileEntry {
+            len: bytes.len() as u64,
+            ..tix
+        });
+        let manifest = Manifest {
+            generation: self.manifest.generation + 1,
+            wal_lsn: self.manifest.wal_lsn,
+            partition_floor: self.manifest.partition_floor,
+            files,
+        };
+        manifest.store(&self.io, &self.dir)?;
+        self.manifest = manifest;
+        // Switch readers and the index to the new segment, then delete the old files.
+        self.index.retain(|e| !old.contains(&e.file_id));
+        self.index.extend(entries);
+        self.readers
+            .insert(file_id, (day, SegmentReader::open(&self.io, &path)?));
+        for id in &old {
+            self.readers.remove(id);
+            self.cache.invalidate_file(*id);
+        }
+        for f in &gone {
+            match self.io.remove_file(&self.file_path(f)) {
+                Err(e) if !not_found(&e) => return Err(e.into()),
+                _ => {}
+            }
+        }
+        self.stats.segment_bytes_written += len;
+        self.stats.compactions += 1;
         Ok(())
     }
 
