@@ -16,9 +16,8 @@ use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use tritan::{ColumnType, Options, Precision, SyncMode};
+use std::sync::Arc;
+use tritan::{ColumnType, Precision, SyncMode};
 
 // PEP 249 classes, so a later DB-API module reuses them unchanged.
 create_exception!(tritan, Warning, PyException, "PEP 249 warning.");
@@ -133,60 +132,11 @@ pub(crate) fn guarded<T>(f: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
     })
 }
 
-/// One open database, shared by every Python handle on its directory.
-pub(crate) struct Shared {
-    pub(crate) db: tritan::Db,
-    path: PathBuf,
-    pub(crate) precision: Precision,
-    closed: AtomicBool,
-}
-
-impl Shared {
-    pub(crate) fn per_second(&self) -> i64 {
-        self.precision.per_second()
-    }
-
-    fn close(&self) -> tritan::Result<()> {
-        if self.closed.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
-        self.db.close()
-    }
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        // The last handle went away without close(): checkpoint now. Losing this is harmless
-        // (the next open replays the log), so an error is ignored.
-        let _ = self.close();
-    }
-}
-
-/// Open databases by canonical path: opening a directory twice in one process shares one
-/// handle, because the engine's directory lock refuses a second one.
-static OPEN: Mutex<Vec<(PathBuf, Weak<Shared>)>> = Mutex::new(Vec::new());
+pub(crate) use tritan_sql::handle::Shared;
+use tritan_sql::handle::precision_name;
 
 fn precision_of(s: &str) -> PyResult<Precision> {
-    Ok(match s {
-        "s" => Precision::Seconds,
-        "ms" => Precision::Millis,
-        "us" => Precision::Micros,
-        "ns" => Precision::Nanos,
-        _ => {
-            return Err(InvalidError::new_err(format!(
-                "precision {s:?}: expected \"s\", \"ms\", \"us\" or \"ns\""
-            )));
-        }
-    })
-}
-
-fn precision_name(p: Precision) -> &'static str {
-    match p {
-        Precision::Seconds => "s",
-        Precision::Millis => "ms",
-        Precision::Micros => "us",
-        Precision::Nanos => "ns",
-    }
+    tritan_sql::handle::precision_of(s).map_err(engine_err)
 }
 
 pub(crate) fn type_of(s: &str) -> PyResult<ColumnType> {
@@ -228,59 +178,9 @@ fn connect(
         }),
     };
     detached(py, move || {
-        let mut open = OPEN
-            .lock()
-            .map_err(|_| InternalError::new_err("registry poisoned"))?;
-        open.retain(|(_, w)| w.strong_count() > 0);
-        if let Ok(canon) = std::fs::canonicalize(&path)
-            && let Some(shared) = open
-                .iter()
-                .find(|(p, _)| *p == canon)
-                .and_then(|(_, w)| w.upgrade())
-                .filter(|s| !s.closed.load(Ordering::SeqCst))
-        {
-            if let Some(p) = precision
-                && p != shared.precision
-            {
-                return Err(InvalidError::new_err(format!(
-                    "{} is open with precision {:?}, not {:?}",
-                    path.display(),
-                    precision_name(shared.precision),
-                    precision_name(p)
-                )));
-            }
-            return Ok(Db { inner: shared });
-        }
-        let mut opts = Options::default();
-        if let Some(p) = precision {
-            opts.precision = p;
-        }
-        if let Some(s) = sync {
-            opts.sync = s;
-        }
-        opts.retention_days = retention;
-        let db = tritan::Db::open(&path, opts).map_err(engine_err)?;
-        let actual = db.precision().map_err(engine_err)?;
-        if let Some(p) = precision
-            && p != actual
-        {
-            let _ = db.close();
-            return Err(InvalidError::new_err(format!(
-                "{} was created with precision {:?}, not {:?}",
-                path.display(),
-                precision_name(actual),
-                precision_name(p)
-            )));
-        }
-        let canon = std::fs::canonicalize(&path).map_err(|e| IoError::new_err(e.to_string()))?;
-        let shared = Arc::new(Shared {
-            db,
-            path: canon.clone(),
-            precision: actual,
-            closed: AtomicBool::new(false),
-        });
-        open.push((canon, Arc::downgrade(&shared)));
-        Ok(Db { inner: shared })
+        tritan_sql::handle::connect(&path, precision, sync, retention)
+            .map(|inner| Db { inner })
+            .map_err(engine_err)
     })
 }
 

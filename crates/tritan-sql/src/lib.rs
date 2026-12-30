@@ -25,6 +25,7 @@
 //! returns one row per bucket and group: grouped by the listed tags (by series when they are
 //! every tag key), or overall.
 
+pub mod handle;
 pub mod ingest;
 pub mod lp;
 pub mod timefmt;
