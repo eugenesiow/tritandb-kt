@@ -20,7 +20,7 @@ jobs:
     permissions:
       id-token: write   # for the crates.io OIDC token exchange
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup show active-toolchain
       - name: the tag matches the workspace version
         run: |

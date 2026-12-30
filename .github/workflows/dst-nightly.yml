@@ -27,7 +27,7 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup show active-toolchain
       - run: cargo test --release -p tritan-storage --test dst --no-run
       - name: simulate
