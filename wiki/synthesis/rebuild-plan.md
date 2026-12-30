@@ -208,7 +208,11 @@ Wire formats must be *complete and thorough* (owner's decision): full Prometheus
   - Hand-written HTTP/1.1, JSON, snappy, protobuf, FlatBuffers/Arrow IPC and both parsers (open decision 6). The only new dependencies are `regex-lite` and `miniz_oxide`. Release binary: 1.3 MB (macOS arm64).
   - Deferred: OTLP metrics (M6), remote read's streamed chunk responses, Flux and the v2 query API (deprecated upstream).
   - Measured (Apple M-series, 1.8M-point file, 4 clients): HTTP ingest 0.48M points/s with an fsync per commit, 0.88M with `--sync 1`; VictoriaMetrics reaches 0.62M. Peak server RSS during that ingest: 113–117 MB with an fsync per commit and 100 MB with 1 s sync (embedded: 80 MB; VictoriaMetrics: 430 MB), down from 150–170 MB once each request became one compact batch of interned names instead of strings per point.
-  - Gate items not yet run: TSBS, Grafana and the cross-database benchmarks all need downloads the owner has not yet approved.
+  - **Gate run (2026-12-30), Apple M-series:**
+    - **TSBS devops** (scale 100, 1 day, 87M values) loads end to end at 5.9M values/s with an fsync per commit. All 15 query types run over InfluxQL. Answers match the generated data, checked independently for 4 types. Two features were added to get there: field filters (`WHERE usage_user > 90`) and delayed metric-name removal for PromQL.
+    - **Grafana 13.4.1:** its built-in Prometheus data source passes the health check. Range and instant panels, the metric browser, label values and series work through Grafana's proxy.
+    - **VictoriaMetrics, on the same data:** PromQL answers are identical. TritanDB ingests 19% faster with 60% less memory, and small queries are level. Disk is 3.1× larger and all-host aggregations are 5–9× slower, both from block fragmentation; details in [[victoriametrics]]. **Next: day-close compaction.**
+    - **Not run yet:** TSBS IoT, QuestDB, InfluxDB 3 Core and DuckDB, and x86. These need further downloads and a Linux x86 machine.
 
 ### M5b: Python and Node bindings, **v0.2.x**
 Until now, other languages reach TritanDB only through the server: Python and Node use the M5 Prometheus and InfluxDB APIs with existing clients, and `/api/v1/sql?format=arrow` with pyarrow, polars or `apache-arrow`. M5b adds **in-process** use, the way DuckDB and SQLite are used. It comes after M5 because M5 is expected to change the `tritan` API (streaming results), and bindings would freeze it too early.

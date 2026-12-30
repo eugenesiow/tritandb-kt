@@ -118,3 +118,7 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2026-12-29] build | Server ingest memory
 - Each write request is now one compact batch: names and tag values are interned per request and points refer to them by id. The line-protocol parser borrows from the body. Peak RSS for the 1.8M-point HTTP load: 168 → 113–117 MB with an fsync per commit, 152 → 100 MB with 1 s sync. Unsynced ingest is about 10% faster. Shrinking each batch before queueing was tried and made it worse (about 270 MB, allocator fragmentation), so it was dropped. The release binary is 1.3 MB, not the 768 KB logged before the query surfaces were added. [[rebuild-plan]] is updated.
+
+## [2026-12-30] benchmark | M5 gate: TSBS devops, Grafana, VictoriaMetrics
+- TSBS devops (scale 100, 1 day) runs end to end. Fixes it needed: field filters in the engine, SQL and InfluxQL; delayed metric-name removal in PromQL; and selectors read through the columnar engine (`double-groupby-all` 306 → 64 ms). Grafana 13.4.1's Prometheus data source works.
+- Against VictoriaMetrics v1.159.0 on the same data: identical PromQL answers; ingest 6.7M vs 5.6M values/s; peak RSS 627 vs 1,577 MB. TritanDB loses on disk (163 vs 53 MB) and on all-host aggregations (5–9×), both from fragmented, overlapping blocks of late rows. Next: day-close compaction. [[victoriametrics]] and [[rebuild-plan]] are updated.

@@ -64,6 +64,38 @@ Caveats:
 - Disk size is the fairest comparison. Part of TritanDB's lead comes from storing one shared timestamp column per wide row, where VictoriaMetrics stores six single-value series (one per field), each with its own timestamps.
 - Both used defaults. VictoriaMetrics' in-memory caches explain much of its RSS, and it can be tuned down.
 
+## Our measurement: TSBS devops over HTTP (2026-12-30)
+*Our measurement*, not a vendor benchmark. Same machine and VictoriaMetrics version as above.
+- **Data:** TSBS (`timescale/tsbs` at `e0bac4d`) devops, scale 100, one day at 10 s: 7.78M rows, 87.3M values, 3.1 GB of line protocol. Mostly small integers.
+- **Load:** `tsbs_load_influx`, 8 workers, 10k-line gzip batches, into both servers' line-protocol endpoints. TritanDB ran with `--sync 1`, the closest match to VictoriaMetrics' buffered writes. With `--sync always` it reached 5.9M values/s.
+- **Queries:** `tsbs_run_queries_victoriametrics`, 50 PromQL queries per type, one worker, after one warm-up pass. VictoriaMetrics' result cache was off (`-search.disableCache`).
+- **Answers:** for every query type, the first 3 queries gave the same series, timestamps and values (within 3e-15) on both.
+
+| | VictoriaMetrics | TritanDB server |
+|---|---|---|
+| Ingest | 5.63M values/s | 6.71M values/s |
+| Peak RSS while loading | 1,577 MB | 627 MB |
+| Disk | **53 MB** (0.6 B/value) | 163 MB (1.9 B/value) |
+
+| Median latency | VictoriaMetrics | TritanDB |
+|---|---|---|
+| single-groupby-1-1-1 | 0.21 ms | 0.24 ms |
+| single-groupby-1-1-12 | 0.38 ms | 0.48 ms |
+| single-groupby-1-8-1 | 0.69 ms | 0.56 ms |
+| single-groupby-5-1-1 | 0.47 ms | 0.34 ms |
+| single-groupby-5-1-12 | 1.05 ms | 1.36 ms |
+| single-groupby-5-8-1 | 0.94 ms | 0.80 ms |
+| cpu-max-all-1 | 0.51 ms | 0.65 ms |
+| cpu-max-all-8 | 1.30 ms | 2.90 ms |
+| double-groupby-1 | 1.82 ms | 17.5 ms |
+| double-groupby-5 | 5.93 ms | 38.1 ms |
+| double-groupby-all | 11.9 ms | 64.2 ms |
+
+Where TritanDB loses, and why:
+- **Disk and the large queries share a cause: block fragmentation.** The 8 loader workers commit batches slightly out of order, so rows for an already-sealed hour seal again as small overlapping blocks. 7,500 of 35,700 blocks overlap, and the smallest 10% hold 9 rows or fewer (a full series-hour has 360). Overlapping blocks are merged row by row on every read, and that merge dominates the profile of `double-groupby-*`. Each small block also carries a full set of summaries and an index entry. The proposed fix is day-close compaction: rewrite each series' day into large, non-overlapping blocks ([[rebuild-plan]] open decision 3).
+- VictoriaMetrics also compresses its parts with zstd on top of its delta encoding. TritanDB uses no entropy coder.
+- TSBS's PromQL relies on `by (__name__)` after `max_over_time`, which works in MetricsQL and in Prometheus 3's delayed name removal. TritanDB now implements delayed name removal.
+
 ## Relevance to a lightweight TSDB
 - **Adopt:** separate timestamp and value streams; blocks of one series, sorted by series then time; atomic part publish via fsync + manifest rename; keep only a tiny metaindex in RAM; monthly or daily partition directories; **zstd over already-delta-encoded blocks** (see [[chimp-compression]], [[alp-compression]] for float codecs).
 - **Adapt:** the 5 s no-WAL window is fine for metrics and questionable for IoT billing or sensor logs. Make it a knob. Merge-heavy LSM writes are SD-card-unfriendly ([[flash-and-sd-card-wear]]). Per-series append files avoid most merges for in-order data.
