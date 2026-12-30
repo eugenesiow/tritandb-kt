@@ -227,30 +227,72 @@ pub fn write(
             }
             out.buf().extend_from_slice(s.as_bytes());
         }
-        Format::Arrow => {
-            let types: Vec<ArrowType> = cols.iter().map(|c| arrow_type(c, per_second)).collect();
-            let fields: Vec<(String, ArrowType, bool)> = cols
-                .iter()
-                .zip(&types)
-                .map(|(c, &t)| (c.name().to_owned(), t, !matches!(c, OutCol::Time(_))))
-                .collect();
-            arrow::schema_message(&fields, out.buf());
-            let mut builders: Vec<ArrowColumn> =
-                types.iter().map(|&t| ArrowColumn::new(t)).collect();
-            for chunk in rows.chunks(ARROW_ROWS) {
-                for (c, col) in cols.iter().zip(&mut builders) {
-                    col.clear();
-                    for &(b, r) in chunk {
-                        push_arrow(col, cell(c, &batches[b], r, plan.fixed_time));
-                    }
-                }
-                arrow::batch_message(&builders, out.buf());
-                out.maybe_flush()?;
-            }
-            arrow::end_of_stream(out.buf());
-        }
+        Format::Arrow => arrow_rows(plan, batches, &rows, per_second, out)?,
     }
     out.maybe_flush()
+}
+
+/// Where an Arrow stream goes: a buffer, drained now and then.
+trait Sink {
+    fn buf(&mut self) -> &mut Vec<u8>;
+    fn maybe_flush(&mut self) -> io::Result<()>;
+}
+
+impl Sink for Chunked<'_> {
+    fn buf(&mut self) -> &mut Vec<u8> {
+        Chunked::buf(self)
+    }
+    fn maybe_flush(&mut self) -> io::Result<()> {
+        Chunked::maybe_flush(self)
+    }
+}
+
+impl Sink for Vec<u8> {
+    fn buf(&mut self) -> &mut Vec<u8> {
+        self
+    }
+    fn maybe_flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn arrow_rows(
+    plan: &Plan,
+    batches: &[RecordBatch],
+    rows: &[(usize, usize)],
+    per_second: i64,
+    out: &mut impl Sink,
+) -> io::Result<()> {
+    let cols = &plan.columns;
+    let types: Vec<ArrowType> = cols.iter().map(|c| arrow_type(c, per_second)).collect();
+    let fields: Vec<(String, ArrowType, bool)> = cols
+        .iter()
+        .zip(&types)
+        .map(|(c, &t)| (c.name().to_owned(), t, !matches!(c, OutCol::Time(_))))
+        .collect();
+    arrow::schema_message(&fields, out.buf());
+    let mut builders: Vec<ArrowColumn> = types.iter().map(|&t| ArrowColumn::new(t)).collect();
+    for chunk in rows.chunks(ARROW_ROWS) {
+        for (c, col) in cols.iter().zip(&mut builders) {
+            col.clear();
+            for &(b, r) in chunk {
+                push_arrow(col, cell(c, &batches[b], r, plan.fixed_time));
+            }
+        }
+        arrow::batch_message(&builders, out.buf());
+        out.maybe_flush()?;
+    }
+    arrow::end_of_stream(out.buf());
+    Ok(())
+}
+
+/// The result as one Arrow IPC stream in memory, laid out as `format=arrow` sends it.
+pub fn arrow_stream(plan: &Plan, batches: &[RecordBatch], per_second: i64) -> Vec<u8> {
+    let rows = row_order(plan, batches);
+    let mut out = Vec::new();
+    // Writing to a Vec cannot fail.
+    let _ = arrow_rows(plan, batches, &rows, per_second, &mut out);
+    out
 }
 
 fn push_arrow(col: &mut ArrowColumn, c: Cell) {
