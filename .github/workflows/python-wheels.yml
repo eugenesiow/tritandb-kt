@@ -8,9 +8,11 @@
 # - An sdist, built into a wheel from scratch to check that it is complete.
 name: python-wheels
 
+# Not on every push to a working branch (ci.yml runs the Python tests there): on master, pull
+# requests, by hand, and from python.yml when publishing. macOS runners are scarce.
 on:
   push:
-    branches: [master, "rebuild/**"]
+    branches: [master]
     paths: ["crates/**", "rust-toolchain.toml", ".github/workflows/python-wheels.yml"]
   pull_request:
     paths: ["crates/**", "rust-toolchain.toml", ".github/workflows/python-wheels.yml"]
@@ -19,6 +21,12 @@ on:
 
 permissions:
   contents: read
+
+# A newer push or pull-request update cancels the older run of the same kind (master keeps every
+# run). When python.yml calls this workflow, the group carries the caller's event and ref.
+concurrency:
+  group: python-wheels-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CARGO_TERM_COLOR: always

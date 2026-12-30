@@ -5,6 +5,11 @@ on:
     branches: [master, "rebuild/**"]
   pull_request:
 
+# A newer push to the same branch cancels the older run (master keeps every run).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -38,6 +43,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         python: ["3.10", "3.14"]
+        # macOS runners are scarce (5 at a time on free plans): the oldest Python runs on Linux.
+        exclude:
+          - { os: macos-latest, python: "3.10" }
     defaults:
       run:
         working-directory: crates/tritan-py
