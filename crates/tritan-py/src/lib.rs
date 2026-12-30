@@ -18,7 +18,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use tritan::{ColumnType, Options, Precision, SyncMode, TagFilter};
+use tritan::{ColumnType, Options, Precision, SyncMode};
 
 // PEP 249 classes, so a later DB-API module reuses them unchanged.
 create_exception!(tritan, Warning, PyException, "PEP 249 warning.");
@@ -201,15 +201,6 @@ pub(crate) fn type_of(s: &str) -> PyResult<ColumnType> {
             )));
         }
     })
-}
-
-pub(crate) fn type_name(t: ColumnType) -> &'static str {
-    match t {
-        ColumnType::F64 => "f64",
-        ColumnType::I64 => "i64",
-        ColumnType::Bool => "bool",
-        ColumnType::Str => "str",
-    }
 }
 
 /// Opens (or creates) the database in `path`.
@@ -427,7 +418,10 @@ impl Db {
     #[pyo3(signature = (text, *, precision="ns"))]
     fn write_lp(&self, py: Python<'_>, text: &str, precision: &str) -> PyResult<usize> {
         let from = precision_of(precision)?.per_second();
-        detached(py, || ingest::write_lp(&self.inner, text, from))
+        detached(py, || {
+            tritan_sql::ingest::write_lp(&self.inner.db, text.as_bytes(), from, now_ns())
+                .map_err(engine_err)
+        })
     }
 
     /// Runs a SQL query (the server's dialect). `params` binds `$name` placeholders (a dict)
@@ -533,26 +527,13 @@ impl Db {
     }
 }
 
-/// The table's fields and its series' tag keys and values, for the SQL compiler.
-pub(crate) fn table_info(db: &tritan::Db, name: &str) -> Result<tritan_sql::TableInfo, String> {
-    let def = db
-        .table(name)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no table {name:?}"))?;
-    let mut tags: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
-        std::collections::BTreeMap::new();
-    for (_, t) in db
-        .series_list(name, &[] as &[TagFilter])
-        .map_err(|e| e.to_string())?
-    {
-        for (k, v) in t {
-            tags.entry(k).or_default().insert(v);
-        }
-    }
-    Ok(tritan_sql::TableInfo {
-        fields: def.fields,
-        tags,
-    })
+pub(crate) use tritan_sql::ingest::type_name;
+pub(crate) use tritan_sql::table_info;
+
+fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
 }
 
 #[pymodule]

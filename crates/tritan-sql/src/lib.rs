@@ -1,6 +1,6 @@
 //! TritanDB's query and ingest languages, shared by `tritan-server` and the language bindings
 //! so they speak one dialect: SQL and InfluxQL compiled to a [`Query`] (this module), InfluxDB
-//! line protocol ([`lp`]) and time helpers ([`timefmt`]).
+//! line protocol ([`lp`]), time helpers ([`timefmt`]) and the bindings' write path ([`ingest`]).
 //!
 //! A time-series SQL subset, compiled to a [`Query`]:
 //!
@@ -25,6 +25,7 @@
 //! returns one row per bucket and group: grouped by the listed tags (by series when they are
 //! every tag key), or overall.
 
+pub mod ingest;
 pub mod lp;
 pub mod timefmt;
 
@@ -33,8 +34,8 @@ use regex_lite::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use tritan::{
-    Agg, AggKind, CmpOp, ColumnType, FieldDef, FieldFilter, Fill, GroupBy, Query, TagFilter, Value,
-    Window,
+    Agg, AggKind, CmpOp, ColumnType, FieldDef, FieldFilter, Fill, GroupBy, Query, Select,
+    TagFilter, Value, Window,
 };
 
 /// What a statement needs to know about its table.
@@ -945,6 +946,73 @@ pub fn row_order(plan: &Plan, batches: &[tritan::RecordBatch]) -> Vec<(usize, us
     rows.truncate(end);
     rows.drain(..start);
     rows
+}
+
+/// A table's fields and its series' tag keys and values, for [`compile`]'s `table_of`.
+pub fn table_info(db: &tritan::Db, name: &str) -> Result<TableInfo, String> {
+    let def = db
+        .table(name)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no table {name:?}"))?;
+    let mut tags: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (_, t) in db.series_list(name, &[]).map_err(|e| e.to_string())? {
+        for (k, v) in t {
+            tags.entry(k).or_default().insert(v);
+        }
+    }
+    Ok(TableInfo {
+        fields: def.fields,
+        tags,
+    })
+}
+
+/// The output layout of a builder [`Query`], as the language bindings return it: `time`
+/// (except for an aggregate over the whole range, whose only time would be the range start),
+/// then the group's tag keys (every tag key of the matching series for raw and per-series
+/// queries, the grouping tags, or none), then the query's columns. Rows come in engine order.
+pub fn query_plan(db: &tritan::Db, q: Query) -> tritan::Result<Plan> {
+    let keys: Vec<String> = match &q.select {
+        Select::Aggregate {
+            group_by: GroupBy::Tags(keys),
+            ..
+        } => keys.clone(),
+        Select::Aggregate {
+            group_by: GroupBy::All,
+            ..
+        } => Vec::new(),
+        _ => db
+            .series_list(&q.table, &q.filters)?
+            .into_iter()
+            .flat_map(|(_, tags)| tags.into_iter().map(|(k, _)| k))
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .collect(),
+    };
+    let timed = !matches!(&q.select, Select::Aggregate { bucket: None, .. });
+    let mut columns = Vec::new();
+    if timed {
+        columns.push(OutCol::Time("time".into()));
+    }
+    columns.extend(keys.into_iter().map(|k| OutCol::Tag {
+        name: k.clone(),
+        key: k,
+    }));
+    columns.extend(
+        db.schema(&q)?
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, ty))| OutCol::Value { name, index, ty }),
+    );
+    Ok(Plan {
+        table: q.table.clone(),
+        query: q,
+        columns,
+        order: None,
+        limit: None,
+        offset: 0,
+        group_tags: Vec::new(),
+        fixed_time: None,
+    })
 }
 
 /// Compiles one InfluxQL statement with its parameters (`$name`, as InfluxDB's `params`).

@@ -468,24 +468,7 @@ fn write_lp(req: &Request, st: &State, api: Api) -> Response {
     }
 }
 
-/// A table's fields and its series' tag keys and values.
-pub(crate) fn table_info(db: &Db, name: &str) -> Result<sql::TableInfo, String> {
-    let def = db
-        .table(name)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no table {name:?}"))?;
-    let mut tags: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
-        std::collections::BTreeMap::new();
-    for (_, t) in db.series_list(name, &[]).map_err(|e| e.to_string())? {
-        for (k, v) in t {
-            tags.entry(k).or_default().insert(v);
-        }
-    }
-    Ok(sql::TableInfo {
-        fields: def.fields,
-        tags,
-    })
-}
+pub(crate) use tritan_sql::table_info;
 
 fn query_error(st: &State, status: u16, msg: &str) -> Handled {
     st.metrics.inc(&st.metrics.query_errors);

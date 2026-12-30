@@ -19,11 +19,10 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use pyo3::exceptions::{PyImportError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyList, PyTuple};
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tritan::{ColumnType, GroupBy, Precision, Select, Values};
+use tritan::{ColumnType, Precision, Values};
 use tritan_sql::{OutCol, Plan};
 
 /// Rows per record batch, as the server.
@@ -320,56 +319,9 @@ pub(crate) fn run_sql(
     execute(py, sh, &plan)
 }
 
-/// Runs a builder query: output columns are time (unless it aggregates the whole range), the
-/// groups' tag keys, then the query's columns.
+/// Runs a builder query, laid out by [`tritan_sql::query_plan`].
 pub(crate) fn run_query(py: Python<'_>, sh: &Shared, q: tritan::Query) -> PyResult<Result> {
-    // A group's tags: the series' (per series), the grouping tags, or none (one group).
-    let grouping = match &q.select {
-        Select::Aggregate { group_by, .. } => group_by.clone(),
-        Select::Raw { .. } => GroupBy::Series,
-    };
-    let (cols, keys) = detached(py, || {
-        let cols = sh.db.schema(&q).map_err(engine_err)?;
-        let keys: Vec<String> = match grouping {
-            GroupBy::Series => sh
-                .db
-                .series_list(&q.table, &q.filters)
-                .map_err(engine_err)?
-                .into_iter()
-                .flat_map(|(_, tags)| tags.into_iter().map(|(k, _)| k))
-                .collect::<BTreeSet<String>>()
-                .into_iter()
-                .collect(),
-            GroupBy::Tags(keys) => keys,
-            GroupBy::All => Vec::new(),
-        };
-        Ok((cols, keys))
-    })?;
-    // An aggregate over the whole range has no time of its own (as in SQL).
-    let timed = !matches!(&q.select, Select::Aggregate { bucket: None, .. });
-    let mut columns = Vec::new();
-    if timed {
-        columns.push(OutCol::Time("time".into()));
-    }
-    columns.extend(keys.into_iter().map(|k| OutCol::Tag {
-        name: k.clone(),
-        key: k,
-    }));
-    columns.extend(
-        cols.into_iter()
-            .enumerate()
-            .map(|(index, (name, ty))| OutCol::Value { name, index, ty }),
-    );
-    let plan = Plan {
-        table: q.table.clone(),
-        query: q,
-        columns,
-        order: None,
-        limit: None,
-        offset: 0,
-        group_tags: Vec::new(),
-        fixed_time: None,
-    };
+    let plan = detached(py, || tritan_sql::query_plan(&sh.db, q).map_err(engine_err))?;
     execute(py, sh, &plan)
 }
 
