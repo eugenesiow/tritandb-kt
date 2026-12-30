@@ -19,7 +19,10 @@ release; breaking changes are listed under each release.
     cancellation.
   - Results come as rows, typed-array columns or Arrow IPC.
   - Errors carry `TRITAN_*` codes.
-  - It runs the shared conformance suite.
+  - It runs the shared conformance suite, plus lifetime and leak tests (`--expose-gc`).
+  - The npm packages (`tritandb` plus `@tritandb/<platform>` for Linux glibc 2.28+ and musl,
+    x64 and arm64, and macOS) are built and tested in CI (`node-packages.yml`). They are not
+    published yet.
 - `tritan-sql` also gains `handle` (one shared database handle per directory and process,
   now used by both bindings). `tritan-server` gains `output::arrow_stream`, a result as one
   Arrow IPC stream in memory.

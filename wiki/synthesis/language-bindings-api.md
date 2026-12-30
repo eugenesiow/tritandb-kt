@@ -349,21 +349,37 @@ Most of these need a **SQLAlchemy dialect** too, which is a separate piece of wo
 
 | Path | Rust | Node | Python (§11) |
 |---|---|---|---|
-| Bulk ingest, 100k-row chunks | 7.36 M rows/s (`abort`); about 6.9 (`unwind`) | 5.92 M rows/s | 6.2–6.5 M rows/s |
+| Bulk ingest, 100k-row chunks | 7.36 M rows/s (`abort`); about 6.9 (`unwind`) | 6.13–6.16 M rows/s | 6.2–6.5 M rows/s |
 | Cold raw 1 h (3,600 rows), p50 | 50 µs | 190–220 µs | 120–160 µs |
 | Cold 1-min buckets (60 rows), p50 | 97 µs | 150–220 µs | 126–176 µs |
 | Cold whole-hour aggregate, p50 | 43 µs | 90–110 µs | 70–117 µs |
 
-- Ingest is about 14% behind the like-for-like `unwind` build: over the 10% target.
-  - Each chunk copies its tag strings once in JS (`Map` lookups to build the dictionary).
-  - Each chunk also fetches the table's schema (`db.table`) to coerce numbers into i64 fields.
+- Ingest is about 11% behind the like-for-like `unwind` build, level with Python, and just over the 10% target.
+  - The JS-side dictionary encoding of the tag column costs about 115 ms of the 1.4 s, roughly 8%.
+  - Converting a column in one pass, with nulls found during that pass, gained 4% (5.92 to 6.15 M rows/s, 2026-12-31).
 - Queries carry about 50 µs of fixed cost (scheduling on the libuv pool and settling the Promise) plus building the columns.
 
+**Leak and lifetime tests (2026-12-31), `test/lifetime.test.mjs`:**
+- Lifetimes:
+  - a writer dropped mid-transaction writes nothing;
+  - a writer outliving `close()` rejects cleanly;
+  - results, and typed arrays taken from them, outlive the result and the database.
+- Leaks: RSS must stay within 24 MB over 800 rounds after warming up, under `--expose-gc`. Workloads: every result form, aborted and failing queries, rolled-back and dropped writers, columnar and IPC writes, and open/close cycles.
+- Calibrated: the clean loop grew 0.3 MB; keeping one 3,600-row result per round grew 242 MB.
+
+**npm packaging, built and tested in CI (`node-packages.yml`, 2026-12-31), not published:**
+- `scripts/package.mjs` makes `@tritandb/<platform>` packages (npm `os`, `cpu` and `libc` fields) and `tritandb` with all of them as optional dependencies.
+- Builds:
+  - glibc x64 and arm64 in the `manylinux_2_28` images, with a check that no symbol needs glibc newer than 2.28;
+  - musl x64 and arm64 in `node:22-alpine`;
+  - macOS arm64 and x64 natively.
+- Each job installs the tarballs into a fresh project and runs the whole suite against the installed package (`TRITAN_NODE_PACKAGE=tritandb`).
+- Checked locally on macOS arm64: 88 of 88 pass from the installed tarballs.
+
 **Still open for the M5b gate (Node):**
-- npm packaging: `@tritandb/<platform>` packages built in CI (napi-rs CLI or a matrix like `python-wheels.yml`), then publishing with npm provenance. Needs an npm account and a trusted-publisher setup.
-- Leak tests (`--expose-gc`).
-- Closing the ingest gap.
-- `tsc --noEmit` on the examples.
+- Publishing: a workflow that publishes the tarballs on a `v*` tag with npm provenance. Needs the owner's npm account, the `@tritandb` scope and a trusted publisher.
+- The last point of ingest overhead (11% against the 10% target).
+- `tsc --noEmit` on the examples. TypeScript would be a new download.
 - A general Arrow IPC reader.
 
 ## Relevance to a lightweight TSDB

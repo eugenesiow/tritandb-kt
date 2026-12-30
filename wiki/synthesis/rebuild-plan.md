@@ -240,7 +240,8 @@ Until now, other languages reach TritanDB only through the server: Python and No
     - the shared conformance suite (Rust, Python and Node runners);
     - Python lifetime, leak and thread tests;
     - the Node v1 slice in `crates/tritan-node` ([[language-bindings-api]] §12).
-  - Still open: npm packaging and publishing, Node leak tests, and running the free-threaded stress test in CI.
+  - Since then (2026-12-31): Node leak and lifetime tests, and the npm packages built and tested in CI (`node-packages.yml`).
+  - Still open: npm publishing (needs the owner's npm account), and running the free-threaded stress test in CI.
 
 ### M6: Tiering and operations, **v0.3**
 - Day close: fold the late overlays into the partition, and optionally re-sort the segment.
