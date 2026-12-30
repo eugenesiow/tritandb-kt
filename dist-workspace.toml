@@ -1,0 +1,33 @@
+# Release artifacts for tritan-server, built by dist (cargo-dist): https://github.com/axodotdev/cargo-dist
+# `dist generate` writes .github/workflows/release.yml from this file; CI checks they agree.
+[workspace]
+members = ["cargo:."]
+
+[dist]
+cargo-dist-version = "0.34.0"
+ci = "github"
+hosting = "github"
+# Static musl binaries for Linux (no glibc version to match), native builds for macOS.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "armv7-unknown-linux-musleabihf",
+]
+# A shell installer (curl | sh). The Homebrew formula and the container image are published
+# by after-release.yml once this workflow's GitHub Release exists: the formula is our own
+# (it carries a `service` block for `brew services`, which dist's generated formula cannot).
+installers = ["shell"]
+install-path = ["$XDG_BIN_HOME/", "$XDG_DATA_HOME/../bin", "~/.local/bin"]
+install-updater = false
+# Sigstore-backed build provenance for every archive (`gh attestation verify`).
+github-attestations = true
+# Each crate keeps its own crates.io release (crates.yml); dist only builds and hosts binaries.
+
+# dist defaults to ubuntu-22.04 runners, which GitHub retires in April 2027.
+[dist.github-custom-runners]
+global = "ubuntu-24.04"
+x86_64-unknown-linux-musl = "ubuntu-24.04"
+aarch64-unknown-linux-musl = "ubuntu-24.04-arm"
+armv7-unknown-linux-musleabihf = "ubuntu-24.04"

@@ -33,3 +33,7 @@ strip = true
 inherits = "release"
 strip = false
 debug = true
+
+# Release binaries built by dist (dist-workspace.toml): the same settings as `release`.
+[profile.dist]
+inherits = "release"
