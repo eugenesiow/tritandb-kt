@@ -1,9 +1,10 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# The Python binding is built by maturin, with its own lock file and release profile (it needs
-# unwinding panics and a Python interpreter); it depends on the crates here by path.
-exclude = ["crates/tritan-py"]
+# The Python and Node bindings are built by maturin and napi-rs, each with its own lock file and
+# release profile (they need unwinding panics and a host runtime); they depend on the crates
+# here by path.
+exclude = ["crates/tritan-py", "crates/tritan-node"]
 
 [workspace.package]
 version = "0.2.1"

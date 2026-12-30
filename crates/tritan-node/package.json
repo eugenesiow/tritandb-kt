@@ -1,0 +1,30 @@
+{
+  "name": "tritandb",
+  "version": "0.2.1",
+  "description": "TritanDB, an embedded time-series database, for Node.js: SQL and a query builder, Arrow results, no server",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eugenesiow/tritandb-kt.git",
+    "directory": "crates/tritan-node"
+  },
+  "keywords": ["time-series", "database", "tsdb", "embedded", "arrow", "sql"],
+  "main": "index.js",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.js"
+    }
+  },
+  "files": ["index.js", "index.mjs", "index.d.ts", "native.js", "README.md"],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:debug": "node scripts/build.mjs --debug",
+    "test": "node --test test/"
+  }
+}

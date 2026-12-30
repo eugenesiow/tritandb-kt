@@ -2,6 +2,9 @@
 /target/
 /crates/tritan-py/target/
 /crates/tritan-py/.venv/
+/crates/tritan-node/target/
+/crates/tritan-node/node_modules/
+*.node
 __pycache__/
 *.so
 .env

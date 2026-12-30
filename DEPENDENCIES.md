@@ -43,6 +43,24 @@ These bring in about 30 crates in all (`cargo tree -e normal`):
 The binding has one `unsafe` block: importing a caller's Arrow stream from its capsule
 (`src/ingest.rs`).
 
+### Node binding (`crates/tritan-node`; outside the Cargo workspace, never published to crates.io)
+Built into the `tritandb` npm package's native addon. It has its own lock file, like the
+Python binding.
+
+| Crate | Why |
+|---|---|
+| `napi` (`napi8`, `dyn-symbols`; no default features, no async runtime) | Node-API: classes, Promises from `AsyncTask` on the libuv pool, `AbortSignal`, and typed arrays handed to JavaScript over Rust memory. Node-API is ABI-stable, so one build per platform covers every Node version. |
+| `napi-derive` | The `#[napi]` macros that generate the bindings. |
+| `napi-build` (build) | Links the addon against Node-API on each platform. |
+| `tritan-server` (in-repo) | Its Arrow IPC writer and reader: results leave as `format=arrow` bytes, and `Db.write` reads IPC streams. The Node binding therefore needs no Arrow crates. |
+
+These bring in about 25 external crates (`cargo tree -e normal`):
+- the macros' `syn`, `quote`, `proc-macro2` and `convert_case`;
+- `libloading` (for `dyn-symbols`), `ctor` and `semver`;
+- the `futures-*` crates and `nohash-hasher`, which napi always uses.
+
+The Node binding has no `unsafe` of its own.
+
 Pre-approved for later milestones: `roaring` (postings),
 `zstd` and `lz4_flex` (optional cold-tier and transport compression, behind features).
 

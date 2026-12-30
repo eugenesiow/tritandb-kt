@@ -73,6 +73,33 @@ jobs:
           .venv/bin/python -c "import pyarrow, pandas, polars; print(pyarrow.__version__, pandas.__version__, polars.__version__)"
           .venv/bin/python -m unittest discover -s tests -v
 
+  node:
+    name: node binding (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: ["22", "24", "26"]
+        # macOS runners are scarce (5 at a time on free plans): one Node there.
+        exclude:
+          - { os: macos-latest, node: "22" }
+          - { os: macos-latest, node: "26" }
+    defaults:
+      run:
+        working-directory: crates/tritan-node
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+      - run: rustup show active-toolchain
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - name: build the addon
+        run: node scripts/build.mjs
+      - name: tests (API and the conformance suite)
+        run: node --test test/
+
   msrv:
     name: MSRV (rust-version in Cargo.toml) + package
     runs-on: ubuntu-latest
@@ -82,6 +109,9 @@ jobs:
       - run: cargo +1.89 check --workspace --all-targets
       - name: the Python binding too
         working-directory: crates/tritan-py
+        run: cargo +1.89 check --all-targets
+      - name: the Node binding too
+        working-directory: crates/tritan-node
         run: cargo +1.89 check --all-targets
       - name: crates package and build from their packaged sources
         run: cargo package --workspace --exclude tritan-sim
