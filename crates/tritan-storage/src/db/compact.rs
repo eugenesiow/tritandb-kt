@@ -231,10 +231,12 @@ impl<I: Io, C: Clock> Db<I, C> {
         let mut days: BTreeMap<i32, DayStats> = BTreeMap::new();
         for s in self.index.series_ids() {
             for e in self.index.blocks(s) {
-                if let Some((day, _)) = self.readers.get(&e.file_id)
-                    && eligible(*day)
-                {
-                    let d = days.entry(*day).or_default();
+                // (No let chain: the MSRV, 1.85, predates them.)
+                let Some(&(day, _)) = self.readers.get(&e.file_id) else {
+                    continue;
+                };
+                if eligible(day) {
+                    let d = days.entry(day).or_default();
                     let n = d.series.entry(s).or_default();
                     n.0 += 1;
                     n.1 += u64::from(e.meta.n_rows);
