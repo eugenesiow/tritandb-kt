@@ -1,0 +1,76 @@
+# Publishes the tritandb Python package (wheels and sdist) to TestPyPI, then PyPI.
+#
+# Uses PyPI trusted publishing (OIDC): no token is stored. PyPI and TestPyPI trust this file by
+# name (python.yml), this repository, and the environments `pypi` and `testpypi`. Renaming the
+# file or the environments breaks publishing until the trusted publishers are updated to match.
+#
+# - A version tag (v0.2.1, ...) builds and tests every wheel (python-wheels.yml), uploads to
+#   TestPyPI, then to PyPI. The `pypi` environment can require an approval first.
+# - Running it by hand (Actions tab) is a dry run: it builds and uploads to TestPyPI only.
+#   TestPyPI keeps a version once uploaded, so a repeated version is skipped, not an error.
+# - Uploads carry signed provenance attestations (on by default in pypi-publish).
+name: python
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: the tag matches the tritan-py version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: check
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/tritan-py/Cargo.toml | head -1)
+          echo "tritan-py version: $v"
+          case "$GITHUB_REF" in
+            refs/tags/*) test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != v$v"; exit 1; } ;;
+          esac
+
+  build:
+    needs: version
+    uses: ./.github/workflows/python-wheels.yml
+
+  testpypi:
+    name: publish to TestPyPI
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/tritandb
+    permissions:
+      id-token: write   # for the trusted-publishing token exchange
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
+
+  pypi:
+    name: publish to PyPI
+    needs: testpypi
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/tritandb
+    permissions:
+      id-token: write   # for the trusted-publishing token exchange
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1

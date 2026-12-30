@@ -1,5 +1,5 @@
 # Builds the tritandb wheels and sdist, installs each one and runs the test suite against it.
-# Nothing is published yet: the wheels are kept as workflow artifacts.
+# The wheels are kept as workflow artifacts; python.yml publishes them on a version tag.
 #
 # - abi3 wheels (one per platform covers CPython 3.10+): manylinux_2_28 and musllinux_1_2 for
 #   x86_64 and aarch64, macOS arm64 and x86_64. Each is built and tested on a native runner.
@@ -15,6 +15,7 @@ on:
   pull_request:
     paths: ["crates/**", "rust-toolchain.toml", ".github/workflows/python-wheels.yml"]
   workflow_dispatch:
+  workflow_call:   # python.yml builds through this workflow, then publishes
 
 permissions:
   contents: read
