@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 use std::time::Duration;
-use tritan::{Db, Options, Precision, SyncMode};
+use tritan::{CompactionMode, Db, Options, Precision, SyncMode};
 use tritan_server::{Config, Server};
 
 const USAGE: &str = "\
@@ -19,6 +19,11 @@ OPTIONS:
     --precision <unit>       s | ms | us | ns, for a new database [default: ms]
     --retention-days <n>     Keep this many whole days [default: keep everything]
     --cache-mb <n>           Decoded-block cache [default: 64]
+    --compaction <mode>      auto | manual [default: auto]
+                             auto: compact closed days on a background thread
+                             manual: only on POST /api/v1/admin/compact
+    --compaction-interval <seconds>
+                             Also look for days to compact this often [default: 300]
     --queue <n>              Write requests queued before 429 [default: 64]
     --max-connections <n>    Open connections before 503 [default: 512]
     --max-body-mb <n>        Largest request body [default: 64]
@@ -30,8 +35,13 @@ Stopping the process (any signal) is safe: the write-ahead log is replayed on th
 
 fn parse() -> Result<Option<(String, Options, Config)>, String> {
     let mut dir = "data".to_owned();
-    let mut opts = Options::default();
+    // Checkpoints run on the writer thread: compaction runs on its own (see --compaction).
+    let mut opts = Options {
+        compaction: CompactionMode::Manual,
+        ..Options::default()
+    };
     let mut cfg = Config::default();
+    let mut auto = true;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = || args.next().ok_or_else(|| format!("{a} needs a value"));
@@ -82,11 +92,28 @@ fn parse() -> Result<Option<(String, Options, Config)>, String> {
                     Some(u32::try_from(n).map_err(|_| "--retention-days: too large")?);
             }
             "--cache-mb" => opts.cache_bytes = (num(val()?)? as usize) << 20,
+            "--compaction" => {
+                auto = match val()?.as_str() {
+                    "auto" => true,
+                    "manual" => false,
+                    v => return Err(format!("--compaction: bad mode {v:?}")),
+                }
+            }
+            "--compaction-interval" => {
+                let n = num(val()?)?;
+                if n == 0 {
+                    return Err("--compaction-interval: must be at least 1".into());
+                }
+                cfg.compaction_interval = Some(Duration::from_secs(n));
+            }
             "--queue" => cfg.queue = num(val()?)? as usize,
             "--max-connections" => cfg.max_connections = num(val()?)? as usize,
             "--max-body-mb" => cfg.max_body = (num(val()?)? as usize) << 20,
             _ => return Err(format!("unknown option {a:?} (see --help)")),
         }
+    }
+    if !auto {
+        cfg.compaction_interval = None;
     }
     Ok(Some((dir, opts, cfg)))
 }

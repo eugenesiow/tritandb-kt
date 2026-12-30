@@ -20,16 +20,20 @@ static N: AtomicU64 = AtomicU64::new(0);
 
 impl TestServer {
     pub fn start(cfg: Config) -> TestServer {
+        let opts = Options {
+            sync: SyncMode::Never,
+            ..Options::default()
+        };
+        TestServer::start_with(opts, cfg)
+    }
+
+    pub fn start_with(opts: Options, cfg: Config) -> TestServer {
         let dir = std::env::temp_dir().join(format!(
             "tritan-server-test-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::SeqCst)
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let opts = Options {
-            sync: SyncMode::Never,
-            ..Options::default()
-        };
         let db = Db::open(&dir, opts).unwrap();
         let cfg = Config {
             listen: "127.0.0.1:0".parse().unwrap(),

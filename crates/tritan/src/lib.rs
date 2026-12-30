@@ -207,13 +207,29 @@ impl<I: Io, C: Clock> Db<I, C> {
     where
         I: Clone,
     {
+        self.compact_next_in(None)
+    }
+
+    /// Like [`compact_next`](Self::compact_next), for a closed day overlapping `[t0, t1]`
+    /// that holds more blocks than its rows need (as [`compact_range`](Self::compact_range)).
+    pub fn compact_next_within(&self, t0: i64, t1: i64) -> Result<Option<i32>>
+    where
+        I: Clone,
+    {
+        self.compact_next_in(Some((t0, t1)))
+    }
+
+    fn compact_next_in(&self, force: Option<(i64, i64)>) -> Result<Option<i32>>
+    where
+        I: Clone,
+    {
         let (plan, io) = {
             let mut g = self.write()?;
             let db = g.db();
-            let mut plan = db.plan_compaction(None)?;
+            let mut plan = db.plan_compaction(force)?;
             if plan.is_none() && db.compaction_waits_for_checkpoint() {
                 db.checkpoint()?;
-                plan = db.plan_compaction(None)?;
+                plan = db.plan_compaction(force)?;
             }
             match plan {
                 Some(plan) => (plan, db.io().clone()),

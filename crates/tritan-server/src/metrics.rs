@@ -27,6 +27,10 @@ pub struct Metrics {
     pub http_refused: AtomicU64,
     /// Open connections.
     pub http_open: AtomicU64,
+    /// Time spent compacting, in microseconds.
+    pub compaction_micros: AtomicU64,
+    /// Compactions that failed.
+    pub compaction_failures: AtomicU64,
 }
 
 impl Metrics {
@@ -110,6 +114,12 @@ impl Metrics {
             "Open HTTP connections.",
             get(&self.http_open),
         );
+        put(
+            "tritan_compaction_failures_total",
+            "counter",
+            "Compactions that failed.",
+            get(&self.compaction_failures),
+        );
         if let Some(s) = db {
             put("tritan_tables", "gauge", "Tables.", u64::from(s.tables));
             put("tritan_series", "gauge", "Series.", s.series);
@@ -151,6 +161,12 @@ impl Metrics {
                 s.checkpoints,
             );
             put(
+                "tritan_compactions_total",
+                "counter",
+                "Days compacted.",
+                s.compactions,
+            );
+            put(
                 "tritan_last_lsn",
                 "gauge",
                 "Last WAL record written.",
@@ -163,6 +179,12 @@ impl Metrics {
                 s.durable_lsn,
             );
         }
+        let secs = get(&self.compaction_micros) as f64 / 1e6;
+        let name = "tritan_compaction_seconds_total";
+        let _ = writeln!(
+            out,
+            "# HELP {name} Time spent compacting.\n# TYPE {name} counter\n{name} {secs}"
+        );
         out
     }
 }

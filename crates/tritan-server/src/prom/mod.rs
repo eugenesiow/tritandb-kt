@@ -43,7 +43,7 @@ fn success(data: &str) -> Response {
 }
 
 /// A Prometheus time parameter (Unix seconds, possibly fractional, or RFC 3339) in ms.
-fn parse_time(s: &str) -> Option<i64> {
+pub(crate) fn parse_time(s: &str) -> Option<i64> {
     if let Ok(v) = s.parse::<f64>() {
         return v.is_finite().then(|| (v * 1000.0).round() as i64);
     }

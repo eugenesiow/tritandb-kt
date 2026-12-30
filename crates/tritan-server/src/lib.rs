@@ -22,13 +22,17 @@
 //! (`/api/v1/query`, `query_range`, `series`, `labels`, `label/<name>/values`) over a PromQL
 //! subset; see [`prom`].
 //!
-//! Operations: `GET /ping`, `/health`, `/metrics`.
+//! Operations: `GET /ping`, `/health`, `/metrics`; `POST /api/v1/admin/compact` (optional
+//! `start` and `end`, Unix seconds or RFC 3339, to force closed days in that range) compacts
+//! now and lists the days compacted. Day-close compaction otherwise runs on its own thread
+//! ([`compact`]).
 //!
 //! The server is one process over one database directory. Connections are served one thread
 //! each, up to a limit (then 503); writes go through a bounded queue to one writer thread
 //! (then 429), see [`ingest`].
 
 pub mod arrow;
+pub mod compact;
 pub mod http;
 pub mod influx;
 pub mod ingest;
@@ -64,6 +68,10 @@ pub struct Config {
     pub max_body: usize,
     /// Idle time before a persistent connection is closed.
     pub idle_timeout: Duration,
+    /// Compact closed days on a background thread, after each checkpoint and at this interval;
+    /// `None` compacts only on request. Open the database with `CompactionMode::Manual` so
+    /// that checkpoints do not also compact on the writer's thread.
+    pub compaction_interval: Option<Duration>,
 }
 
 impl Default for Config {
@@ -74,6 +82,7 @@ impl Default for Config {
             queue: 64,
             max_body: 64 << 20,
             idle_timeout: Duration::from_secs(60),
+            compaction_interval: Some(Duration::from_secs(300)),
         }
     }
 }
@@ -93,6 +102,7 @@ pub struct Server {
     stop: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
+    compactor: Option<compact::Compactor>,
     db: Db,
 }
 
@@ -104,6 +114,14 @@ impl Server {
         let metrics = Arc::new(Metrics::default());
         let (ingest, writer) = Ingest::start(db.clone(), cfg.queue, Arc::clone(&metrics));
         let precision = db.precision().map_err(io::Error::other)?;
+        let compactor = match cfg.compaction_interval {
+            Some(every) => Some(compact::Compactor::start(
+                db.clone(),
+                every,
+                Arc::clone(&metrics),
+            )?),
+            None => None,
+        };
         let state = Arc::new(State {
             db: db.clone(),
             ingest,
@@ -121,6 +139,7 @@ impl Server {
             stop,
             accept: Some(accept),
             writer: Some(writer),
+            compactor,
             db,
         })
     }
@@ -130,10 +149,13 @@ impl Server {
         self.addr
     }
 
-    /// Stops accepting, waits for the writer to drain, and closes the database (a checkpoint).
-    /// Open connections are not waited for.
+    /// Stops accepting and compacting, waits for the writer to drain, and closes the database
+    /// (a checkpoint). Open connections are not waited for.
     pub fn shutdown(mut self) -> tritan::Result<()> {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(c) = self.compactor.take() {
+            c.stop(); // waits for a day being compacted
+        }
         let _ = std::net::TcpStream::connect(self.addr); // wake the accept loop
         if let Some(h) = self.accept.take() {
             let _ = h.join();
@@ -253,6 +275,8 @@ fn route_whole(req: &Request, st: &State) -> Response {
             )
             .with("X-Influxdb-Build", "TritanDB"),
         ("GET" | "HEAD", "/health") => Response::json(200, r#"{"status":"pass"}"#),
+        ("POST", "/api/v1/admin/compact") => admin_compact(req, st),
+        (_, "/api/v1/admin/compact") => Response::text(405, "use POST\n").with("Allow", "POST"),
         ("GET", "/metrics") => Response::new(
             200,
             "text/plain; version=0.0.4; charset=utf-8",
@@ -262,6 +286,57 @@ fn route_whole(req: &Request, st: &State) -> Response {
             Response::text(405, "use POST\n").with("Allow", "POST")
         }
         _ => Response::text(404, "not found\n"),
+    }
+}
+
+/// `POST /api/v1/admin/compact`: compacts due days (or, with `start` and `end`, every closed
+/// day in that range with more blocks than its rows need) and lists them.
+fn admin_compact(req: &Request, st: &State) -> Response {
+    let range = match (req.param("start"), req.param("end")) {
+        (None, None) => None,
+        (Some(a), Some(b)) => match (prom::parse_time(a), prom::parse_time(b)) {
+            // Milliseconds to database units, widened to whole units.
+            (Some(a), Some(b)) => {
+                let per_s = i128::from(st.precision.per_second());
+                let unit = |ms: i64, up: bool| {
+                    let v = i128::from(ms) * per_s;
+                    let v = if up { v + 999 } else { v };
+                    i64::try_from(v.div_euclid(1000)).unwrap_or(if up {
+                        i64::MAX
+                    } else {
+                        i64::MIN
+                    })
+                };
+                Some((unit(a, false), unit(b, true)))
+            }
+            _ => return Response::text(400, "bad start or end\n"),
+        },
+        _ => return Response::text(400, "give both start and end, or neither\n"),
+    };
+    match compact::run(&st.db, range, &st.metrics, &AtomicBool::new(false)) {
+        Ok(days) => {
+            let days: Vec<String> = days
+                .iter()
+                .map(|&d| {
+                    let date = timefmt::format_rfc3339(i64::from(d) * 86_400, 1);
+                    json_str(&date[..10])
+                })
+                .collect();
+            Response::json(
+                200,
+                format!(
+                    r#"{{"status":"success","data":{{"days":[{}]}}}}"#,
+                    days.join(",")
+                ),
+            )
+        }
+        Err(e) => Response::json(
+            500,
+            format!(
+                r#"{{"status":"error","error":{}}}"#,
+                json_str(&e.to_string())
+            ),
+        ),
     }
 }
 
