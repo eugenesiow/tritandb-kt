@@ -375,7 +375,8 @@ fn raw_series<I: Io, C: Clock>(
     t1: i64,
 ) -> Result<(Vec<i64>, Vec<Array>)> {
     let src = db.sources(s, t0, t1)?;
-    let alone = standalone(&src, t0, t1, |_, _| true);
+    // A block that overlaps no other data may cross the range's edges: `push_block` clips it.
+    let alone = standalone(&src, i64::MIN, i64::MAX, |_, _| true);
     let mut direct: Vec<&IndexEntry> = Vec::new();
     let mut merged: Vec<IndexEntry> = Vec::new();
     for (e, &a) in src.blocks.iter().zip(&alone) {
@@ -389,13 +390,14 @@ fn raw_series<I: Io, C: Clock>(
     let rows = db.merge_rows(s, &merged, src.head, t0, t1)?;
     let mut ts = Vec::new();
     let mut arrays: Vec<Array> = fields.iter().map(|&(_, ty)| Array::new(ty)).collect();
+    let ids = field_ids(fields);
     let mut r = 0;
     for e in direct {
         while r < rows.len() && rows[r].ts < e.meta.t_min {
             push_row(&rows[r], fields, &mut ts, &mut arrays);
             r += 1;
         }
-        let block = db.read_block(e)?;
+        let block = db.read_block_fields(e, &ids)?;
         push_block(&block, fields, t0, t1, &mut ts, &mut arrays);
     }
     for row in &rows[r..] {
@@ -409,6 +411,14 @@ fn push_row(row: &Row, fields: &[(usize, ColumnType)], ts: &mut Vec<i64>, arrays
     for (a, &(f, _)) in arrays.iter_mut().zip(fields) {
         a.push(row.values.get(f).cloned().flatten());
     }
+}
+
+/// The field ids of a projection, for reading only those columns of a block.
+fn field_ids(fields: &[(usize, ColumnType)]) -> Vec<u16> {
+    fields
+        .iter()
+        .filter_map(|&(f, _)| u16::try_from(f).ok())
+        .collect()
 }
 
 fn push_block(
@@ -618,7 +628,7 @@ fn series_buckets<I: Io, C: Clock>(
     let mut boundaries: Vec<i64> = Vec::new();
     for ((e, &a), &iso) in src.blocks.iter().zip(&alone).zip(&isolated) {
         if iso && !a {
-            let block = db.read_block(e)?;
+            let block = db.read_block_fields(e, &field_ids(fields))?;
             block_pieces(&block, fields, t0, t1, bucket, &mut pieces);
             // Merged rows cannot lie on both sides of such a block within one bucket (it spans
             // buckets or the range's edge); the cut is a guard should that rule change.

@@ -163,7 +163,9 @@ fn main() {
                 let t1 = t0 + 900_000;
                 for e in idx.query(id, t0, t1) {
                     let b = cache
-                        .get_or_load((e.file_id, e.offset), || reader.read_block(e, Some(&[2])))
+                        .get_or_load((e.file_id, e.offset, 1 << 2), || {
+                            reader.read_block(e, Some(&[2]))
+                        })
                         .unwrap();
                     let Values::F64(v) = &b.columns[0].values else {
                         unreachable!()

@@ -1,4 +1,5 @@
-//! Bounded LRU cache of decoded blocks, keyed by `(file_id, offset)`.
+//! Bounded LRU cache of decoded blocks, keyed by `(file_id, offset, columns)`: a block decoded
+//! with only some columns (a projection) is cached apart from the whole block.
 //!
 //! Memory stays predictable: entries are charged by
 //! [`Block::heap_size`](crate::Block::heap_size) and the least recently used are evicted past
@@ -8,8 +9,20 @@ use crate::{Block, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Cache key: segment file id and block offset.
-pub type Key = (u32, u64);
+/// Cache key: segment file id, block offset, and the decoded columns as a bit mask of field ids
+/// ([`ALL_COLUMNS`] for the whole block).
+pub type Key = (u32, u64, u64);
+
+/// The column mask of a whole block.
+pub const ALL_COLUMNS: u64 = u64::MAX;
+
+/// The column mask of a projection, or [`ALL_COLUMNS`] when a field id does not fit the mask.
+pub fn column_mask(fields: &[u16]) -> u64 {
+    fields
+        .iter()
+        .try_fold(0u64, |m, &f| (f < 63).then(|| m | 1 << f))
+        .unwrap_or(ALL_COLUMNS)
+}
 
 #[derive(Debug, Default)]
 struct Inner {

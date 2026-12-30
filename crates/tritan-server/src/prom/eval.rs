@@ -821,13 +821,32 @@ fn pmax(a: f64, b: f64) -> f64 {
     if a.is_nan() || b > a { b } else { a }
 }
 
-fn mean(xs: impl Iterator<Item = f64>) -> f64 {
+/// The mean, as in Prometheus 3: a compensated (Kahan–Neumaier) sum over the count, or an
+/// incremental mean should the sum overflow.
+fn mean(xs: impl Iterator<Item = f64> + Clone) -> f64 {
+    let (mut n, mut sum, mut c) = (0.0, 0.0, 0.0);
+    for x in xs.clone() {
+        n += 1.0;
+        let t = sum + x;
+        c += if f64::abs(sum) >= f64::abs(x) {
+            (sum - t) + x
+        } else {
+            (x - t) + sum
+        };
+        sum = t;
+    }
+    if n == 0.0 {
+        return f64::NAN;
+    }
+    if !sum.is_infinite() {
+        return (sum + c) / n;
+    }
     let (mut n, mut m) = (0.0, 0.0);
     for x in xs {
         n += 1.0;
         m += (x - m) / n; // incremental: no overflow for large values
     }
-    if n == 0.0 { f64::NAN } else { m }
+    m
 }
 
 fn variance(xs: impl Iterator<Item = f64>) -> f64 {
@@ -1234,6 +1253,16 @@ fn bucket_quantile(q: f64, b: &[(f64, f64)]) -> Option<f64> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn mean_is_compensated_and_survives_overflow() {
+        assert!(mean(std::iter::empty()).is_nan());
+        assert_eq!(mean([f64::MAX, f64::MAX].into_iter()), f64::MAX);
+        // 1e16 + 1 + 1 - 1e16: a plain sum loses both ones.
+        assert_eq!(mean([1e16, 1.0, 1.0, -1e16].into_iter()), 0.5);
+        assert!(mean([1.0, f64::NAN].into_iter()).is_nan());
+        assert_eq!(mean([1.0, f64::INFINITY].into_iter()), f64::INFINITY);
+    }
 
     #[test]
     fn rate_extrapolation_matches_prometheus() {

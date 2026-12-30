@@ -656,6 +656,27 @@ fn manifest_round_trip_and_corruption() {
 }
 
 #[test]
+fn cache_keys_projections_apart() {
+    use tritan_format::cache::{ALL_COLUMNS, column_mask};
+    assert_eq!(column_mask(&[]), 0);
+    assert_eq!(column_mask(&[0, 2]), 0b101);
+    assert_eq!(column_mask(&[62]), 1 << 62);
+    assert_eq!(column_mask(&[1, 63]), ALL_COLUMNS); // does not fit: the whole block
+    let mut rng = Rng(4);
+    let block = random_block(&mut rng, 1, 0, 100);
+    let cache = BlockCache::new(1 << 20);
+    cache
+        .get_or_load((0, 0, ALL_COLUMNS), || Ok(block.clone()))
+        .unwrap();
+    cache
+        .get_or_load((0, 0, 0b1), || Ok(block.clone()))
+        .unwrap();
+    assert_eq!((cache.stats().entries, cache.stats().misses), (2, 2));
+    cache.invalidate_file(0);
+    assert_eq!(cache.stats().entries, 0);
+}
+
+#[test]
 fn cache_respects_capacity_and_lru() {
     let mut rng = Rng(3);
     let blocks: Vec<Block> = (0..10).map(|i| random_block(&mut rng, i, 0, 500)).collect();
@@ -663,7 +684,7 @@ fn cache_respects_capacity_and_lru() {
     let cache = BlockCache::new(size * 3);
     let get = |i: usize| {
         cache
-            .get_or_load((0, i as u64), || Ok(blocks[i].clone()))
+            .get_or_load((0, i as u64, 0), || Ok(blocks[i].clone()))
             .unwrap()
     };
     for i in 0..10 {
@@ -679,13 +700,18 @@ fn cache_respects_capacity_and_lru() {
     // Errors are returned and not cached.
     assert!(
         cache
-            .get_or_load((1, 0), || Err(FormatError::Corrupt("x")))
+            .get_or_load((1, 0, 0), || Err(FormatError::Corrupt("x")))
             .is_err()
     );
-    assert!(cache.get_or_load((1, 0), || Ok(blocks[0].clone())).is_ok());
+    assert!(
+        cache
+            .get_or_load((1, 0, 0), || Ok(blocks[0].clone()))
+            .is_ok()
+    );
     // Oversized blocks bypass the cache.
     let tiny = BlockCache::new(1);
-    tiny.get_or_load((0, 0), || Ok(blocks[0].clone())).unwrap();
+    tiny.get_or_load((0, 0, 0), || Ok(blocks[0].clone()))
+        .unwrap();
     assert_eq!(tiny.stats().entries, 0);
     cache.invalidate_file(0);
     assert!(cache.stats().entries <= 1);

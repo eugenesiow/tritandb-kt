@@ -1107,14 +1107,41 @@ impl<I: Io, C: Clock> Db<I, C> {
 
     /// Reads a block listed by [`sources`](Self::sources), through the block cache.
     pub fn read_block(&self, e: &IndexEntry) -> Result<std::sync::Arc<Block>> {
+        self.read_block_inner(e, None)
+    }
+
+    /// Reads only these columns (field ids) of a block, through the block cache; the other
+    /// fields read as absent (null).
+    pub fn read_block_fields(
+        &self,
+        e: &IndexEntry,
+        fields: &[u16],
+    ) -> Result<std::sync::Arc<Block>> {
+        self.read_block_inner(e, Some(fields))
+    }
+
+    fn read_block_inner(
+        &self,
+        e: &IndexEntry,
+        fields: Option<&[u16]>,
+    ) -> Result<std::sync::Arc<Block>> {
         self.check()?;
         let (_, reader) = self
             .readers
             .get(&e.file_id)
             .ok_or_else(|| Error::Corrupt(format!("no segment {}", e.file_id)))?;
+        let mask = fields.map_or(
+            tritan_format::cache::ALL_COLUMNS,
+            tritan_format::cache::column_mask,
+        );
+        let fields = if mask == tritan_format::cache::ALL_COLUMNS {
+            None
+        } else {
+            fields
+        };
         Ok(self
             .cache
-            .get_or_load((e.file_id, e.offset), || reader.read_block(e, None))?)
+            .get_or_load((e.file_id, e.offset, mask), || reader.read_block(e, fields))?)
     }
 }
 
