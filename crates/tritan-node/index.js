@@ -417,44 +417,64 @@ function column(name, values, want, isTime, perSecond) {
   if (!Array.isArray(values)) {
     throw new TypeError(`column ${JSON.stringify(name)}: expected an array or a typed array`)
   }
-  const first = values.find((v) => v !== null && v !== undefined)
+  const label = JSON.stringify(name)
   const n = values.length
-  const nulls = new Uint8Array(n)
-  let anyNull = false
-  for (let i = 0; i < n; i++) {
-    if (values[i] === null || values[i] === undefined) {
-      nulls[i] = 1
-      anyNull = true
-    }
-  }
-  const out = { name, nulls: anyNull ? nulls : undefined }
+  const first = values.find((v) => v !== null && v !== undefined)
   if (isTime) {
-    if (anyNull) throw new TritanError(`time column ${JSON.stringify(name)} has nulls`, 'TRITAN_INVALID')
-    if (typeof first === 'string') out.time = values
-    else out.i64 = BigInt64Array.from(values, (v) => units(v, perSecond))
-    return out
+    if (values.some((v) => v === null || v === undefined)) {
+      throw new TritanError(`time column ${label} has nulls`, 'TRITAN_INVALID')
+    }
+    return typeof first === 'string'
+      ? { name, time: values }
+      : { name, i64: BigInt64Array.from(values, (v) => units(v, perSecond)) }
   }
+  // One pass per column: values, plus nulls (allocated at the first one).
+  let nulls
+  const isNull = (v, i) => {
+    if (v !== null && v !== undefined) return false
+    nulls ??= new Uint8Array(n)
+    nulls[i] = 1
+    return true
+  }
+  const out = { name }
   if (first === undefined) {
     out.f64 = new Float64Array(n)
-  } else if (typeof first === 'bigint' || (typeof first === 'number' && want === 'i64')) {
-    out.i64 = BigInt64Array.from(values, (v) => {
-      if (v === null || v === undefined) return 0n
+    if (n > 0) out.nulls = new Uint8Array(n).fill(1)
+    return out
+  }
+  if (typeof first === 'bigint' || (typeof first === 'number' && want === 'i64')) {
+    const a = new BigInt64Array(n)
+    for (let i = 0; i < n; i++) {
+      const v = values[i]
+      if (isNull(v, i)) continue
       if (typeof v === 'number' && !Number.isSafeInteger(v)) {
-        throw new TritanError(`column ${JSON.stringify(name)} is i64: ${v} is not a safe integer`, 'TRITAN_INVALID')
+        throw new TritanError(`column ${label} is i64: ${v} is not a safe integer`, 'TRITAN_INVALID')
       }
-      return BigInt(v)
-    })
+      a[i] = BigInt(v)
+    }
+    out.i64 = a
   } else if (typeof first === 'number') {
-    out.f64 = Float64Array.from(values, (v) => v ?? 0)
+    const a = new Float64Array(n)
+    for (let i = 0; i < n; i++) {
+      const v = values[i]
+      if (!isNull(v, i)) a[i] = v
+    }
+    out.f64 = a
   } else if (typeof first === 'boolean') {
-    out.bool = Uint8Array.from(values, (v) => (v ? 1 : 0))
+    const a = new Uint8Array(n)
+    for (let i = 0; i < n; i++) {
+      const v = values[i]
+      if (!isNull(v, i)) a[i] = v ? 1 : 0
+    }
+    out.bool = a
   } else if (typeof first === 'string') {
     // Dictionary-encoded: each distinct string crosses once (tags repeat a lot).
     const index = new Map()
     const dict = []
     const codes = new Uint32Array(n)
     for (let i = 0; i < n; i++) {
-      const v = values[i] ?? ''
+      const v = values[i]
+      if (isNull(v, i)) continue
       let c = index.get(v)
       if (c === undefined) {
         c = dict.length
@@ -463,11 +483,13 @@ function column(name, values, want, isTime, perSecond) {
       }
       codes[i] = c
     }
+    if (dict.length === 0) dict.push('')
     out.dict = dict
     out.codes = codes
   } else {
-    throw new TypeError(`column ${JSON.stringify(name)}: cannot store ${typeof first} values`)
+    throw new TypeError(`column ${label}: cannot store ${typeof first} values`)
   }
+  out.nulls = nulls
   return out
 }
 
