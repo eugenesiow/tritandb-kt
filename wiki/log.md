@@ -134,3 +134,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2026-12-30] build | Compaction size ratio and quiet period
 - Backfills no longer recompact a day at every checkpoint. A size ratio counted in rows (each rewrite at least doubles what it rewrites) and a per-day quiet period (default 60 s, explicit requests and `close()` skip it) live in the library; the server's compactor wakes when a day turns quiet. TSBS backfill: segment writes 485 → 175 MB (112 MB without compaction), one compaction. A 16-round backfill compacts on rounds 1, 2, 4, 8 and 16. [[rebuild-plan]] is updated.
+
+## [2026-12-30] build | Directory lock, MSRV 1.89
+- `Db::open` takes an exclusive OS lock on `<dir>/LOCK` (released by the system on a crash), so a second handle or process gets `Error::Locked`. Owner's decision: raise the MSRV from 1.85 to 1.89 for `std::fs::File::try_lock` instead of adding a dependency. First of the four M5 prerequisites in [[language-bindings-api]] §6.

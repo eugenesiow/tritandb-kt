@@ -3,7 +3,7 @@ title: Python and Node API design (M5b bindings)
 type: synthesis
 tags: [api, bindings, python, nodejs, arrow, pyo3, napi-rs, plan]
 sources: [rebuild-plan, query-wire-format-recommendation, duckdb, https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html, https://peps.python.org/pep-0249/, https://peps.python.org/pep-0803/, https://napi.rs/docs/concepts/async-task, https://duckdb.org/docs/stable/clients/node_neo/overview]
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # Python and Node API design (M5b bindings)
@@ -136,7 +136,7 @@ for await (const batch of db.stream(sql)) { ... }   // streaming, with backpress
 
 ## 6. Rust prerequisites (do in M5 so M5b only wraps)
 1. **Shared SQL and line protocol.** Move `sql.rs`, `timefmt.rs` and `lp.rs` from `tritan-server` into a core-side crate (`tritan-sql`), so the server and both bindings share one dialect and one parser. Add **bound parameters** (`$name` and positional `$1`, values typed as in §3) so no caller has to build SQL strings from user input. The server's `/api/v1/sql` gets them too, and the DB-API `paramstyle` later maps onto them. It keeps the `regex-lite` dependency it has now, which stays out of `tritan` itself.
-2. **Directory lock.** Today nothing stops two processes from opening one directory. Bindings make that likely: Jupyter kernels re-run cells, and test runners fork. Add an exclusive `flock` (`fcntl` on Linux and macOS) on a `LOCK` file at open, held until close, with `Error::Locked`.
+2. **Directory lock.** Today nothing stops two processes from opening one directory. Bindings make that likely: Jupyter kernels re-run cells, and test runners fork. Add an exclusive `flock` (`fcntl` on Linux and macOS) on a `LOCK` file at open, held until close, with `Error::Locked`. **Done (2026-12-30):** `std::fs::File::try_lock` (flock on Unix, LockFileEx on Windows) through `Io::try_lock`; the owner raised the MSRV to 1.89 for it rather than add a dependency.
 3. **Arrow C Data Interface export** of `RecordBatch` (`ArrowSchema`, `ArrowArray`, `ArrowArrayStream`), hand-written like the IPC writer and behind a `tritan` feature. Python capsules use it, and so could future C or Go users. The server's IPC writer should share its type mapping.
 4. **Columnar write path.** `Writer::append_columns(table, tags_cols, ts, field_cols)` takes column slices, so bulk writes from DataFrames or Arrow never build a `Vec<Option<Value>>` per row.
 
