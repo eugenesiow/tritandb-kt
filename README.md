@@ -61,7 +61,7 @@ curl -G localhost:8086/api/v1/query --data-urlencode 'query=cpu_usage'
 
 ```toml
 [dependencies]
-tritan = { git = "https://github.com/eugenesiow/tritandb-kt", branch = "rebuild/m0" }
+tritan = "0.2"
 ```
 
 ```rust

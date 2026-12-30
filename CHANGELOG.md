@@ -1,0 +1,76 @@
+# Changelog
+
+All crates in the workspace share one version. Versions before 1.0 may break the API in any minor
+release; breaking changes are listed under each release.
+
+## 0.2.0 (unreleased)
+
+### New crate
+
+- **`tritan-sql`**: the SQL and InfluxQL subset, the InfluxDB line-protocol parser and the time
+  helpers, moved out of `tritan-server` so the language bindings can share them. The server
+  re-exports it (`tritan_server::sql`, `lp`, `timefmt`), so existing paths keep working.
+
+### Library (`tritan`, `tritan-storage`)
+
+- **Day-close compaction.** A UTC day whose late-write window has passed is rewritten into one
+  segment of blocks aligned to k hours. On TSBS devops (100 hosts, 1 day), 160 MB of segments
+  become 56 MB, and 35,700 blocks become 1,800.
+  - The work runs in three phases: plan, build and commit. Only plan and commit hold the
+    database, so a build can run beside writes.
+  - `CompactionMode::Auto` (the default) compacts at checkpoints and on `close`. `Manual` leaves
+    it to the caller: `Db::compact`, `compact_range(t0, t1)`, `compact_next(Compaction)` and
+    `compaction_due_in()`.
+  - A size ratio stops repeated rewrites when old data is backfilled.
+  - `Options::compaction_quiet` waits until a day has had no writes for this long (60 s by
+    default).
+- **Columnar writes**: `Writer::append_columns(table, tags, timestamps, fields)` takes whole
+  columns (`ColumnSlice`, and `FieldColumn` with an optional validity mask). It ran at 65M rows/s,
+  against 10M through `append`.
+- **Field filters**: `Query::field_filters` keeps rows where a field compares to a constant (`=`,
+  `!=`, `<`, `<=`, `>`, `>=`), after last-write-wins merging.
+- **Projected reads**: queries decode only the fields they use (`Db::read_block_fields`). A block
+  that crosses the edge of the query range is copied column by column.
+- **Directory lock**: a second handle on the same directory fails with `Error::Locked`, in this
+  process or another (`File::try_lock`). On filesystems without locks, the database runs
+  unlocked.
+- `Value` has `From` impls for `f64`, `i64`, `bool`, `&str` and `String`.
+
+### Server (`tritan-server`)
+
+- **Background compactor**: it runs after checkpoints, at `--compaction-interval` (300 s by
+  default) and when a day turns quiet. `--compaction manual` turns it off.
+  - `POST /api/v1/admin/compact` compacts on request, either every closed day or the days
+    between `start` and `end`.
+  - New metrics: `tritan_compactions_total`, `tritan_compaction_seconds_total` and
+    `tritan_compaction_failures_total`.
+- **Bound parameters** (`$1`, `$name`) in SQL and InfluxQL. Send them as `params`: a JSON object
+  or array in the request body, or a query-string parameter. A value is never parsed as query
+  text.
+- **WHERE on fields** in SQL and InfluxQL. TSBS `high-cpu-*` now runs, so all 15 devops query
+  types run.
+- **PromQL**:
+  - Metric names are removed late, as in Prometheus 3, so `by (__name__)` works after functions.
+  - Label sets that clash are refused instead of merged.
+  - Selectors read through the columnar engine (double-groupby-all 306 → 64 ms).
+  - Means use a compensated sum, and match VictoriaMetrics bit for bit.
+- **Lower write memory**: each write request is decoded into one compact batch (peak RSS
+  168 → 115 MB for 1.8M points over 4 clients).
+
+### Breaking changes
+
+- MSRV is now **Rust 1.89** (for `File::try_lock`).
+- `Options` gains `compaction` and `compaction_quiet`. Struct literals need
+  `..Options::default()`.
+- `Error` gains `Locked(PathBuf)`. An exhaustive `match` needs a new arm.
+- `Io` gains `try_lock`. It has a default implementation, which locks nothing.
+- `tritan_sql::compile` and `compile_influxql` take a `&Params` argument. Pass
+  `&Params::default()` to keep the old behaviour.
+- The server's `Json` has an `Int(i64)` variant for exact integers. Use `Json::as_f64` to read
+  any number.
+
+## 0.1.0 (2026-12-29)
+
+First release: codecs, the block and segment format, the storage engine with WAL and
+crash simulation, the query engine, the `tritan` library and `tritan-server` (InfluxDB line
+protocol and InfluxQL, Prometheus remote write and PromQL, SQL, Arrow IPC).

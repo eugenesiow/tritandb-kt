@@ -1,9 +1,9 @@
 # Publishes the crates to crates.io when a version tag (v0.1.0, ...) is pushed.
 #
 # Uses crates.io trusted publishing (OIDC): no long-lived token is stored in the repository.
-# Each crate's first version has to be published by hand (`cargo publish`), after which a
-# trusted publisher is added on crates.io for it (Settings > Trusted Publishing: this
-# repository, workflow `release.yml`, environment `release`).
+# A new crate cannot be published this way: its first version goes up by hand, and a trusted
+# publisher is then added for it on crates.io. RELEASING.md has the steps. If the version is
+# already on crates.io (published by hand), the job tests and then stops without publishing.
 name: release
 
 on:
@@ -27,9 +27,20 @@ jobs:
           v=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tritan") | .version')
           test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != version v$v"; exit 1; }
       - run: cargo test --workspace
+      # tritan-server is published last, so if its version is in the index, all crates are.
+      - name: is this version already on crates.io
+        id: published
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          if curl -sf https://index.crates.io/tr/it/tritan-server | grep -q "\"vers\":\"$v\""; then
+            echo "tritan-server $v is already on crates.io: nothing to publish"
+            echo "done=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: rust-lang/crates-io-auth-action@v1
+        if: steps.published.outputs.done != 'true'
         id: auth
-      # Publishes in dependency order: codec, format, storage, query, tritan, server.
-      - run: cargo publish --workspace --exclude tritan-sim
+      # Publishes in dependency order: codec, format, storage, query, tritan, sql, server.
+      - if: steps.published.outputs.done != 'true'
+        run: cargo publish --workspace --exclude tritan-sim
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
