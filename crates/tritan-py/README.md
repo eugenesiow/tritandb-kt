@@ -3,9 +3,20 @@
 TritanDB embedded in Python, in the way DuckDB and SQLite are used: no server, one directory on
 disk. The package is `tritandb` and you import it as `tritan`.
 
+```sh
+pip install tritandb
+```
+
+Wheels are available for:
+- CPython 3.10 and later, on Linux (glibc and musl, x86_64 and aarch64) and macOS (arm64 and
+  x86_64);
+- free-threaded CPython 3.14.
+
+On other platforms, pip builds from the sdist, which needs Rust 1.89 or later.
+
 > **Status: early (0.2.x).** The API follows
-> [the bindings design](../../wiki/synthesis/language-bindings-api.md), and can still change in
-> minor releases. Wheels are not on PyPI yet. Build from source as shown below.
+> [the bindings design](https://github.com/eugenesiow/tritandb-kt/blob/master/wiki/synthesis/language-bindings-api.md),
+> and can still change in minor releases.
 
 ```python
 import tritan

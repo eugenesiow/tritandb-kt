@@ -1,7 +1,7 @@
 [package]
 name = "tritan-py"
 description = "Python bindings for TritanDB (the tritandb package on PyPI)"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -13,8 +13,8 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-tritan = { version = "0.2.0", path = "../tritan" }
-tritan-sql = { version = "0.2.0", path = "../tritan-sql" }
+tritan = { version = "0.2.1", path = "../tritan" }
+tritan-sql = { version = "0.2.1", path = "../tritan-sql" }
 # Binding-only (DEPENDENCIES.md): PyO3 for the CPython API, and Arrow's C Data Interface to
 # hand results to pyarrow, pandas and Polars, and take DataFrames in, without copies.
 pyo3 = { version = "0.30", features = ["abi3-py310"] }

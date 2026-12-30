@@ -3,6 +3,30 @@
 All crates in the workspace share one version. Versions before 1.0 may break the API in any minor
 release; breaking changes are listed under each release.
 
+## 0.2.1 (unreleased)
+
+### New: the Python package
+
+- **`tritandb` on PyPI** (import `tritan`): TritanDB embedded in Python, with no server. See
+  `crates/tritan-py/README.md`.
+  - **Writes:** a context-manager writer, columnar `Db.write` from any Arrow producer (pyarrow,
+    Polars, pandas 2.2+), and line protocol.
+  - **Queries:** `Db.sql` with bound parameters, a `Query` builder, and `latest`.
+  - **Results** are Arrow PyCapsule streams, handed to pyarrow, pandas or Polars without a
+    copy, and they stay readable after the database closes.
+  - **Errors** follow PEP 249. Every call releases the GIL.
+  - **Wheels:**
+    - CPython 3.10 and later, on Linux (glibc and musl, x86_64 and aarch64) and macOS (arm64
+      and x86_64);
+    - free-threaded CPython 3.14 on Linux and macOS arm64;
+    - an sdist.
+
+### Crates
+
+- `tritan_sql::row_order`, moved from the server so the bindings share it. The server
+  re-exports it, so this is not a breaking change.
+- New example `bulk_ingest`, the Rust baseline for the Python overhead benchmark.
+
 ## 0.2.0 (2026-12-30)
 
 ### New crate
