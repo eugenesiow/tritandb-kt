@@ -1,6 +1,6 @@
 # TritanDB
 
-[![ci](https://github.com/eugenesiow/tritandb-kt/actions/workflows/ci.yml/badge.svg?branch=rebuild/m0)](https://github.com/eugenesiow/tritandb-kt/actions/workflows/ci.yml)
+[![ci](https://github.com/eugenesiow/tritandb-kt/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/eugenesiow/tritandb-kt/actions/workflows/ci.yml)
 [![license](https://img.shields.io/github/license/eugenesiow/tritandb-kt)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-1.89%2B-orange)](rust-toolchain.toml)
 [![paper](https://img.shields.io/badge/arXiv-1801.07947-b31b1b)](https://arxiv.org/abs/1801.07947)
