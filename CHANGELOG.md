@@ -7,10 +7,13 @@ release; breaking changes are listed under each release.
 
 ### Faster queries
 
-- Queries read their series on all cores, and PromQL builds samples, evaluates range functions
-  and writes JSON results in parallel, with far fewer copies. On TSBS devops (m6id.4xlarge),
-  the heavy group-by queries run 4–7× faster than in 0.2.4: double-groupby-all takes 12 ms
-  instead of 82 ms (VictoriaMetrics: 15 ms). Small queries are unchanged or faster.
+- Queries read their series on all cores. PromQL converts and evaluates each series on the
+  thread that read it, and writes JSON results in parallel, with far fewer copies. On TSBS
+  devops (m6id.4xlarge) every query type is now faster than in 0.2.4, up to 8×:
+  double-groupby-all takes 10 ms instead of 81 ms. Every type is also at or ahead of
+  VictoriaMetrics' best run on the same machine (double-groupby-all 14 ms).
+- New `Db::query_map` runs a function on each series as a query reads it, in parallel, and
+  keeps only what it returns.
 - The block cache is sharded, so parallel scans do not wait on one lock.
 
 ## 0.2.4 (2026-12-31)
