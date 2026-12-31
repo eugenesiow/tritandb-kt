@@ -1,0 +1,82 @@
+# Publishes the tritandb npm packages: the @tritandb/<platform> addons, then tritandb.
+#
+# Uses npm trusted publishing (OIDC): no token is stored, and npm attaches provenance
+# attestations by itself. Each package on npmjs.com trusts this file by name (npm.yml), this
+# repository and the environment `npm`. Renaming the file or the environment breaks publishing
+# until the trusted publishers are updated to match. Trusted publishing needs npm 11.5.1+.
+#
+# - A version tag (v0.2.2, ...) builds and tests every package (node-packages.yml), then
+#   publishes. The `npm` environment can require an approval first.
+# - Running it by hand (Actions tab) is a dry run: it builds, tests and runs
+#   `npm publish --dry-run`.
+# - A version already on npm is skipped, not an error, so a failed run can be rerun.
+# - Platform packages go first: tritandb names them as optional dependencies.
+name: npm
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: the tag matches the tritandb package version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: check
+        run: |
+          v=$(node -p 'require("./crates/tritan-node/package.json").version')
+          echo "tritandb (npm) version: $v"
+          case "$GITHUB_REF" in
+            refs/tags/*) test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != v$v"; exit 1; } ;;
+          esac
+
+  build:
+    needs: version
+    uses: ./.github/workflows/node-packages.yml
+
+  publish:
+    name: publish to npm
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/tritandb
+    permissions:
+      id-token: write   # for the trusted-publishing token exchange
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+      - name: npm 11.5.1 or later (trusted publishing)
+        run: |
+          npm --version
+          node -e 'const [a,b,c]=process.argv[1].split(".").map(Number); process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$(npm --version)" \
+            || npm install -g npm@11
+          npm --version
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: npm-*
+          path: npm
+          merge-multiple: true
+      - run: ls -l npm
+      - name: publish (platform packages first)
+        env:
+          DRY_RUN: ${{ startsWith(github.ref, 'refs/tags/v') && '' || '--dry-run' }}
+        run: |
+          set -eu
+          main=$(ls npm/tritandb-[0-9]*.tgz)
+          for t in $(ls npm/*.tgz | grep -vxF "$main") "$main"; do
+            id=$(tar xzOf "$t" package/package.json | node -e 'const p=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(p.name+"@"+p.version)')
+            if npm view "$id" version >/dev/null 2>&1; then
+              echo "$id is already on npm: skipped"
+              continue
+            fi
+            echo "publishing $id ${DRY_RUN}"
+            npm publish "$t" --access public ${DRY_RUN}
+          done

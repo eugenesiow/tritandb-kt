@@ -381,7 +381,7 @@ Most of these need a **SQLAlchemy dialect** too, which is a separate piece of wo
 - Zero copy is now tested, as in Python: `Result._valueAddresses()` compares where Rust built each column's values with where the JavaScript typed array keeps them. They match for times, f64, i64 and booleans. Mutation check: handing JavaScript a copy of the f64 values fails the test ("f was copied").
 
 **Still open for the M5b gate (Node):**
-- Publishing: a workflow that publishes the tarballs on a `v*` tag with npm provenance. Needs the owner's npm account, the `@tritandb` scope and a trusted publisher.
+- Publishing: `npm.yml` is written (2026-12-31). On a `v*` tag it builds and tests through `node-packages.yml`, then publishes the platform packages and `tritandb` by trusted publishing (OIDC, with provenance), behind the `npm` environment. Run by hand, it is a dry run. Waiting on the owner: an npm account, the `tritandb` organization (for the `@tritandb` scope), the `npm` environment on GitHub, and a trusted publisher for each of the 7 packages. npm attaches a trusted publisher to a package that already exists, so the first publish of each may need a short-lived token.
 - The last point of ingest overhead (11% against the 10% target).
 - A general Arrow IPC reader.
 

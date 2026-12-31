@@ -62,7 +62,7 @@ function main(out) {
   rmSync(dir, { recursive: true, force: true })
   mkdirSync(dir, { recursive: true })
   for (const f of pkg.files) copyFileSync(join(root, f), join(dir, f))
-  const { scripts: _scripts, ...rest } = pkg
+  const { scripts: _scripts, devDependencies: _dev, ...rest } = pkg
   writeFileSync(join(dir, 'package.json'), JSON.stringify({
     ...rest,
     optionalDependencies: Object.fromEntries(

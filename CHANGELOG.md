@@ -24,8 +24,8 @@ release; breaking changes are listed under each release.
   - CI type-checks `index.d.ts` with `tsc --strict` against `examples/quickstart.mts`, and
     the Python stubs with `mypy --strict` against `examples/quickstart.py`.
   - The npm packages (`tritandb` plus `@tritandb/<platform>` for Linux glibc 2.28+ and musl,
-    x64 and arm64, and macOS) are built and tested in CI (`node-packages.yml`). They are not
-    published yet.
+    x64 and arm64, and macOS) are built and tested in CI (`node-packages.yml`). `npm.yml`
+    will publish them on a version tag, by trusted publishing with provenance.
 - `tritan-sql` also gains `handle` (one shared database handle per directory and process,
   now used by both bindings). `tritan-server` gains `output::arrow_stream`, a result as one
   Arrow IPC stream in memory.
