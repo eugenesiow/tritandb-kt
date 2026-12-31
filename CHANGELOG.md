@@ -27,7 +27,8 @@ release; breaking changes are listed under each release.
     x64 and arm64, and macOS) are built and tested in CI (`node-packages.yml`). `npm.yml`
     will publish them on a version tag, by trusted publishing with provenance.
 - `tritan-sql` also gains `handle` (one shared database handle per directory and process,
-  now used by both bindings). `tritan-server` gains `output::arrow_stream`, a result as one
+  now used by both bindings). Opening a directory while another thread closes it no longer fails with
+  `Locked`: open and close happen under the handle registry's lock. `tritan-server` gains `output::arrow_stream`, a result as one
   Arrow IPC stream in memory.
 
 ## 0.2.1 (2026-12-30)
