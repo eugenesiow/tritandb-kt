@@ -74,6 +74,40 @@ fn fmt_time(ms: i64) -> String {
     format!("{}", ms as f64 / 1000.0)
 }
 
+/// Appends a sample value as Prometheus writes it (`NaN`, `+Inf`, `-Inf` or the shortest form).
+fn push_value(out: &mut String, v: f64) {
+    use std::fmt::Write;
+    if v.is_nan() {
+        out.push_str("NaN");
+    } else if v == f64::INFINITY {
+        out.push_str("+Inf");
+    } else if v == f64::NEG_INFINITY {
+        out.push_str("-Inf");
+    } else {
+        let _ = write!(out, "{v}");
+    }
+}
+
+/// Appends a time in seconds, as [`fmt_time`] writes it.
+fn push_time(out: &mut String, ms: i64) {
+    use std::fmt::Write;
+    let _ = write!(out, "{}", ms as f64 / 1000.0);
+}
+
+/// Appends a label set as a JSON object, as [`labels_json`] writes it.
+fn push_labels(out: &mut String, l: &Labels) {
+    out.push('{');
+    for (i, (k, v)) in l.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        crate::push_json_str(out, k);
+        out.push(':');
+        crate::push_json_str(out, v);
+    }
+    out.push('}');
+}
+
 fn labels_json(l: &Labels) -> String {
     let parts: Vec<String> = l
         .iter()
@@ -360,28 +394,43 @@ fn query(req: &Request, st: &State, range: bool, cancel: &dyn Fn() -> bool) -> R
             )
         }
         (Val::Vector(v), true) => {
-            let items: Vec<String> = v
-                .iter()
-                .map(|s| {
-                    let pts: Vec<String> = s
-                        .values
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, x)| {
-                            x.map(|x| format!(r#"[{},"{}"]"#, fmt_time(t(i)), fmt_value(x)))
-                        })
-                        .collect();
-                    format!(
-                        r#"{{"metric":{},"values":[{}]}}"#,
-                        labels_json(&s.labels),
-                        pts.join(",")
-                    )
-                })
-                .collect();
-            format!(
-                r#"{{"resultType":"matrix","result":[{}]}}"#,
-                items.join(",")
-            )
+            // Each series straight into its own buffer, in parallel for large results.
+            let items = eval::par_map(
+                v,
+                |s| 16 * s.values.len(), // formatting a value costs about 16 decoded ones
+                |s| {
+                    let mut out = String::with_capacity(64 + 32 * s.values.len());
+                    out.push_str(r#"{"metric":"#);
+                    push_labels(&mut out, &s.labels);
+                    out.push_str(r#","values":["#);
+                    let mut first = true;
+                    for (i, x) in s.values.iter().enumerate() {
+                        let Some(x) = x else { continue };
+                        if !first {
+                            out.push(',');
+                        }
+                        first = false;
+                        out.push('[');
+                        push_time(&mut out, t(i));
+                        out.push_str(",\"");
+                        push_value(&mut out, *x);
+                        out.push_str("\"]");
+                    }
+                    out.push_str("]}");
+                    out
+                },
+            );
+            let mut data =
+                String::with_capacity(48 + items.iter().map(|s| s.len() + 1).sum::<usize>());
+            data.push_str(r#"{"resultType":"matrix","result":["#);
+            for (i, s) in items.iter().enumerate() {
+                if i > 0 {
+                    data.push(',');
+                }
+                data.push_str(s);
+            }
+            data.push_str("]}");
+            data
         }
         (Val::Str(_), true) => {
             return error(

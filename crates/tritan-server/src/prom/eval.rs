@@ -657,24 +657,24 @@ impl Ctx<'_> {
         for (labels, members) in groups {
             let mut values = Vec::with_capacity(self.steps);
             for step in 0..self.steps {
-                let xs: Vec<f64> = members
-                    .iter()
-                    .filter_map(|&i| input[i].values[step])
-                    .collect();
-                if xs.is_empty() {
+                // The step's values, as an iterator: no allocation per group and step.
+                let xs = || members.iter().filter_map(|&i| input[i].values[step]);
+                if xs().next().is_none() {
                     values.push(None);
                     continue;
                 }
                 values.push(Some(match op {
-                    AggOp::Sum => xs.iter().sum(),
-                    AggOp::Avg => mean(xs.iter().copied()),
-                    AggOp::Min => xs.iter().copied().reduce(pmin).unwrap_or(f64::NAN),
-                    AggOp::Max => xs.iter().copied().reduce(pmax).unwrap_or(f64::NAN),
-                    AggOp::Count => xs.len() as f64,
+                    AggOp::Sum => xs().sum(),
+                    AggOp::Avg => mean(xs()),
+                    AggOp::Min => xs().reduce(pmin).unwrap_or(f64::NAN),
+                    AggOp::Max => xs().reduce(pmax).unwrap_or(f64::NAN),
+                    AggOp::Count => xs().count() as f64,
                     AggOp::Group => 1.0,
-                    AggOp::Stddev => variance(xs.iter().copied()).sqrt(),
-                    AggOp::Stdvar => variance(xs.iter().copied()),
-                    AggOp::Quantile => quantile(param.as_ref().map_or(f64::NAN, |p| p[step]), xs),
+                    AggOp::Stddev => variance(xs()).sqrt(),
+                    AggOp::Stdvar => variance(xs()),
+                    AggOp::Quantile => {
+                        quantile(param.as_ref().map_or(f64::NAN, |p| p[step]), xs().collect())
+                    }
                     AggOp::Topk | AggOp::Bottomk => unreachable!("handled above"),
                 }));
             }
@@ -809,7 +809,8 @@ fn units_to_ms(u: i64, per_second: i64) -> i64 {
 
 /// Maps `f` over `items` on up to the machine's parallelism, keeping their order. `weight` is
 /// an item's work in values: inputs too small to repay starting threads stay on this thread.
-fn par_map<T: Send, U: Send>(
+/// Threads take small chunks in turn, so a slower core (or a busy hyperthread) takes fewer.
+pub(super) fn par_map<T: Send, U: Send>(
     items: Vec<T>,
     weight: impl Fn(&T) -> usize,
     f: impl Fn(T) -> U + Sync,
@@ -821,30 +822,44 @@ fn par_map<T: Send, U: Send>(
     if threads == 1 {
         return items.into_iter().map(f).collect();
     }
-    let chunk = items.len().div_ceil(threads);
-    let mut chunks = Vec::with_capacity(threads);
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Mutex, PoisonError};
+    let chunk = items.len().div_ceil(threads * 8);
+    let mut chunks = Vec::new();
     let mut it = items.into_iter();
     loop {
         let c: Vec<T> = it.by_ref().take(chunk).collect();
         if c.is_empty() {
             break;
         }
-        chunks.push(c);
+        chunks.push(Mutex::new(c));
     }
-    let f = &f;
-    std::thread::scope(|sc| {
-        let handles: Vec<_> = chunks
-            .into_iter()
-            .map(|c| sc.spawn(move || c.into_iter().map(f).collect::<Vec<U>>()))
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| match h.join() {
-                Ok(v) => v,
+    let next = AtomicUsize::new(0);
+    let (f, chunks, next) = (&f, &chunks, &next);
+    // Copy (it holds only shared references): one per thread, the calling thread included.
+    let work = move || {
+        let mut got = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Relaxed);
+            let Some(slot) = chunks.get(i) else { break };
+            let c = std::mem::take(&mut *slot.lock().unwrap_or_else(PoisonError::into_inner));
+            got.push((i, c.into_iter().map(f).collect::<Vec<U>>()));
+        }
+        got
+    };
+    let mut done = std::thread::scope(|sc| {
+        let handles: Vec<_> = (1..threads).map(|_| sc.spawn(work)).collect();
+        let mut done = work();
+        for h in handles {
+            match h.join() {
+                Ok(g) => done.extend(g),
                 Err(p) => std::panic::resume_unwind(p),
-            })
-            .collect()
-    })
+            }
+        }
+        done
+    });
+    done.sort_unstable_by_key(|(i, _)| *i);
+    done.into_iter().flat_map(|(_, v)| v).collect()
 }
 
 fn numeric(t: ColumnType) -> bool {
@@ -1404,6 +1419,30 @@ mod tests {
         assert_eq!(mean([1e16, 1.0, 1.0, -1e16].into_iter()), 0.5);
         assert!(mean([1.0, f64::NAN].into_iter()).is_nan());
         assert_eq!(mean([1.0, f64::INFINITY].into_iter()), f64::INFINITY);
+    }
+
+    #[test]
+    fn par_map_keeps_order() {
+        // Heavy enough to run on several threads, in uneven chunks.
+        let items: Vec<usize> = (0..10_000).collect();
+        let out = par_map(items, |_| 1_000, |i| i * 2);
+        assert_eq!(out, (0..10_000).map(|i| i * 2).collect::<Vec<_>>());
+        // Light inputs stay on this thread, with the same result.
+        assert_eq!(par_map(vec![1, 2, 3], |_| 1, |i| i + 1), vec![2, 3, 4]);
+        assert!(par_map(Vec::<u8>::new(), |_| 1, |i| i).is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "boom")]
+    fn par_map_passes_panics_on() {
+        let _ = par_map(
+            (0..10_000).collect(),
+            |_| 1_000,
+            |i: usize| {
+                assert!(i != 7_777, "boom");
+                i
+            },
+        );
     }
 
     fn cols(s: &[(i64, f64)]) -> (Vec<i64>, Vec<f64>) {

@@ -610,6 +610,12 @@ fn sql_query(req: &Request, st: &State, conn: &mut Conn, keep: bool) -> Handled 
 /// A JSON string literal.
 pub fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
+    push_json_str(&mut out, s);
+    out
+}
+
+/// Appends `s` to `out` as a JSON string literal (see [`json_str`]).
+pub fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -623,5 +629,4 @@ pub fn json_str(s: &str) -> String {
         }
     }
     out.push('"');
-    out
 }
