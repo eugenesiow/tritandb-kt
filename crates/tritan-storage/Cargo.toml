@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-tritan-format = { version = "0.2.2", path = "../tritan-format" }
+tritan-format = { version = "0.2.3", path = "../tritan-format" }
 
 [dev-dependencies]
 tritan-sim = { path = "../tritan-sim" }

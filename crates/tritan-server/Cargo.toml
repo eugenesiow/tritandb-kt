@@ -16,8 +16,8 @@ name = "tritan-server"
 path = "src/main.rs"
 
 [dependencies]
-tritan = { version = "0.2.2", path = "../tritan" }
-tritan-sql = { version = "0.2.2", path = "../tritan-sql" }
+tritan = { version = "0.2.3", path = "../tritan" }
+tritan-sql = { version = "0.2.3", path = "../tritan-sql" }
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 regex-lite = "0.1"
 
