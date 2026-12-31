@@ -78,5 +78,5 @@ jobs:
               continue
             fi
             echo "publishing $id ${DRY_RUN}"
-            npm publish "$t" --access public ${DRY_RUN}
+            npm publish "./$t" --access public ${DRY_RUN}   # ./ : a bare dir/file is read as GitHub owner/repo
           done
