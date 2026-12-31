@@ -32,11 +32,12 @@ using your existing credentials.
 
 ## Set it up (about 2 minutes)
 
-Run these from this folder with your normal (admin) credentials:
+Run these from this folder with your normal (admin) credentials. They work in bash and zsh; keep
+the braces in `${A}`, because in zsh `$A:r...` means "remove the extension".
 
 ```sh
 A=$(aws sts get-caller-identity --query Account --output text)
-sub() { sed "s/ACCOUNT_ID/$A/g" "$1"; }
+sub() { sed "s/ACCOUNT_ID/${A}/g" "$1"; }
 
 # 1. The operator role, which the profile assumes (sessions up to 12 hours)
 aws iam create-role --role-name tritandb-bench-operator --max-session-duration 43200 \
@@ -56,10 +57,10 @@ aws iam add-role-to-instance-profile --instance-profile-name tritandb-bench-inst
   --role-name tritandb-bench-instance
 
 # 3. The results bucket (new buckets block public access by default)
-aws s3api create-bucket --bucket "tritandb-bench-$A" --region us-east-1
+aws s3api create-bucket --bucket "tritandb-bench-${A}" --region us-east-1
 
 # 4. The profile
-aws configure set profile.tritandb-bench.role_arn "arn:aws:iam::$A:role/tritandb-bench-operator"
+aws configure set profile.tritandb-bench.role_arn "arn:aws:iam::${A}:role/tritandb-bench-operator"
 aws configure set profile.tritandb-bench.source_profile default
 aws configure set profile.tritandb-bench.region us-east-1
 ```
@@ -83,7 +84,7 @@ aws iam delete-instance-profile --instance-profile-name tritandb-bench-instance
 aws iam detach-role-policy --role-name tritandb-bench-instance --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
 aws iam delete-role-policy --role-name tritandb-bench-instance --policy-name results
 aws iam delete-role --role-name tritandb-bench-instance
-aws s3 rb "s3://tritandb-bench-$A" --force               # deletes the results too
+aws s3 rb "s3://tritandb-bench-${A}" --force               # deletes the results too
 ```
 
 ## Spending
