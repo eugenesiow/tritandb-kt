@@ -8,7 +8,8 @@
 # - A version tag (v0.2.2, ...) builds and tests every package (node-packages.yml), then
 #   publishes. The `npm` environment can require an approval first.
 # - Running it by hand (Actions tab) is a dry run: it builds, tests and runs
-#   `npm publish --dry-run`.
+#   `npm publish --dry-run`. Tick `publish` to publish for real from the branch it runs on
+#   (master): for a release whose tag run failed to publish.
 # - A version already on npm is skipped, not an error, so a failed run can be rerun.
 # - Platform packages go first: tritandb names them as optional dependencies.
 name: npm
@@ -17,6 +18,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish for real (otherwise a dry run)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -67,9 +73,11 @@ jobs:
       - run: ls -l npm
       - name: publish (platform packages first)
         env:
-          DRY_RUN: ${{ startsWith(github.ref, 'refs/tags/v') && '' || '--dry-run' }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
           set -eu
+          # Decided in shell: in a GitHub expression, `cond && '' || 'x'` is always 'x'.
+          if [ "$GITHUB_REF_TYPE" = tag ] || [ "$PUBLISH" = true ]; then DRY_RUN=; else DRY_RUN=--dry-run; fi
           main=$(ls npm/tritandb-[0-9]*.tgz)
           for t in $(ls npm/*.tgz | grep -vxF "$main") "$main"; do
             id=$(tar xzOf "$t" package/package.json | node -e 'const p=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(p.name+"@"+p.version)')
