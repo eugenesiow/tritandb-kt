@@ -21,10 +21,12 @@ echo "double-groupby-all, 20 runs (s): $(for _ in $(seq 20); do q "$query"; done
 perf record -q -F 1999 -g -p "$pid" -o "$D/results/$RUN.perf.data" -- sleep 10 2>/dev/null
 kill $loop
 perf report -i "$D/results/$RUN.perf.data" --no-children --stdio --percent-limit 0.7 -g none \
-  --sort symbol 2>/dev/null | grep -v '^#' | grep -v '^$' | head -45 | tee "$D/results/$RUN.perf-self.txt"
+  --sort symbol 2>/dev/null | grep -v '^#' | grep -v '^$' | cut -c1-120 > "$D/results/$RUN.perf-self.txt" || true
+head -45 "$D/results/$RUN.perf-self.txt"
 echo "-- by caller (children) --"
 perf report -i "$D/results/$RUN.perf.data" --children --stdio --percent-limit 3 -g none \
-  --sort symbol 2>/dev/null | grep -v '^#' | grep -v '^$' | head -40 | tee "$D/results/$RUN.perf-children.txt"
+  --sort symbol 2>/dev/null | grep -v '^#' | grep -v '^$' | cut -c1-160 > "$D/results/$RUN.perf-children.txt" || true
+head -40 "$D/results/$RUN.perf-children.txt"
 rm -f "$D/results/$RUN.perf.data"
 systemctl stop bench-prof; systemctl daemon-reload
 upload "$D/results" host
