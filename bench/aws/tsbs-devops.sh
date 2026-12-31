@@ -4,7 +4,11 @@
 #
 #   tsbs-devops.sh [host-type] [client-type] [spot|on-demand] [az]
 #   SYSTEMS="tritan-musl tritan-glibc victoria-metrics" KEEP=1 tsbs-devops.sh ...
+#   SRC_REF=perf/mimalloc SYSTEMS="tritan-musl-sys tritan-musl-mi" ROUNDS=2 tsbs-devops.sh ...
 #
+# SRC_REF builds tritan-server variants from a git ref of this repo (remote/build-variants.sh):
+# the ref is packed with git archive and passed through the bench bucket, so it need not be
+# pushed. ROUNDS repeats every system, interleaved, to see run-to-run spread.
 # KEEP=1 leaves the machines running for debugging (they still terminate on their timers).
 # Results: s3://tritandb-bench-<account>/results/<campaign>/ and the printed log.
 set -euo pipefail
@@ -14,7 +18,13 @@ here=$(cd "$(dirname "$0")" && pwd)
 host_type=${1:-m6id.4xlarge}; client_type=${2:-c6gd.2xlarge}; market=${3:-spot}; az=${4:-us-east-1a}
 SYSTEMS=${SYSTEMS:-"tritan-musl tritan-glibc victoria-metrics"}
 CAMPAIGN=${CAMPAIGN:-$(date -u +%Y-%m-%d)-$host_type-$AWS_REGION-$market}
-hours=${HOURS:-4}
+hours=${HOURS:-4}; rounds=${ROUNDS:-1}
+if [ -n "${SRC_REF:-}" ]; then
+  src_key=src/$CAMPAIGN-$(git -C "$here" rev-parse --short "$SRC_REF").tar.gz
+  git -C "$here" archive --format=tar.gz "$SRC_REF" |
+    aws s3 cp --quiet - "s3://tritandb-bench-$(aws sts get-caller-identity --query Account --output text)/$src_key"
+  echo "source: $SRC_REF ($(git -C "$here" rev-parse --short "$SRC_REF")) at $src_key"
+fi
 echo "campaign $CAMPAIGN: $host_type + $client_type ($market, $az), systems: $SYSTEMS"
 
 pg=tritandb-bench-$(date -u +%H%M%S)
@@ -57,13 +67,21 @@ step "$client" setup-client.sh > "$logs/client" 2>&1 & cp=$!
 wait $hp || { cat "$logs/host"; exit 1; }; cat "$logs/host"
 wait $cp || { cat "$logs/client"; exit 1; }; cat "$logs/client"
 
-for s in $SYSTEMS; do
-  case "$s" in tritan-*) port=8086 ;; *) port=8428 ;; esac
-  echo "== $s"
-  step "$host" server.sh ACTION=start SYSTEM="$s" RUN="$s"
-  step "$client" client.sh ACTION=load URL="http://$host_ip:$port" RUN="$s"
-  step "$host" server.sh ACTION=settle SYSTEM="$s" RUN="$s"
-  step "$client" client.sh ACTION=queries URL="http://$host_ip:$port" RUN="$s"
-  step "$host" server.sh ACTION=stop SYSTEM="$s" RUN="$s"
+if [ -n "${src_key:-}" ]; then
+  echo "== build variants from $SRC_REF"
+  step "$host" build-variants.sh SRC_KEY="$src_key"
+fi
+
+for r in $(seq 1 "$rounds"); do
+  for s in $SYSTEMS; do
+    case "$s" in tritan-*) port=8086 ;; *) port=8428 ;; esac
+    run=$s; [ "$rounds" = 1 ] || run=$s.r$r
+    echo "== $run"
+    step "$host" server.sh ACTION=start SYSTEM="$s" RUN="$run"
+    step "$client" client.sh ACTION=load URL="http://$host_ip:$port" RUN="$run"
+    step "$host" server.sh ACTION=settle SYSTEM="$s" RUN="$run"
+    step "$client" client.sh ACTION=queries URL="http://$host_ip:$port" RUN="$run"
+    step "$host" server.sh ACTION=stop SYSTEM="$s" RUN="$run"
+  done
 done
 echo "== done: s3://tritandb-bench-$(aws sts get-caller-identity --query Account --output text)/results/$CAMPAIGN/"

@@ -28,3 +28,6 @@ for q in $QTYPES; do
     --queries=50 --query-type=$q --format=victoriametrics > "$D/tsbs/q-$q.txt"
 done
 echo "queries: $(ls "$D"/tsbs/q-*.txt | wc -l) types, 50 each"
+
+# Read the data file once, so the first system's load does not read it cold (16 GB RAM, 3.1 GB file).
+cat "$D/tsbs/data.influx" > /dev/null

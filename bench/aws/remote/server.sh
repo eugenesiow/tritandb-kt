@@ -1,5 +1,5 @@
 # Database host: start, settle or stop one system under test, as the systemd unit bench-server.
-# Needs ACTION (start | settle | stop), SYSTEM (tritan-musl | tritan-glibc | victoria-metrics),
+# Needs ACTION (start | settle | stop), SYSTEM (tritan-* | victoria-metrics: a binary in /opt/bench),
 # CAMPAIGN and RUN. Source common.sh first.
 unit=bench-server
 pid() { systemctl show -p MainPID --value $unit; }
@@ -47,6 +47,7 @@ stop)
   echo "final peak RSS: $(rss)"
   journalctl -u $unit --no-pager -q > "$D/results/$RUN-server.log" 2>&1 || true
   systemctl stop $unit
+  systemctl daemon-reload   # the next start reuses the transient unit's name
   upload "$D/results" host
   ;;
 esac

@@ -1,0 +1,26 @@
+# Database host: builds tritan-server variants from a source tarball in the bench bucket, for
+# allocator A/Bs. Needs SRC_KEY (the tarball's key in the bucket) and CAMPAIGN; run after
+# setup-host.sh (which installs rustup). Source common.sh first.
+#   tritan-<libc>-sys: the system allocator (--no-default-features)
+#   tritan-<libc>-mi:  mimalloc (default features)
+# All use the dist profile, as the release binaries do.
+export HOME=/root CARGO_HOME=/root/.cargo RUSTUP_HOME=/root/.rustup PATH=/root/.cargo/bin:$PATH
+apt-get -qq install -y musl-tools >/dev/null
+command -v aws >/dev/null || snap install aws-cli --classic >/dev/null
+rm -rf "$D/branch" && mkdir -p "$D/branch"
+aws s3 cp --quiet "s3://tritandb-bench-$(account)/$SRC_KEY" /tmp/src.tar.gz
+tar xzf /tmp/src.tar.gz -C "$D/branch"
+cd "$D/branch"
+arch=$(uname -m)
+for libc in musl gnu; do
+  t=$arch-unknown-linux-$libc
+  rustup target add "$t" >/dev/null 2>&1
+  for v in sys mi; do
+    flags=(); [ $v = sys ] && flags=(--no-default-features)
+    start=$(date +%s)
+    cargo build -q --profile dist -p tritan-server --target "$t" "${flags[@]}"
+    name=tritan-${libc/gnu/glibc}-$v
+    cp "target/$t/dist/tritan-server" "$B/$name"
+    echo "$name: built in $(( $(date +%s) - start )) s, $(stat -c %s "$B/$name") bytes, $(file -b "$B/$name" | cut -d, -f1-5)"
+  done
+done
