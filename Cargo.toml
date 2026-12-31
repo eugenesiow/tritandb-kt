@@ -12,6 +12,7 @@ edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/eugenesiow/tritandb-kt"
+homepage = "https://tritandb.com"
 
 [workspace.lints.rust]
 unsafe_code = "deny"            # codec kernels may opt in later, with tests + Miri (rebuild-plan §2.5)

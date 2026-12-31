@@ -3,6 +3,13 @@
 All crates in the workspace share one version. Versions before 1.0 may break the API in any minor
 release; breaking changes are listed under each release.
 
+## Unreleased
+
+- The READMEs for crates.io, PyPI and npm link to the documentation at
+  [tritandb.com/docs](https://tritandb.com/docs/), and their wording is plainer. The server
+  quick start installs with `cargo install tritan-server`.
+- Package metadata names tritandb.com as the homepage on crates.io, PyPI and npm.
+
 ## 0.2.2 (2026-12-31)
 
 ### New: the Node package

@@ -26,6 +26,7 @@ export const PLATFORMS = {
 const common = {
   version: pkg.version,
   license: pkg.license,
+  homepage: pkg.homepage,
   repository: pkg.repository,
   engines: pkg.engines,
 }

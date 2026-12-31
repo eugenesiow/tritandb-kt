@@ -1,16 +1,17 @@
 # tritandb for Node.js
 
-TritanDB, an embedded time-series database, inside your Node process: no server. Write points
-or columns, query with SQL or a query builder, and get columns as typed arrays or the whole
-result as Arrow.
+TritanDB is an embedded time-series database. It runs inside your Node.js process, with no
+server. Write points or columns, query with SQL or a query builder, and read results as rows,
+typed arrays or Arrow.
 
 ```sh
 npm install tritandb
 ```
 
-npm picks the native addon for your platform; nothing is compiled on install. The API follows
-the design in [the bindings plan](https://github.com/eugenesiow/tritandb-kt/blob/master/wiki/synthesis/language-bindings-api.md)
-and passes the same conformance suite as the Rust library and the Python package.
+Prebuilt for Linux (glibc 2.28+ and musl) and macOS, on x64 and arm64. Needs Node.js 22 or
+later.
+
+**Documentation:** [tritandb.com/docs/node](https://tritandb.com/docs/node/)
 
 ```js
 import { open, Query, avg, max } from 'tritandb'
@@ -33,7 +34,7 @@ await db.write('weather', {
 const r = await db.sql('SELECT time, temp FROM weather WHERE station = $s', { params: { s: 'KLAS' } })
 r.getRows()      // [{ time: Date, temp: 23.4 }, ...]
 r.getColumns()   // { time: BigInt64Array (database units), temp: Float64Array }
-r.toArrowIPC()   // Uint8Array: apache-arrow's tableFromIPC reads it
+r.toArrowIPC()   // Uint8Array for apache-arrow's tableFromIPC
 
 const q = Query.table('weather').where({ station: 'KLAS' })
   .time(new Date('2026-01-01'), new Date('2026-01-02'))
@@ -43,28 +44,25 @@ const hourly = await db.query(q, { signal: AbortSignal.timeout(1000) })
 
 ## Notes
 
-- **Promises everywhere** that disk or a query is involved; the work runs on the libuv thread
-  pool, so the event loop never blocks. `Writer.append` only buffers, so it is synchronous.
-- **Times:** bigints and numbers are database units (numbers must be safe integers); Dates
-  and RFC 3339 strings are converted. Results give exact units in `getColumns()` and Dates in
-  `getRows()`.
-- **Values:** numbers are f64 and bigints i64. A number may fill an existing i64 field when it
-  is a safe integer.
+- **Async:** calls that touch the disk or run a query return promises and run on the libuv
+  thread pool. `Writer.append` only buffers, so it is synchronous.
+- **Times:** bigints and numbers are in database units (numbers must be safe integers). Dates
+  and RFC 3339 strings are converted. `getColumns()` returns exact units and `getRows()`
+  returns Dates.
+- **Values:** numbers are f64 and bigints are i64. A safe-integer number can fill an i64 field.
 - **Errors** are `TritanError`s with a `code`: `TRITAN_INVALID`, `TRITAN_SQL`,
-  `TRITAN_CORRUPT`, `TRITAN_IO`, `TRITAN_POISONED`, `TRITAN_LOCKED`, `TRITAN_INTERNAL`. An
-  aborted query rejects with an `AbortError` (`code: 'ABORT_ERR'`).
-- **One database per directory per process:** opening it again, from any worker thread, shares
-  the handle. Another process gets `TRITAN_LOCKED`.
-- **Arrow in:** `db.write` reads IPC streams of int64, float64, bool, utf8 and UTC timestamp
-  columns (what `toArrowIPC()` produces). Other Arrow types are not read yet.
-- Node 22 or later. Linux (glibc and musl, x64 and arm64) and macOS (x64 and arm64).
+  `TRITAN_CORRUPT`, `TRITAN_IO`, `TRITAN_POISONED`, `TRITAN_LOCKED` or `TRITAN_INTERNAL`. An
+  aborted query rejects with an `AbortError`.
+- **One handle per directory:** opening the same directory again in one process, from any
+  worker thread, returns the same database. Another process gets `TRITAN_LOCKED`.
+- **Arrow input:** `db.write` reads IPC streams with int64, float64, bool, utf8 and UTC
+  timestamp columns.
 
 ## Building from source
 
-Needs Rust (the version in `rust-toolchain.toml`) and Node 22+:
+Needs Rust (the version in `rust-toolchain.toml`) and Node.js 22+:
 
 ```sh
-npm run build        # cargo build --release, then copies the addon next to native.js
-npm test             # the API tests and the shared conformance suite
-node bench/overhead.mjs
+npm run build        # builds the addon and copies it next to native.js
+npm test
 ```

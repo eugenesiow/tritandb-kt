@@ -1,11 +1,12 @@
 [package]
 name = "tritan"
-description = "TritanDB: a minimal, fast, embedded time-series database"
+description = "TritanDB, an embedded time-series database for Rust"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme = "../../README.md"
 keywords = ["time-series", "database", "embedded", "tsdb"]
 categories = ["database-implementations"]

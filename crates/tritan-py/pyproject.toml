@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "tritandb"
-description = "TritanDB: a fast, compact time-series database, embedded in Python"
+description = "TritanDB, an embedded time-series database for Python, with SQL and Arrow results"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
@@ -23,7 +23,10 @@ pandas = ["pandas>=2.2", "pyarrow>=15"]
 polars = ["polars>=1.0"]
 
 [project.urls]
+Homepage = "https://tritandb.com"
+Documentation = "https://tritandb.com/docs/python/"
 Repository = "https://github.com/eugenesiow/tritandb-kt"
+Changelog = "https://github.com/eugenesiow/tritandb-kt/blob/master/CHANGELOG.md"
 
 [tool.maturin]
 python-source = "python"

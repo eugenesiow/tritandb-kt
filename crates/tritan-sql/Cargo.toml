@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme = "../../README.md"
 keywords = ["time-series", "database", "sql", "influxql", "line-protocol"]
 categories = ["database-implementations", "parser-implementations"]

@@ -7,7 +7,9 @@
 
 **The high-performance time-series database in Rust.** TritanDB stores and queries time series (metrics, sensor readings, anything with a timestamp) quickly, in very little space and memory. It runs anywhere on ARM or x86, either **inside your program as a library** (like SQLite or DuckDB) or **as a server** that speaks the protocols your tools already use: InfluxDB line protocol, Prometheus, Grafana, SQL.
 
-It started in 2017 as a research project at the University of Southampton ([the paper](https://arxiv.org/abs/1801.07947)), a Kotlin database for small IoT devices. In 2026 it is being rebuilt from scratch in Rust, with the paper's ideas and the best of today's research in compression, storage and query engines: a small, dependable database for any machine.
+It started in 2017 as a research project at the University of Southampton ([the paper](https://arxiv.org/abs/1801.07947)), a Kotlin database for small IoT devices. In 2026 it is being rebuilt from scratch in Rust, using the paper's ideas and current research in compression, storage and query engines.
+
+**Documentation:** [tritandb.com/docs](https://tritandb.com/docs/) · [Quickstart](https://tritandb.com/docs/quickstart/) · [Server](https://tritandb.com/docs/server/) · [Python](https://tritandb.com/docs/python/) · [Node.js](https://tritandb.com/docs/node/)
 
 ## Fair warning
 
@@ -19,25 +21,24 @@ TritanDB is **young software that stores your data**, so please read this before
 
 ## How it is built
 
-The design, code and tests are written largely by AI, directed and reviewed by a human. Every design decision is documented with its evidence in the [research wiki](wiki/index.md), and the tests are deliberately heavy (see [How it is tested](#how-it-is-tested)), so you can check the work, if you want to.
+The design, code and tests are written largely by AI, directed and reviewed by a human. Each design decision and its evidence is recorded in the [research wiki](wiki/index.md). See [How it is tested](#how-it-is-tested) for the tests.
 
 ## At a glance
 
 - **Small on disk.** Modern float and integer compression (ALP, FastLanes bit-packing, Chimp), columnar blocks, and per-block summaries.
 - **Fast to answer.** Aggregates over whole blocks (count, sum, avg, min, max, first, last, time-weighted average, M4 downsampling) come from stored summaries without reading the data: hour-aligned rollups of settled data do no disk reads at all.
-- **Light.** No async runtime in the core, one writer thread, a single runtime dependency in the core crates (for checksums), and a server binary under 15 MB.
+- **Light.** No async runtime in the core, one writer thread, one runtime dependency in the core crates (for checksums), and a server binary under 15 MB.
 - **Speaks your tools' language.** InfluxDB line protocol (v1/v2/v3 write APIs), Prometheus remote write and read, the Prometheus query API with PromQL, InfluxQL, and SQL with JSON, CSV or Arrow output. Grafana works with its built-in Prometheus data source.
 - **Handles real-world data.** Late and out-of-order points are accepted. Rewriting a timestamp merges field by field (the last non-null value wins).
 
 ## Quick start: the server
 
 ```sh
-git clone https://github.com/eugenesiow/tritandb-kt && cd tritandb-kt
-git checkout rebuild/m0
-cargo run --release -p tritan-server -- --dir data/ --listen 127.0.0.1:8086
+cargo install tritan-server
+tritan-server --dir data/ --listen 127.0.0.1:8086
 ```
 
-Write a point (stamped with the current time), then query it three ways:
+Write a point with the current time, then query it with SQL, InfluxQL and PromQL:
 
 ```sh
 curl -XPOST localhost:8086/write --data-binary 'cpu,host=a usage=12.5'
@@ -55,7 +56,9 @@ curl -G localhost:8086/api/v1/query --data-urlencode 'query=cpu_usage'
 - **Grafana:** add a Prometheus data source pointing at `http://localhost:8086`.
 - **Prometheus:** add `remote_write: [{url: http://localhost:8086/api/v1/write}]`.
 - **Telegraf and InfluxDB clients:** point them at the InfluxDB output on port 8086.
-- `--help` lists every flag (sync mode, retention, cache size, compaction). The server's own metrics are on `/metrics`.
+- `tritan-server --help` lists every flag, including sync mode, retention, cache size and compaction. Server metrics are on `/metrics`.
+
+More in the [server guide](https://tritandb.com/docs/server/).
 
 ## Quick start: the library
 
@@ -83,7 +86,9 @@ let mut rows = db.query(&q)?;
 while let Some(batch) = rows.next_batch()? { /* batch.ts, batch.column("avg(temp)") */ }
 ```
 
-`Db` is a cheap handle you can clone and share between threads; queries run in parallel. **Python:** `pip install tritandb` ([guide](crates/tritan-py/README.md)). **Node:** `npm install tritandb` ([guide](crates/tritan-node/README.md)).
+`Db` can be cloned and shared between threads, and queries run in parallel. More in the [quickstart](https://tritandb.com/docs/quickstart/) and the guides to [writing](https://tritandb.com/docs/guides/write/) and [querying](https://tritandb.com/docs/guides/query/).
+
+**Python:** `pip install tritandb` ([docs](https://tritandb.com/docs/python/)). **Node.js:** `npm install tritandb` ([docs](https://tritandb.com/docs/node/)).
 
 ## Performance, honestly
 
@@ -97,13 +102,13 @@ Our own measurements so far are all on one Apple M-series laptop (ARM, NVMe). **
 | TSBS devops (100 hosts, 1 day) load | 7.1M values/s, 56 MB on disk after compaction (VictoriaMetrics: 53 MB) |
 | Memory during HTTP ingest | 100–117 MB peak (VictoriaMetrics: 430 MB) |
 
-**Where it is weaker today:** large aggregations across every host are slower than VictoriaMetrics: TSBS `double-groupby-all` takes 47 ms against 12 ms with default settings, and 11.5 ms with a bigger cache (`--cache-mb 256`). PromQL answers on the same data match VictoriaMetrics exactly. The details, and how each number was measured, are in [the VictoriaMetrics comparison](wiki/systems/victoriametrics.md) and [the rebuild plan](wiki/synthesis/rebuild-plan.md).
+**Slower today:** large aggregations across every host. TSBS `double-groupby-all` takes 47 ms with default settings and 11.5 ms with `--cache-mb 256`, against 12 ms for VictoriaMetrics. PromQL results on the same data match VictoriaMetrics exactly. Methods and details are in [the VictoriaMetrics comparison](wiki/systems/victoriametrics.md).
 
 ## How it is tested
 
-- **Deterministic crash simulation:** every CI run replays 10,000 random workloads on a simulated disk that tears writes, loses unsynced data, fails fsyncs and cuts power at any I/O, including mid-recovery. After each crash, nothing that was acknowledged may be lost. A nightly job runs about 22 hours of fresh seeds.
-- **Differential query testing:** 60,000 random queries per CI run are checked against a naive reference implementation. Deliberately planted bugs in the optimised paths are caught.
-- **Fuzzed decoders:** every on-disk structure is checked for flipped bits and garbage; any corruption is reported.
+- **Deterministic crash simulation:** every CI run replays 10,000 random workloads on a simulated disk that tears writes, loses unsynced data, fails fsyncs and cuts power at any I/O, including during recovery. No acknowledged write may be lost. A nightly job runs about 22 hours of new seeds.
+- **Differential query testing:** every CI run checks 60,000 random queries against a simple reference implementation.
+- **Fuzzed decoders:** every on-disk structure is tested with flipped bits and random bytes, and corruption must be reported.
 - **CI:** Usual stuff: Linux and macOS, plus cross-compiled tests on x86-64, 64-bit ARM and 32-bit ARM.
 
 ```sh
@@ -153,9 +158,9 @@ The toolchain is pinned in `rust-toolchain.toml`. The original 2017 Kotlin imple
 
 ## License
 
-[Apache License 2.0](LICENSE). Apache rather than MIT because it grants patent rights explicitly, which matters for a project that implements published algorithms.
+[Apache License 2.0](LICENSE), which grants patent rights explicitly.
 
-Dependencies are kept few on purpose, and each one is justified in [`DEPENDENCIES.md`](DEPENDENCIES.md):
+Each dependency is justified in [`DEPENDENCIES.md`](DEPENDENCIES.md):
 
 | Crate | Where | License |
 |---|---|---|

@@ -1,8 +1,9 @@
 {
   "name": "tritandb",
   "version": "0.2.2",
-  "description": "TritanDB, an embedded time-series database, for Node.js: SQL and a query builder, Arrow results, no server",
+  "description": "TritanDB, an embedded time-series database for Node.js, with SQL, a query builder and Arrow results",
   "license": "Apache-2.0",
+  "homepage": "https://tritandb.com/docs/node/",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/eugenesiow/tritandb-kt.git",
