@@ -20,6 +20,13 @@ tritan = { version = "0.2.3", path = "../tritan" }
 tritan-sql = { version = "0.2.3", path = "../tritan-sql" }
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 regex-lite = "0.1"
+mimalloc = { version = "3.7", optional = true }
+
+[features]
+# The binary's allocator (DEPENDENCIES.md). musl's malloc halves throughput on the static Linux
+# builds. Library users (the Node addon) turn default features off and keep their host's allocator.
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
 
 [lints]
 workspace = true

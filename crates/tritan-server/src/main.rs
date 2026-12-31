@@ -5,6 +5,10 @@ use std::time::Duration;
 use tritan::{CompactionMode, Db, Options, Precision, SyncMode};
 use tritan_server::{Config, Server};
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const USAGE: &str = "\
 tritan-server: a TritanDB database over HTTP/1.1
 

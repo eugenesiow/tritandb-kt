@@ -15,7 +15,7 @@ crate-type = ["cdylib"]
 tritan = { version = "0.2.3", path = "../tritan" }
 tritan-sql = { version = "0.2.3", path = "../tritan-sql" }
 # The server crate for its Arrow IPC writer and reader (results out, columnar writes in).
-tritan-server = { version = "0.2.3", path = "../tritan-server" }
+tritan-server = { version = "0.2.3", path = "../tritan-server", default-features = false }
 # Binding-only (DEPENDENCIES.md): Node-API through napi-rs. Node-API 8 is in every supported
 # Node (20+); work runs on the libuv pool through AsyncTask, so no async runtime.
 napi = { version = "3.18", default-features = false, features = ["napi8", "dyn-symbols"] }
