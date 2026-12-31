@@ -146,7 +146,9 @@ What each step did (perf on the host, and per-thread `sample` profiles on a Mac)
 3. Columnar PromQL samples (shared time column, values moved from the decoded batch): pair building had been a third of CPU time.
 4. JSON range output written into per-series buffers in parallel, aggregation without per-step allocations, and `par_map` with dynamic chunks: 20.5 → 12.0 ms. Once the scan was parallel, the serial formatting (4+ allocations per point) set the wall time; a profile summed over threads hid it, a per-thread one showed it.
 
-A 512 MB block cache instead of 64 MB gained only 7%, so the default stays. Remaining gaps: double-groupby-1 (1.2×) and cpu-max-all-8 (1.3×). Next candidates: scan and evaluate in one parallel pass (no materialized intermediate, one round of threads), and faster grouping.
+5. `Db::query_map`: PromQL converts and windows each series on the scan thread that read it (one round of threads instead of three, no materialized intermediate). Campaign `query5`: double-groupby-all 10.0 ms, -5 6.2, -1 2.04, cpu-max-all-8 1.14; every TSBS type at or ahead of VictoriaMetrics' best run of the day (its runs in `query5` varied ±15–57%, so compare against earlier sessions: 13.7 / 7.2 / 2.17 / 1.15).
+
+A 512 MB block cache instead of 64 MB gained only 7%, so the default stays. The local harness (a curl process per query) adds about 1.3 ms, so locally only the large queries compare; TSBS on AWS keeps connections open. What is left in the profile: integer decoding 22%, the compensated (Kahan) mean 18%, the window loop 18%.
 
 ## Relevance to a lightweight TSDB
 - **Adopt:** reproducible cloud hardware with local NVMe, spot for iteration and on-demand for anything published, and same-family ARM and x86 machines.
