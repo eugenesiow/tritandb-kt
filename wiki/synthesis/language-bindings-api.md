@@ -376,10 +376,13 @@ Most of these need a **SQLAlchemy dialect** too, which is a separate piece of wo
 - Each job installs the tarballs into a fresh project and runs the whole suite against the installed package (`TRITAN_NODE_PACKAGE=tritandb`).
 - Checked locally on macOS arm64: 88 of 88 pass from the installed tarballs.
 
+**Type checks and zero copy (2026-12-31):**
+- `npx tsc -p .` (TypeScript 7.1, `strict`, `noEmit`) checks `index.d.ts` against `examples/quickstart.mts`; Node 24+ also runs the example. Python's stubs pass `mypy --strict` against `examples/quickstart.py`. Both run in CI.
+- Zero copy is now tested, as in Python: `Result._valueAddresses()` compares where Rust built each column's values with where the JavaScript typed array keeps them. They match for times, f64, i64 and booleans. Mutation check: handing JavaScript a copy of the f64 values fails the test ("f was copied").
+
 **Still open for the M5b gate (Node):**
 - Publishing: a workflow that publishes the tarballs on a `v*` tag with npm provenance. Needs the owner's npm account, the `@tritandb` scope and a trusted publisher.
 - The last point of ingest overhead (11% against the 10% target).
-- `tsc --noEmit` on the examples. TypeScript would be a new download.
 - A general Arrow IPC reader.
 
 ## Relevance to a lightweight TSDB

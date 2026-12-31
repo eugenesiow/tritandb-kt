@@ -182,3 +182,7 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 ## [2026-12-31] build | Node leak tests and npm packages (M5b)
 - `test/lifetime.test.mjs`: lifetimes, plus steady RSS over 800 rounds of each workload. Calibrated: a clean loop grew 0.3 MB; an injected leak of one result per round grew 242 MB.
 - `node-packages.yml`: platform addons for glibc 2.28+ (manylinux images), musl and macOS, packed with `scripts/package.mjs`. The suite runs against the installed tarballs. Nothing is published. Ingest is now 6.15 M rows/s after a single-pass column conversion. [[language-bindings-api]] §12.
+
+## [2026-12-31] build | Type checks and a Node zero-copy test (M5b)
+- CI now type-checks both bindings: `tsc --strict` on `index.d.ts` against `examples/quickstart.mts`, and `mypy --strict` on the Python stubs against `examples/quickstart.py`. Both examples also run.
+- Node gains a zero-copy test: result columns reach JavaScript in the buffers Rust built. Mutation check: handing JavaScript a copy fails it. [[language-bindings-api]] §12.

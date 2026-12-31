@@ -19,7 +19,10 @@ release; breaking changes are listed under each release.
     cancellation.
   - Results come as rows, typed-array columns or Arrow IPC.
   - Errors carry `TRITAN_*` codes.
-  - It runs the shared conformance suite, plus lifetime and leak tests (`--expose-gc`).
+  - It runs the shared conformance suite, plus lifetime and leak tests (`--expose-gc`), and a
+    test that result columns reach JavaScript in the buffers Rust built, with no copy.
+  - CI type-checks `index.d.ts` with `tsc --strict` against `examples/quickstart.mts`, and
+    the Python stubs with `mypy --strict` against `examples/quickstart.py`.
   - The npm packages (`tritandb` plus `@tritandb/<platform>` for Linux glibc 2.28+ and musl,
     x64 and arm64, and macOS) are built and tested in CI (`node-packages.yml`). They are not
     published yet.

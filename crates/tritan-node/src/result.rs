@@ -198,6 +198,15 @@ pub struct ColumnData {
     pub nulls: Option<Uint8Array>,
 }
 
+/// Column data with the addresses of its buffers (a test hook).
+#[napi(object)]
+pub struct ColumnsWithAddresses {
+    /// The columns.
+    pub columns: Vec<ColumnData>,
+    /// Per column, the Rust buffer's address (0 for strings).
+    pub addresses: Vec<f64>,
+}
+
 /// A query result (wrapped by `Result` in JavaScript).
 #[napi]
 pub struct NativeResult {
@@ -268,7 +277,9 @@ fn kind(c: &OutCol) -> &'static str {
 }
 
 impl NativeResult {
-    fn column(&self, c: &OutCol) -> ColumnData {
+    /// A column, and the address of the values buffer handed to JavaScript (0 for strings).
+    fn column(&self, c: &OutCol) -> (ColumnData, usize) {
+        let mut addr = 0usize;
         let n = self.order.len();
         let runs = runs(&self.order);
         let mut out = ColumnData {
@@ -291,6 +302,7 @@ impl NativeResult {
                         None => g.run(&self.batches[b].ts[lo..hi], None),
                     }
                 }
+                addr = g.vals.as_ptr() as usize;
                 out.i64 = Some(BigInt64Array::new(g.vals));
             }
             OutCol::Tag { key, .. } => {
@@ -327,6 +339,7 @@ impl NativeResult {
                             }
                         }
                         out.nulls = g.nulls();
+                        addr = g.vals.as_ptr() as usize;
                         out.f64 = Some(Float64Array::new(g.vals));
                     }
                     tritan::ColumnType::I64 => {
@@ -338,6 +351,7 @@ impl NativeResult {
                             }
                         }
                         out.nulls = g.nulls();
+                        addr = g.vals.as_ptr() as usize;
                         out.i64 = Some(BigInt64Array::new(g.vals));
                     }
                     tritan::ColumnType::Bool => {
@@ -353,6 +367,7 @@ impl NativeResult {
                             }
                         }
                         out.nulls = g.nulls();
+                        addr = g.vals.as_ptr() as usize;
                         out.bool = Some(Uint8Array::new(g.vals));
                     }
                     tritan::ColumnType::Str => {
@@ -373,7 +388,7 @@ impl NativeResult {
                 }
             }
         }
-        out
+        (out, addr)
     }
 }
 
@@ -410,7 +425,23 @@ impl NativeResult {
     /// Every column's data.
     #[napi]
     pub fn column_data(&self) -> Vec<ColumnData> {
-        self.plan.columns.iter().map(|c| self.column(c)).collect()
+        self.plan.columns.iter().map(|c| self.column(c).0).collect()
+    }
+
+    /// Test hook: the column data plus, per column, the address of the Rust buffer its values
+    /// were built in (0 for strings), to check that JavaScript receives it without a copy.
+    #[napi(js_name = "_columnDataWithAddresses")]
+    pub fn column_data_with_addresses(&self) -> ColumnsWithAddresses {
+        let (columns, addresses) = self
+            .plan
+            .columns
+            .iter()
+            .map(|c| {
+                let (d, a) = self.column(c);
+                (d, a as f64)
+            })
+            .unzip();
+        ColumnsWithAddresses { columns, addresses }
     }
 
     /// The result as an Arrow IPC stream, laid out as the server's `format=arrow`.

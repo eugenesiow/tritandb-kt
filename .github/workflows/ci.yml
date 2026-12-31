@@ -67,6 +67,11 @@ jobs:
           maturin develop --release
       - name: tests (no optional dependencies)
         run: .venv/bin/python -m unittest discover -s tests -v
+      - name: type check (mypy --strict) and run the example
+        run: |
+          .venv/bin/pip install mypy
+          .venv/bin/mypy --strict examples/quickstart.py python/tritan
+          .venv/bin/python examples/quickstart.py
       - name: tests with pyarrow, pandas and Polars (zero-copy check included)
         run: |
           .venv/bin/pip install pyarrow pandas polars
@@ -97,8 +102,16 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - name: build the addon
         run: node scripts/build.mjs
-      - name: tests (API and the conformance suite)
+      - name: tests (API, conformance, lifetimes and zero copy)
         run: node --expose-gc --test test/
+      - name: type check index.d.ts against the example (tsc --strict)
+        run: |
+          npm ci
+          npx tsc -p .
+      # Node runs TypeScript directly (type stripping) without a flag from 24 on.
+      - name: run the TypeScript example
+        if: matrix.node != '22'
+        run: node examples/quickstart.mts
 
   msrv:
     name: MSRV (rust-version in Cargo.toml) + package

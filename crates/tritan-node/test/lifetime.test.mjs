@@ -146,3 +146,37 @@ describe('leaks', { skip: globalThis.gc ? false : 'run with node --expose-gc' },
     }, 60)
   })
 })
+
+describe('zero copy', () => {
+  test('result values reach JavaScript in the buffers Rust built', async () => {
+    const db = await open(path, { precision: 'ms' })
+    try {
+      const n = 4096
+      const time = BigInt64Array.from({ length: n }, (_, i) => BigInt(i))
+      await db.write(
+        'm',
+        {
+          time,
+          k: new Array(n).fill('a'),
+          f: Float64Array.from(time, Number),
+          i: BigInt64Array.from(time),
+          b: Array.from(time, (t) => t % 2n === 0n),
+        },
+        { tags: ['k'] },
+      )
+      const r = await db.sql('SELECT time, k, f, i, b FROM m')
+      const seen = r._valueAddresses()
+      assert.deepEqual(seen.map((c) => c.name), ['time', 'k', 'f', 'i', 'b'])
+      for (const c of seen) {
+        if (c.name === 'k') {
+          assert.equal(c.rust, 0)
+          continue
+        }
+        assert.notEqual(c.rust, 0, c.name)
+        assert.equal(c.js, c.rust, `${c.name} was copied`)
+      }
+    } finally {
+      await db.close()
+    }
+  })
+})

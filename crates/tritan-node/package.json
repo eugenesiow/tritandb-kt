@@ -8,7 +8,14 @@
     "url": "git+https://github.com/eugenesiow/tritandb-kt.git",
     "directory": "crates/tritan-node"
   },
-  "keywords": ["time-series", "database", "tsdb", "embedded", "arrow", "sql"],
+  "keywords": [
+    "time-series",
+    "database",
+    "tsdb",
+    "embedded",
+    "arrow",
+    "sql"
+  ],
   "main": "index.js",
   "types": "index.d.ts",
   "exports": {
@@ -19,7 +26,13 @@
     },
     "./package.json": "./package.json"
   },
-  "files": ["index.js", "index.mjs", "index.d.ts", "native.js", "README.md"],
+  "files": [
+    "index.js",
+    "index.mjs",
+    "index.d.ts",
+    "native.js",
+    "README.md"
+  ],
   "engines": {
     "node": ">=22"
   },
@@ -27,5 +40,9 @@
     "build": "node scripts/build.mjs",
     "build:debug": "node scripts/build.mjs --debug",
     "test": "node --expose-gc --test test/"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
   }
 }

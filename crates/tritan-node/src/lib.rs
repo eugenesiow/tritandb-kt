@@ -139,6 +139,16 @@ pub struct OpenOptions {
     pub retention_days: Option<u32>,
 }
 
+/// Test hook: where a typed array's data lives.
+#[napi(js_name = "_addressOf")]
+pub fn address_of(a: Either3<Float64Array, BigInt64Array, Uint8Array>) -> f64 {
+    (match &a {
+        Either3::A(x) => x.as_ptr() as usize,
+        Either3::B(x) => x.as_ptr() as usize,
+        Either3::C(x) => x.as_ptr() as usize,
+    }) as f64
+}
+
 /// Opens (or creates) the database in `path`; a directory already open in this process
 /// returns the same database.
 #[napi]

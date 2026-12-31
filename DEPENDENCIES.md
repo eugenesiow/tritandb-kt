@@ -69,5 +69,11 @@ Pre-approved for later milestones: `roaring` (postings),
 |---|---|---|
 | `tritan-sim` (in-repo) | `tritan-storage`, `tritan-query`, `tritan` tests | Deterministic crash simulation and simulated disks. No external dev-dependencies. |
 
+Type-check tools for the bindings (CI only; never shipped, never imported):
+| Tool | Used by | Why |
+|---|---|---|
+| `typescript`, `@types/node` (npm devDependencies, pinned by `package-lock.json`) | `crates/tritan-node`: `npx tsc -p .` | Checks `index.d.ts` against a strict TypeScript example, so the published types match the API. `npm ci` installs them only for development; the package itself has no dependencies. |
+| `mypy` (pip, CI only) | `crates/tritan-py`: `mypy --strict examples/quickstart.py python/tritan` | Checks the `.pyi` stubs against a strict Python example. Not a package dependency. pyright was not adopted: its pip package downloads Node at run time. |
+
 `tritan-query` and `tritan` (M4) add no external dependencies: postings are sorted id lists
 (`roaring` stays pre-approved until a measured need).

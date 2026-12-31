@@ -1,0 +1,16 @@
+{
+  // Type-checks the examples against index.d.ts (npx tsc). Nothing is emitted.
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2023", "esnext.disposable"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "types": ["node"],
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": false,
+    "paths": { "tritandb": ["./index.d.ts"] }
+  },
+  "include": ["examples/**/*.mts", "index.d.ts"]
+}

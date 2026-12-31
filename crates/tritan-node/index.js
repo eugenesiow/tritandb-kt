@@ -352,6 +352,18 @@ class Result {
     return rows
   }
 
+  /**
+   * Test hook, not API: per column, where Rust built its values and where the typed array
+   * JavaScript receives keeps them (both 0 for strings). Equal addresses mean no copy.
+   */
+  _valueAddresses() {
+    const { columns, addresses } = this.#native._columnDataWithAddresses()
+    return columns.map((c, i) => {
+      const values = c.f64 ?? c.i64 ?? c.bool
+      return { name: c.name, rust: addresses[i], js: values ? native._addressOf(values) : 0 }
+    })
+  }
+
   /** The result as an Arrow IPC stream: pass it to apache-arrow's tableFromIPC. */
   toArrowIPC() {
     return this.#native.toArrowIpc()
