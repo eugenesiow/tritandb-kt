@@ -646,7 +646,7 @@ fn columnar_writes_match_point_writes() {
     assert_eq!(out[0].column("n").unwrap().get(0), None);
 }
 
-/// Enough series for a raw query to run on several threads: every series comes back whole, in
+/// Enough data for a raw query to run on several threads (over 128k values): every series comes back whole, in
 /// series order, with sealed blocks and unsealed points interleaved correctly.
 #[test]
 fn many_series_query_in_order() {
@@ -656,8 +656,8 @@ fn many_series_query_in_order() {
     for part in 0..2 {
         let mut w = db.writer();
         for (h, host) in hosts.iter().enumerate() {
-            for i in 0..50 {
-                let t = T0 + (part * 50 + i) * 1_000;
+            for i in 0..1100 {
+                let t = T0 + (part * 1100 + i) * 1_000;
                 w.append(
                     "m",
                     &[("host", host)],
@@ -681,7 +681,7 @@ fn many_series_query_in_order() {
     for b in &batches {
         let host = &b.tags.iter().find(|(k, _)| k == "host").unwrap().1;
         let h: usize = host[1..].parse().unwrap();
-        assert_eq!(b.ts, (0..100).map(|i| T0 + i * 1_000).collect::<Vec<_>>());
+        assert_eq!(b.ts, (0..2200).map(|i| T0 + i * 1_000).collect::<Vec<_>>());
         for (r, &t) in b.ts.iter().enumerate() {
             assert_eq!(
                 b.columns[0].get(r),
@@ -698,8 +698,15 @@ fn many_series_query_cancels() {
     db.create_table("m", &[("v", ColumnType::F64)]).unwrap();
     let mut w = db.writer();
     for h in 0..64 {
-        w.append("m", &[("host", &format!("h{h}"))], T0, &[Value::F64(1.0)])
+        for i in 0..2200 {
+            w.append(
+                "m",
+                &[("host", &format!("h{h}"))],
+                T0 + i * 1_000,
+                &[Value::F64(1.0)],
+            )
             .unwrap();
+        }
     }
     w.commit().unwrap();
     let polls = std::sync::atomic::AtomicUsize::new(0);

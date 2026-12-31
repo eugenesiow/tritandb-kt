@@ -217,21 +217,25 @@ impl Ctx<'_> {
             }
             let per_second = self.per_second;
             let metrics = &metrics;
-            let converted = par_map(batches, |b| {
-                let ts: Vec<i64> = b.ts.iter().map(|&t| units_to_ms(t, per_second)).collect();
-                let mut got = Vec::new();
-                for ((metric, _), col) in metrics.iter().zip(&b.columns) {
-                    let samples = samples_of(&ts, col);
-                    if samples.is_empty() {
-                        continue;
+            let converted = par_map(
+                batches,
+                |b| b.ts.len() * b.columns.len(),
+                |b| {
+                    let ts: Vec<i64> = b.ts.iter().map(|&t| units_to_ms(t, per_second)).collect();
+                    let mut got = Vec::new();
+                    for ((metric, _), col) in metrics.iter().zip(&b.columns) {
+                        let samples = samples_of(&ts, col);
+                        if samples.is_empty() {
+                            continue;
+                        }
+                        let mut labels: Labels = b.tags.clone();
+                        labels.push(("__name__".into(), metric.clone()));
+                        labels.sort();
+                        got.push((labels, samples));
                     }
-                    let mut labels: Labels = b.tags.clone();
-                    labels.push(("__name__".into(), metric.clone()));
-                    labels.sort();
-                    got.push((labels, samples));
-                }
-                got
-            });
+                    got
+                },
+            );
             out.extend(converted.into_iter().flatten());
         }
         Ok(out)
@@ -274,30 +278,35 @@ impl Ctx<'_> {
         let to = self.t(self.steps - 1) - sel.offset_ms;
         let (start, step, steps, offset) = (self.start, self.step, self.steps, sel.offset_ms);
         let range = *range;
-        let series = par_map(self.select(sel, from, to)?, |(labels, mut samples)| {
-            samples.retain(|s| !is_stale(s.1));
-            let mut values = Vec::with_capacity(steps);
-            let (mut lo, mut hi) = (0, 0);
-            for i in 0..steps {
-                let t = start + step * i as i64 - offset;
-                while hi < samples.len() && samples[hi].0 <= t {
-                    hi += 1;
+        let selected = self.select(sel, from, to)?;
+        let series = par_map(
+            selected,
+            |(_, s)| s.len(),
+            |(labels, mut samples)| {
+                samples.retain(|s| !is_stale(s.1));
+                let mut values = Vec::with_capacity(steps);
+                let (mut lo, mut hi) = (0, 0);
+                for i in 0..steps {
+                    let t = start + step * i as i64 - offset;
+                    while hi < samples.len() && samples[hi].0 <= t {
+                        hi += 1;
+                    }
+                    while lo < hi && samples[lo].0 <= t - range {
+                        lo += 1;
+                    }
+                    values.push(if lo < hi {
+                        f(&samples[lo..hi], t - range, t)
+                    } else {
+                        None
+                    });
                 }
-                while lo < hi && samples[lo].0 <= t - range {
-                    lo += 1;
-                }
-                values.push(if lo < hi {
-                    f(&samples[lo..hi], t - range, t)
-                } else {
-                    None
-                });
-            }
-            values.iter().any(Option::is_some).then_some(Series {
-                labels,
-                values,
-                drop_name: !keep_name,
-            })
-        });
+                values.iter().any(Option::is_some).then_some(Series {
+                    labels,
+                    values,
+                    drop_name: !keep_name,
+                })
+            },
+        );
         Ok(Val::Vector(series.into_iter().flatten().collect()))
     }
 
@@ -718,6 +727,9 @@ fn samples_of(ts: &[i64], col: &Array) -> Samples {
     }
 }
 
+/// Values a thread should have to itself, at least (as in the query engine).
+const VALUES_PER_THREAD: usize = 64 * 1024;
+
 /// Database units to milliseconds (floor), without 128-bit division for the usual precisions.
 fn units_to_ms(u: i64, per_second: i64) -> i64 {
     if per_second % 1000 == 0 {
@@ -731,12 +743,17 @@ fn units_to_ms(u: i64, per_second: i64) -> i64 {
     }
 }
 
-/// Maps `f` over `items` on up to the machine's parallelism, keeping their order. Small inputs
-/// stay on the calling thread.
-fn par_map<T: Send, U: Send>(items: Vec<T>, f: impl Fn(T) -> U + Sync) -> Vec<U> {
+/// Maps `f` over `items` on up to the machine's parallelism, keeping their order. `weight` is
+/// an item's work in values: inputs too small to repay starting threads stay on this thread.
+fn par_map<T: Send, U: Send>(
+    items: Vec<T>,
+    weight: impl Fn(&T) -> usize,
+    f: impl Fn(T) -> U + Sync,
+) -> Vec<U> {
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let n = *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
-    let threads = n.min(items.len() / 4).max(1);
+    let work: usize = items.iter().map(weight).sum();
+    let threads = n.min(items.len()).min(work / VALUES_PER_THREAD).max(1);
     if threads == 1 {
         return items.into_iter().map(f).collect();
     }

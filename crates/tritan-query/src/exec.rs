@@ -358,20 +358,35 @@ fn raw<I: Io, C: Clock>(
             columns,
         }))
     };
-    let out = per_series(series, cancel, one)?;
+    // Work estimate for the thread count: the first series' rows times the series and columns.
+    let rows = series.first().map_or(0, |&s| {
+        db.sources(s, q.t0, q.t1).map_or(0, |src| {
+            src.blocks
+                .iter()
+                .map(|e| e.meta.n_rows as usize)
+                .sum::<usize>()
+                + src.head.len()
+        })
+    });
+    let work = rows * needed.len().max(1) * series.len();
+    let out = per_series(series, work, cancel, one)?;
     Ok(out.into_iter().flatten().collect())
 }
 
-/// Runs `f` on every series, in parallel when there are enough of them, and returns the results
-/// in series order. The calling thread works too and is the only one that polls `cancel` (it
+/// Runs `f` on every series, in parallel when `work` (values to read, estimated) is large
+/// enough, and returns the results in series order. The calling thread works too and is the only one that polls `cancel` (it
 /// need not be `Sync`); the first error, or a cancel, stops the others.
 fn per_series<T: Send>(
     series: &[SeriesId],
+    work: usize,
     cancel: &dyn Fn() -> bool,
     f: impl Fn(SeriesId) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-    let threads = threads().min(series.len() / SERIES_PER_THREAD).max(1);
+    let threads = threads()
+        .min(series.len())
+        .min(work / VALUES_PER_THREAD)
+        .max(1);
     if threads == 1 {
         let mut out = Vec::with_capacity(series.len());
         for &s in series {
@@ -421,9 +436,9 @@ fn per_series<T: Send>(
     got.into_iter().map(|(_, r)| r).collect()
 }
 
-/// Series a query thread should have to itself, at least: below this, spawning costs more than
-/// it saves.
-const SERIES_PER_THREAD: usize = 4;
+/// Values a query thread should have to read, at least: below this, starting a thread costs
+/// more than it saves (decoding this many takes a few hundred microseconds).
+const VALUES_PER_THREAD: usize = 64 * 1024;
 
 /// Threads for one query: the machine's parallelism, read once.
 fn threads() -> usize {
