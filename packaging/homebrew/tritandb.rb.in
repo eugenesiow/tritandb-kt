@@ -55,7 +55,7 @@ class Tritandb < Formula
       system "curl", "-sf", "-XPOST", "http://127.0.0.1:#{port}/write", "--data-binary", "cpu,host=a usage=1.5"
       output = shell_output("curl -sf -G http://127.0.0.1:#{port}/api/v1/sql " \
                             "--data-urlencode 'q=SELECT count(usage) FROM cpu' -d format=csv")
-      assert_match(/^1$/, output)
+      assert_match(/^1\r?$/, output) # CSV lines end in \r\n
     ensure
       Process.kill("TERM", pid)
       Process.wait(pid)
