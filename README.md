@@ -33,8 +33,22 @@ The design, code and tests are written largely by AI, directed and reviewed by a
 
 ## Quick start: the server
 
+Install it one of these ways:
+
 ```sh
+# Prebuilt binary (Linux x86_64, aarch64 and armv7; macOS)
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/eugenesiow/tritandb-kt/releases/latest/download/tritan-server-installer.sh | sh
+# Homebrew (macOS and Linux); `brew services start tritandb` runs it in the background
+brew install eugenesiow/tap/tritandb
+# Container (amd64 and arm64)
+docker run -p 8086:8086 -v tritandb:/data ghcr.io/eugenesiow/tritandb
+# From source
 cargo install tritan-server
+```
+
+Then start it:
+
+```sh
 tritan-server --dir data/ --listen 127.0.0.1:8086
 ```
 

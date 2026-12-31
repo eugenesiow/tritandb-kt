@@ -3,7 +3,7 @@ title: Distributing the TritanDB server (binaries, Homebrew, apt, containers, Ub
 type: synthesis
 tags: [distribution, packaging, homebrew, debian, ubuntu, containers, release, plan]
 sources: [rebuild-plan, https://github.com/axodotdev/cargo-dist, https://docs.brew.sh/Acceptable-Formulae, https://docs.brew.sh/Package-Acceptance-Policy, https://wiki.debian.org/Teams/RustPackaging, https://rust-team.pages.debian.net/book/process-single.html, https://ubuntu.com/project/docs/contributors/new-package/package-a-rust-binary-crate/, https://documentation.ubuntu.com/release-notes/27.04/schedule/]
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 
 # Distributing the TritanDB server
@@ -17,6 +17,14 @@ updated: 2026-12-30
 3. **Official archives: Debian first, which Ubuntu syncs into universe automatically, and homebrew-core.** Do this **once the on-disk format is stable**, because a distribution release freezes our version for its whole support life (up to 5–10 years for an LTS).
 
 Realistic Ubuntu target: **28.04 LTS** (or 27.10). Ubuntu 27.04's Debian Import Freeze is 25 February 2027, too soon for seven crates to clear Debian's review queue (NEW).
+
+## Status (2026-12-31)
+Built for **0.2.3** (not released yet):
+- `dist` 0.34.0 (axodotdev) generates `release.yml`: archives for the five targets below, `sha256.sum`, a shell installer and GitHub build attestations, in a GitHub Release. The crates.io workflow was renamed `crates.yml` so dist could own `release.yml`.
+- `after-release.yml` runs when that release exists. It renders our own Homebrew formula (`packaging/homebrew/`, with a `service` block for `brew services`) into `eugenesiow/homebrew-tap`, and pushes the `ghcr.io/eugenesiow/tritandb` image (`packaging/container/Dockerfile`: the static musl binary on `scratch`, UID 65532, `/data` volume) for amd64 and arm64, with provenance. It is a separate workflow because dist 0.34.0 renders custom publish jobs as `uses: $/.github/...`, which GitHub cannot resolve.
+- Checked locally: `dist generate --check` and `dist plan` agree with the config; the macOS arm64 archive builds (540 KB), and its server answers a write and a query; the formula renders and parses. The Linux archives, the container and `brew install` are first exercised by the 0.2.3 tag.
+
+Not built yet: `.deb`/`.rpm` with a systemd unit, the apt/yum repository (layer 2) and the official archives (layer 3).
 
 ## 1. Who installs how
 | User | Expects | Channel |

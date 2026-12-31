@@ -2,7 +2,7 @@
 # https://github.com/eugenesiow/homebrew-tap by .github/workflows/after-release.yml.
 class Tritandb < Formula
   desc "High-performance time-series database server (InfluxDB, Prometheus, SQL)"
-  homepage "https://github.com/eugenesiow/tritandb-kt"
+  homepage "https://tritandb.com"
   version "@VERSION@"
   license "Apache-2.0"
 

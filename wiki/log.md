@@ -194,3 +194,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 - Released 0.2.2 on crates.io, PyPI and npm. npm: `tritandb` and six `@tritandb/<platform>` packages. 0.2.1 was published by hand to create the packages; 0.2.2 came from CI by trusted publishing, with provenance. Token publishing is now disallowed on the packages.
 - CI found a race before the release: a connect racing a close of the same directory failed with `Locked`. Fixed in `tritan-sql::handle`, with a Rust test that fails on the old code.
 - The v0.2.2 tag's npm run only did a dry run (a GitHub expression bug); `npm.yml` was fixed and 0.2.2 published from `master` by hand-started run. M5b's gate is met for both bindings. [[language-bindings-api]] §12, [[rebuild-plan]].
+
+## [2026-12-31] build | Server distribution for 0.2.3
+- Took over the distribution work from another session: cargo-dist builds `tritan-server` for Linux musl (x86_64, aarch64, armv7) and macOS (arm64, x86_64) with a shell installer and attestations; `after-release.yml` publishes a Homebrew formula and a ghcr.io image. The crates.io workflow is now `crates.yml`. Checked locally: dist config and workflow agree, the macOS arm64 archive runs. [[distribution-plan]].
