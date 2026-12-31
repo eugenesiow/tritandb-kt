@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "tritan"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "tritan-format",
  "tritan-query",
@@ -315,11 +315,11 @@ dependencies = [
 
 [[package]]
 name = "tritan-codec"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "tritan-format"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "crc32c",
  "tritan-codec",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "tritan-node"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "napi",
  "napi-build",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "tritan-query"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "tritan-format",
  "tritan-storage",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "tritan-server"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "miniz_oxide",
  "regex-lite",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "tritan-sql"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "regex-lite",
  "tritan",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "tritan-storage"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "tritan-format",
 ]

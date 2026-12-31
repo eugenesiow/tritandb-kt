@@ -3,33 +3,46 @@
 All crates in the workspace share one version. Versions before 1.0 may break the API in any minor
 release; breaking changes are listed under each release.
 
-## Unreleased
+## 0.2.2 (2026-12-31)
 
-- **Conformance suite** (`conformance/`): cases in JSON that the Rust library and the Python
-  binding must answer identically (SQL, the query builder, `latest`, writes and their errors,
-  edge values). The Node binding will run the same cases.
+### New: the Node package
+
+- **`tritandb` on npm**: TritanDB embedded in Node.js 22+, with no server. See
+  `crates/tritan-node/README.md`.
+  - **API:** Promise-based `open`, writers and `transaction`, columnar and Arrow IPC writes,
+    line protocol, SQL with bound parameters, the `Query` builder, `latest`, and
+    `AbortSignal` cancellation. Errors carry `TRITAN_*` codes. Types in `index.d.ts`.
+  - **Results** come as rows, typed-array columns (handed over from Rust without a copy) or
+    Arrow IPC.
+  - **Packages:** `tritandb` plus a native `@tritandb/<platform>` package for Linux (glibc
+    2.28+ and musl, x64 and arm64) and macOS (x64 and arm64). npm installs only the one that
+    matches. Each is tested after installation in CI, and published from CI with provenance
+    (`npm.yml`).
+  - 0.2.1 was the first npm version, published by hand to create the packages; 0.2.2 is the
+    first published from CI.
+
+### Fixed
+
+- Opening a directory from one thread while another closes it no longer fails with `Locked`
+  (Python and Node). Open and close now happen under the handle registry's lock.
+
+### Changed
+
 - `tritan-sql` gains what the bindings shared by copying: `table_info`, `query_plan` (the
-  output layout of a builder query) and the `ingest` module (`write_lp`, `ensure_schema`,
-  `positions`, `convert_ts`, `type_name`). Additive; no behaviour changes.
-- Python: lifetime, leak and many-thread tests (`tests/test_lifetime.py`).
-- **Node binding** (`crates/tritan-node`, the future `tritandb` npm package; built from source
-  for now):
-  - Promise-based `open`, writers, `transaction`, columnar and Arrow IPC writes, line
-    protocol, SQL with bound parameters, the `Query` builder, `latest`, and `AbortSignal`
-    cancellation.
-  - Results come as rows, typed-array columns or Arrow IPC.
-  - Errors carry `TRITAN_*` codes.
-  - It runs the shared conformance suite, plus lifetime and leak tests (`--expose-gc`), and a
-    test that result columns reach JavaScript in the buffers Rust built, with no copy.
-  - CI type-checks `index.d.ts` with `tsc --strict` against `examples/quickstart.mts`, and
-    the Python stubs with `mypy --strict` against `examples/quickstart.py`.
-  - The npm packages (`tritandb` plus `@tritandb/<platform>` for Linux glibc 2.28+ and musl,
-    x64 and arm64, and macOS) are built and tested in CI (`node-packages.yml`). `npm.yml`
-    will publish them on a version tag, by trusted publishing with provenance.
-- `tritan-sql` also gains `handle` (one shared database handle per directory and process,
-  now used by both bindings). Opening a directory while another thread closes it no longer fails with
-  `Locked`: open and close happen under the handle registry's lock. `tritan-server` gains `output::arrow_stream`, a result as one
-  Arrow IPC stream in memory.
+  output layout of a builder query), the `ingest` module (`write_lp`, `ensure_schema`,
+  `positions`, `convert_ts`, `type_name`) and `handle` (one shared database handle per
+  directory and process). Additive.
+- `tritan-server` gains `output::arrow_stream`, a result as one Arrow IPC stream in memory.
+
+### Testing
+
+- **Conformance suite** (`conformance/`): 50 cases in JSON that the Rust library, the Python
+  binding and the Node binding must answer identically (SQL, the query builder, `latest`,
+  writes and their errors, edge values).
+- Lifetime, leak and many-thread tests for both bindings, including free-threaded Python 3.14
+  in CI.
+- CI type-checks the Node types (`tsc --strict`) and the Python stubs (`mypy --strict`)
+  against an example for each, and runs both examples.
 
 ## 0.2.1 (2026-12-30)
 

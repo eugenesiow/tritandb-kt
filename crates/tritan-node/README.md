@@ -4,9 +4,13 @@ TritanDB, an embedded time-series database, inside your Node process: no server.
 or columns, query with SQL or a query builder, and get columns as typed arrays or the whole
 result as Arrow.
 
-> **Status:** built and tested from source; not yet on npm. The API follows the design in
-> [the bindings plan](https://github.com/eugenesiow/tritandb-kt/blob/master/wiki/synthesis/language-bindings-api.md)
-> and passes the same conformance suite as the Rust library and the Python package.
+```sh
+npm install tritandb
+```
+
+npm picks the native addon for your platform; nothing is compiled on install. The API follows
+the design in [the bindings plan](https://github.com/eugenesiow/tritandb-kt/blob/master/wiki/synthesis/language-bindings-api.md)
+and passes the same conformance suite as the Rust library and the Python package.
 
 ```js
 import { open, Query, avg, max } from 'tritandb'

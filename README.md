@@ -83,7 +83,7 @@ let mut rows = db.query(&q)?;
 while let Some(batch) = rows.next_batch()? { /* batch.ts, batch.column("avg(temp)") */ }
 ```
 
-`Db` is a cheap handle you can clone and share between threads; queries run in parallel. **Python:** `pip install tritandb` ([guide](crates/tritan-py/README.md)). **Node:** built and tested from source, not yet on npm ([guide](crates/tritan-node/README.md)).
+`Db` is a cheap handle you can clone and share between threads; queries run in parallel. **Python:** `pip install tritandb` ([guide](crates/tritan-py/README.md)). **Node:** `npm install tritandb` ([guide](crates/tritan-node/README.md)).
 
 ## Performance, honestly
 
@@ -119,7 +119,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 |---|---|---|
 | v0.1 | Embedded library: codecs, block format, storage engine, query engine | Done |
 | v0.2 | Server: InfluxDB, Prometheus, SQL and Arrow interfaces; benchmarks | In progress |
-| v0.2.x | Python and Node packages | Python released (0.2.1); Node built, npm packaging next |
+| v0.2.x | Python and Node packages | Python released (0.2.1); Node released (0.2.2) |
 | v0.3 | Rollups, Parquet export, object-storage tiering, MQTT and OTLP ingest | Planned |
 | Later | PostgreSQL wire protocol, Flight SQL, SPARQL over the paper's semantic layer, forecasting | On demand |
 
