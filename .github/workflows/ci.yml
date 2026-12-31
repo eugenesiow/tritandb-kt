@@ -103,7 +103,7 @@ jobs:
       - name: build the addon
         run: node scripts/build.mjs
       - name: tests (API, conformance, lifetimes and zero copy)
-        run: node --expose-gc --test test/
+        run: node --expose-gc --test test/*.test.mjs
       - name: type check index.d.ts against the example (tsc --strict)
         run: |
           npm ci

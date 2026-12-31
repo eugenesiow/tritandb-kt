@@ -1,4 +1,4 @@
-// Lifetimes and leaks. Leak tests need the collector exposed: node --expose-gc --test test/
+// Lifetimes and leaks. Leak tests need the collector exposed: node --expose-gc --test test/*.test.mjs
 import { test, describe, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'

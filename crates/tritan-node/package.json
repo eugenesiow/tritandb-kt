@@ -39,7 +39,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:debug": "node scripts/build.mjs --debug",
-    "test": "node --expose-gc --test test/"
+    "test": "node --expose-gc --test test/*.test.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

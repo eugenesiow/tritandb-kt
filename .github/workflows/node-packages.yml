@@ -67,7 +67,7 @@ jobs:
           npm install --offline --omit=optional --no-audit --no-fund "$GITHUB_WORKSPACE"/npm/*.tgz
           cp -r "$GITHUB_WORKSPACE/crates/tritan-node/test" .
           TRITAN_NODE_PACKAGE=tritandb TRITAN_CONFORMANCE="$GITHUB_WORKSPACE/conformance/cases" \
-            node --expose-gc --test test/
+            node --expose-gc --test test/*.test.mjs
       - uses: actions/upload-artifact@v7
         with:
           name: npm-linux-${{ matrix.arch }}-gnu
@@ -99,7 +99,7 @@ jobs:
             echo "{\"name\":\"proj\",\"private\":true,\"type\":\"module\"}" > package.json
             npm install --offline --omit=optional --no-audit --no-fund /io/npm/*.tgz
             cp -r /io/crates/tritan-node/test .
-            TRITAN_NODE_PACKAGE=tritandb TRITAN_CONFORMANCE=/io/conformance/cases node --expose-gc --test test/'
+            TRITAN_NODE_PACKAGE=tritandb TRITAN_CONFORMANCE=/io/conformance/cases node --expose-gc --test test/*.test.mjs'
       - uses: actions/upload-artifact@v7
         with:
           name: npm-linux-${{ matrix.arch }}-musl
@@ -132,7 +132,7 @@ jobs:
           npm install --offline --omit=optional --no-audit --no-fund "$GITHUB_WORKSPACE"/npm/*.tgz
           cp -r "$GITHUB_WORKSPACE/crates/tritan-node/test" .
           TRITAN_NODE_PACKAGE=tritandb TRITAN_CONFORMANCE="$GITHUB_WORKSPACE/conformance/cases" \
-            node --expose-gc --test test/
+            node --expose-gc --test test/*.test.mjs
       - uses: actions/upload-artifact@v7
         with:
           name: npm-darwin-${{ matrix.arch }}
