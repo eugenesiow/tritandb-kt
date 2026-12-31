@@ -9,7 +9,9 @@
 #
 # SRC_REF builds tritan-server variants from a git ref of this repo (remote/build-variants.sh):
 # the ref is packed with git archive and passed through the bench bucket, so it need not be
-# pushed. ROUNDS repeats every system, interleaved, to see run-to-run spread.
+# pushed. ROUNDS repeats every system, interleaved, to see run-to-run spread. PROFILE lists
+# systems to profile with perf after their first round, on the data that round loaded, with
+# the system's -prof build when there is one (remote/profile.sh).
 # KEEP=1 leaves the machines running for debugging (they still terminate on their timers).
 # Results: s3://tritandb-bench-<account>/results/<campaign>/ and the printed log.
 set -euo pipefail
@@ -86,6 +88,9 @@ for r in $(seq 1 "$rounds"); do
     step "$host" server.sh ACTION=settle SYSTEM="$s" RUN="$run"
     step "$client" client.sh ACTION=queries URL="http://$host_ip:$port" RUN="$run"
     step "$host" server.sh ACTION=stop SYSTEM="$s" RUN="$run"
+    if [ "$r" = 1 ] && [[ " ${PROFILE:-} " == *" $s "* ]]; then
+      step "$host" profile.sh SYSTEM="$s" RUN="$run"
+    fi
   done
 done
 echo "== done: s3://tritandb-bench-$(aws sts get-caller-identity --query Account --output text)/results/$CAMPAIGN/"
