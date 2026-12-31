@@ -55,6 +55,7 @@ Algorithms, data structures and techniques.
 - [[aggregate-trees]]: An aggregate tree puts mergeable statistics in every internal node of a time-partitioned tree, not only on the leaves (blocks).
 - [[alp-compression]]: ALP (Afroozeh, Kuffó & Boncz, SIGMOD 2024, Best Artifact) losslessly turns doubles that originated as decimals into integers: d = round(v × 10^e × 10^−f).
 - [[arrow-flight]]: Apache Arrow defines a columnar in-memory layout.
+- [[distribution-plan]]: How the server reaches users without Cargo: prebuilt static binaries via cargo-dist, a container image, a Homebrew tap, .deb/.rpm and an apt repository; Debian and Ubuntu universe after the on-disk format freezes.
 - [[benchmark-environment]]: Where and how TritanDB is benchmarked: AWS m6id.4xlarge (x86) and m6gd.4xlarge (ARM) with local NVMe, a separate load client, spot for iteration and on-demand for published numbers; setup, run protocol and teardown.
 - [[benchmarking-methodology]]: Most published TSDB numbers are vendor marketing: a vendor-maintained fork of TSBS, default configs for competitors, tuned configs for themselves, one hardware class, and…
 - [[block-size-tradeoffs]]: The size of a compressed time-partitioned block (b_size) trades compression ratio against index size and write cost, and range-query precision against scan efficiency.

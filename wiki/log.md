@@ -164,6 +164,9 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
   - Bulk ingest is 7–9% slower than Rust built with the same panic strategy; unwinding alone costs about 7%.
   - Queries cost about 30 µs more, plus Arrow building per row. Copying runs of rows as slices took that from 55 to 34 µs for 3,600 rows.
 
+## [2026-12-30] synthesis | Server distribution
+- Wrote [[distribution-plan]]: GitHub Releases with static musl/macOS binaries, an installer and attestations via cargo-dist; a ghcr.io scratch image; a Homebrew tap with `brew services`; `.deb`/`.rpm` with a systemd unit; an apt/yum repository built in CI; homebrew-core once notable; Debian through the Rust team (only crc32c needs a bump, from 0.6.8 to 0.6.9; seven own crates to package), synced into Ubuntu universe. Ubuntu 27.04's import freeze (2027-02-25) is too soon; target 28.04 LTS, after the on-disk format freezes. [[rebuild-plan]] links it.
+
 ## [2026-12-30] release | tritandb 0.2.1 on PyPI, crates 0.2.1
 - First Python release. The tag `v0.2.1` published the 7 crates (`release.yml`), and `tritandb` to TestPyPI and then PyPI (`python.yml`), each behind an approval. A TestPyPI dry run of 0.2.0 came first.
 - GitHub kept cancelling macOS arm64 jobs for lack of runners; rerunning only the cancelled jobs got each run through. CI now asks for fewer macOS jobs: superseded runs are cancelled, wheels are not built on working-branch pushes, and macOS tests one Python. [[language-bindings-api]] §11.

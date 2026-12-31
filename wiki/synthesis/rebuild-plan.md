@@ -222,6 +222,9 @@ Wire formats must be *complete and thorough* (owner's decision): full Prometheus
     - TSBS load with the background compactor: 7.10M values/s, no 429s, peak RSS 485 MB, 56 MB on disk with no manual step. Backfills recompacted a day as it filled (10 times, 485 MB written). **Fixed (2026-12-30) by two library rules,** so embedded `Auto` mode benefits too. A size ratio (once compacted, a day is rewritten only when the rows added at least match the compacted rows) bounds compaction writes to about 2× the day's final size, with no clock. A quiet period (`Options::compaction_quiet`, default 60 s) defers a day still being written. Explicit requests and `close()` skip the quiet period, and the server's compactor wakes when a day turns quiet. TSBS backfill: one compaction 60 s after the load, 175 MB of segments written in all (112 MB without compaction), 57 MB on disk.
     - **Not run yet:** TSBS IoT, QuestDB, InfluxDB 3 Core and DuckDB, and x86. These need further downloads and a Linux x86 machine.
 
+### Distribution (alongside M5 and M5b)
+Getting the server to users without Cargo: see [[distribution-plan]]. Next release: prebuilt static binaries and a shell installer (cargo-dist), a multi-arch container image and a Homebrew tap; then `.deb`/`.rpm` and an apt/yum repository; Debian and Ubuntu universe once the on-disk format is frozen.
+
 ### M5b: Python and Node bindings, **v0.2.x**
 Until now, other languages reach TritanDB only through the server: Python and Node use the M5 Prometheus and InfluxDB APIs with existing clients, and `/api/v1/sql?format=arrow` with pyarrow, polars or `apache-arrow`. M5b adds **in-process** use, the way DuckDB and SQLite are used. It comes after M5 because M5 is expected to change the `tritan` API (streaming results), and bindings would freeze it too early.
 
