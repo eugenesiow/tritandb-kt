@@ -645,3 +645,69 @@ fn columnar_writes_match_point_writes() {
         .collect();
     assert_eq!(out[0].column("n").unwrap().get(0), None);
 }
+
+/// Enough series for a raw query to run on several threads: every series comes back whole, in
+/// series order, with sealed blocks and unsealed points interleaved correctly.
+#[test]
+fn many_series_query_in_order() {
+    let db = sim_db();
+    db.create_table("m", &[("v", ColumnType::F64)]).unwrap();
+    let hosts: Vec<String> = (0..64).map(|h| format!("h{h:02}")).collect();
+    for part in 0..2 {
+        let mut w = db.writer();
+        for (h, host) in hosts.iter().enumerate() {
+            for i in 0..50 {
+                let t = T0 + (part * 50 + i) * 1_000;
+                w.append(
+                    "m",
+                    &[("host", host)],
+                    t,
+                    &[Value::F64((h * 1000) as f64 + t as f64)],
+                )
+                .unwrap();
+            }
+        }
+        w.commit().unwrap();
+        if part == 0 {
+            db.checkpoint().unwrap(); // the first half sealed, the second in the log
+        }
+    }
+    let batches = db.query(&Query::table("m")).unwrap().collect();
+    assert_eq!(batches.len(), 64);
+    let ids: Vec<_> = batches.iter().map(|b| b.series.unwrap()).collect();
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    assert_eq!(ids, sorted, "batches in series order");
+    for b in &batches {
+        let host = &b.tags.iter().find(|(k, _)| k == "host").unwrap().1;
+        let h: usize = host[1..].parse().unwrap();
+        assert_eq!(b.ts, (0..100).map(|i| T0 + i * 1_000).collect::<Vec<_>>());
+        for (r, &t) in b.ts.iter().enumerate() {
+            assert_eq!(
+                b.columns[0].get(r),
+                Some(Value::F64((h * 1000) as f64 + t as f64))
+            );
+        }
+    }
+}
+
+/// A cancel polled while other threads scan still ends the query with an error.
+#[test]
+fn many_series_query_cancels() {
+    let db = sim_db();
+    db.create_table("m", &[("v", ColumnType::F64)]).unwrap();
+    let mut w = db.writer();
+    for h in 0..64 {
+        w.append("m", &[("host", &format!("h{h}"))], T0, &[Value::F64(1.0)])
+            .unwrap();
+    }
+    w.commit().unwrap();
+    let polls = std::sync::atomic::AtomicUsize::new(0);
+    let r = db.query_with(&Query::table("m"), &|| {
+        polls.fetch_add(1, Ordering::Relaxed) >= 2
+    });
+    assert!(
+        matches!(r, Err(Error::Invalid(ref m)) if m.contains("cancelled")),
+        "{r:?}"
+    );
+}

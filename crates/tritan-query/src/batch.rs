@@ -13,12 +13,17 @@ pub struct Array {
 
 impl Array {
     pub(crate) fn new(ty: ColumnType) -> Array {
+        Array::with_capacity(ty, 0)
+    }
+
+    /// An empty array with room for `n` values.
+    pub(crate) fn with_capacity(ty: ColumnType, n: usize) -> Array {
         Array {
             values: match ty {
-                ColumnType::F64 => Values::F64(Vec::new()),
-                ColumnType::I64 => Values::I64(Vec::new()),
-                ColumnType::Bool => Values::Bool(Vec::new()),
-                ColumnType::Str => Values::Str(Vec::new()),
+                ColumnType::F64 => Values::F64(Vec::with_capacity(n)),
+                ColumnType::I64 => Values::I64(Vec::with_capacity(n)),
+                ColumnType::Bool => Values::Bool(Vec::with_capacity(n)),
+                ColumnType::Str => Values::Str(Vec::with_capacity(n)),
             },
             validity: None,
         }

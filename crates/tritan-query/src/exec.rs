@@ -312,14 +312,10 @@ fn raw<I: Io, C: Clock>(
             }
         })
         .collect();
-    let mut out = Vec::new();
     if q.t0 > q.t1 {
-        return Ok(out);
+        return Ok(Vec::new());
     }
-    for &s in series {
-        if cancel() {
-            return Err(cancelled());
-        }
+    let one = |s: SeriesId| -> Result<Option<RecordBatch>> {
         let (mut ts, mut arrays) = raw_series(db, s, &needed, q.t0, q.t1)?;
         if !preds.is_empty() {
             let keep: Vec<bool> = (0..ts.len())
@@ -337,7 +333,7 @@ fn raw<I: Io, C: Clock>(
             }
         }
         if ts.is_empty() {
-            continue;
+            return Ok(None);
         }
         let mut names: Vec<String> = projected
             .iter()
@@ -354,15 +350,85 @@ fn raw<I: Io, C: Clock>(
             columns.push(moving(src, &ts, *len, *is_ema));
             names.push(name.clone());
         }
-        out.push(RecordBatch {
+        Ok(Some(RecordBatch {
             series: Some(s),
             tags: db.series_def(s).map(|d| d.tags.clone()).unwrap_or_default(),
             ts,
             names,
             columns,
-        });
+        }))
+    };
+    let out = per_series(series, cancel, one)?;
+    Ok(out.into_iter().flatten().collect())
+}
+
+/// Runs `f` on every series, in parallel when there are enough of them, and returns the results
+/// in series order. The calling thread works too and is the only one that polls `cancel` (it
+/// need not be `Sync`); the first error, or a cancel, stops the others.
+fn per_series<T: Send>(
+    series: &[SeriesId],
+    cancel: &dyn Fn() -> bool,
+    f: impl Fn(SeriesId) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    let threads = threads().min(series.len() / SERIES_PER_THREAD).max(1);
+    if threads == 1 {
+        let mut out = Vec::with_capacity(series.len());
+        for &s in series {
+            if cancel() {
+                return Err(cancelled());
+            }
+            out.push(f(s)?);
+        }
+        return Ok(out);
     }
-    Ok(out)
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let work = |poll: &dyn Fn() -> bool| {
+        let mut got = Vec::new();
+        while !stop.load(Relaxed) {
+            if poll() {
+                stop.store(true, Relaxed);
+                return (got, true);
+            }
+            let i = next.fetch_add(1, Relaxed);
+            let Some(&s) = series.get(i) else { break };
+            let r = f(s);
+            if r.is_err() {
+                stop.store(true, Relaxed);
+            }
+            got.push((i, r));
+        }
+        (got, false)
+    };
+    let (mut got, cancelled_) = std::thread::scope(|sc| {
+        let handles: Vec<_> = (1..threads)
+            .map(|_| sc.spawn(|| work(&|| false).0))
+            .collect();
+        let (mut got, c) = work(cancel);
+        for h in handles {
+            match h.join() {
+                Ok(g) => got.extend(g),
+                Err(p) => std::panic::resume_unwind(p),
+            }
+        }
+        (got, c)
+    });
+    if cancelled_ {
+        return Err(cancelled());
+    }
+    got.sort_unstable_by_key(|(i, _)| *i);
+    got.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Series a query thread should have to itself, at least: below this, spawning costs more than
+/// it saves.
+const SERIES_PER_THREAD: usize = 4;
+
+/// Threads for one query: the machine's parallelism, read once.
+fn threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
 }
 
 /// The points of one series: blocks that stand alone are copied column by column; the rest
@@ -388,8 +454,13 @@ fn raw_series<I: Io, C: Clock>(
     }
     direct.sort_by_key(|e| e.meta.t_min);
     let rows = db.merge_rows(s, &merged, src.head, t0, t1)?;
-    let mut ts = Vec::new();
-    let mut arrays: Vec<Array> = fields.iter().map(|&(_, ty)| Array::new(ty)).collect();
+    // Sized from the index, so the columns are not regrown block by block.
+    let cap = direct.iter().map(|e| e.meta.n_rows as usize).sum::<usize>() + rows.len();
+    let mut ts = Vec::with_capacity(cap);
+    let mut arrays: Vec<Array> = fields
+        .iter()
+        .map(|&(_, ty)| Array::with_capacity(ty, cap))
+        .collect();
     let ids = field_ids(fields);
     let mut r = 0;
     for e in direct {

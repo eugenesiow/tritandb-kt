@@ -44,7 +44,7 @@ pub enum Val {
 pub type Samples = Vec<(i64, f64)>;
 
 /// A function of a window's samples, its start (exclusive) and end (inclusive).
-type WindowFn<'a> = dyn Fn(&[(i64, f64)], i64, i64) -> Option<f64> + 'a;
+type WindowFn<'a> = dyn Fn(&[(i64, f64)], i64, i64) -> Option<f64> + Sync + 'a;
 
 /// Prometheus' staleness marker.
 pub const STALE_NAN: u64 = 0x7ff0_0000_0000_0002;
@@ -82,10 +82,6 @@ impl Ctx<'_> {
     fn ms_to_units(&self, ms: i64) -> i64 {
         let u = i128::from(ms) * i128::from(self.per_second) / 1000;
         i64::try_from(u).unwrap_or(if u < 0 { i64::MIN } else { i64::MAX })
-    }
-
-    fn units_to_ms(&self, u: i64) -> i64 {
-        (i128::from(u) * 1000).div_euclid(i128::from(self.per_second)) as i64
     }
 
     /// Evaluates an expression.
@@ -203,26 +199,40 @@ impl Ctx<'_> {
                 .db
                 .query_with(&q, self.cancel)
                 .map_err(|e| e.to_string())?;
-            for b in rows.collect() {
-                if !b.series.is_some_and(|id| ids.contains(&id)) {
-                    continue;
+            let batches: Vec<_> = rows
+                .collect()
+                .into_iter()
+                .filter(|b| b.series.is_some_and(|id| ids.contains(&id)))
+                .collect();
+            for b in &batches {
+                for col in &b.columns {
+                    loaded += col
+                        .validity
+                        .as_ref()
+                        .map_or(b.ts.len(), |v| v.iter().filter(|&&x| x).count());
                 }
-                let ts: Vec<i64> = b.ts.iter().map(|&t| self.units_to_ms(t)).collect();
+            }
+            if loaded > MAX_SAMPLES {
+                return Err(format!("the query would load over {MAX_SAMPLES} samples"));
+            }
+            let per_second = self.per_second;
+            let metrics = &metrics;
+            let converted = par_map(batches, |b| {
+                let ts: Vec<i64> = b.ts.iter().map(|&t| units_to_ms(t, per_second)).collect();
+                let mut got = Vec::new();
                 for ((metric, _), col) in metrics.iter().zip(&b.columns) {
                     let samples = samples_of(&ts, col);
                     if samples.is_empty() {
                         continue;
                     }
-                    loaded += samples.len();
-                    if loaded > MAX_SAMPLES {
-                        return Err(format!("the query would load over {MAX_SAMPLES} samples"));
-                    }
                     let mut labels: Labels = b.tags.clone();
                     labels.push(("__name__".into(), metric.clone()));
                     labels.sort();
-                    out.push((labels, samples));
+                    got.push((labels, samples));
                 }
-            }
+                got
+            });
+            out.extend(converted.into_iter().flatten());
         }
         Ok(out)
     }
@@ -262,13 +272,14 @@ impl Ctx<'_> {
         };
         let from = self.start - sel.offset_ms - range + 1;
         let to = self.t(self.steps - 1) - sel.offset_ms;
-        let mut out = Vec::new();
-        for (labels, samples) in self.select(sel, from, to)? {
-            let samples: Vec<(i64, f64)> = samples.into_iter().filter(|s| !is_stale(s.1)).collect();
-            let mut values = Vec::with_capacity(self.steps);
+        let (start, step, steps, offset) = (self.start, self.step, self.steps, sel.offset_ms);
+        let range = *range;
+        let series = par_map(self.select(sel, from, to)?, |(labels, mut samples)| {
+            samples.retain(|s| !is_stale(s.1));
+            let mut values = Vec::with_capacity(steps);
             let (mut lo, mut hi) = (0, 0);
-            for i in 0..self.steps {
-                let t = self.t(i) - sel.offset_ms;
+            for i in 0..steps {
+                let t = start + step * i as i64 - offset;
                 while hi < samples.len() && samples[hi].0 <= t {
                     hi += 1;
                 }
@@ -281,15 +292,13 @@ impl Ctx<'_> {
                     None
                 });
             }
-            if values.iter().any(Option::is_some) {
-                out.push(Series {
-                    labels,
-                    values,
-                    drop_name: !keep_name,
-                });
-            }
-        }
-        Ok(Val::Vector(out))
+            values.iter().any(Option::is_some).then_some(Series {
+                labels,
+                values,
+                drop_name: !keep_name,
+            })
+        });
+        Ok(Val::Vector(series.into_iter().flatten().collect()))
     }
 
     fn scalar_arg(&self, args: &[Expr], i: usize, f: &str) -> Result<Vec<f64>, String> {
@@ -693,12 +702,13 @@ fn resolve(
 
 /// A column's non-null values as samples (integers and booleans as floats).
 fn samples_of(ts: &[i64], col: &Array) -> Samples {
-    let valid = |i: usize| col.validity.as_ref().is_none_or(|v| v[i]);
     let pick = |f: &dyn Fn(usize) -> f64| -> Samples {
-        (0..ts.len())
-            .filter(|&i| valid(i))
-            .map(|i| (ts[i], f(i)))
-            .collect()
+        let mut out = Vec::with_capacity(ts.len());
+        match &col.validity {
+            None => out.extend((0..ts.len()).map(|i| (ts[i], f(i)))),
+            Some(v) => out.extend((0..ts.len()).filter(|&i| v[i]).map(|i| (ts[i], f(i)))),
+        }
+        out
     };
     match &col.values {
         Values::F64(v) => pick(&|i| v[i]),
@@ -706,6 +716,54 @@ fn samples_of(ts: &[i64], col: &Array) -> Samples {
         Values::Bool(v) => pick(&|i| f64::from(u8::from(v[i]))),
         Values::Str(_) => Vec::new(),
     }
+}
+
+/// Database units to milliseconds (floor), without 128-bit division for the usual precisions.
+fn units_to_ms(u: i64, per_second: i64) -> i64 {
+    if per_second % 1000 == 0 {
+        u.div_euclid(per_second / 1000)
+    } else if 1000 % per_second == 0
+        && let Some(ms) = u.checked_mul(1000 / per_second)
+    {
+        ms
+    } else {
+        (i128::from(u) * 1000).div_euclid(i128::from(per_second)) as i64
+    }
+}
+
+/// Maps `f` over `items` on up to the machine's parallelism, keeping their order. Small inputs
+/// stay on the calling thread.
+fn par_map<T: Send, U: Send>(items: Vec<T>, f: impl Fn(T) -> U + Sync) -> Vec<U> {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let n = *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
+    let threads = n.min(items.len() / 4).max(1);
+    if threads == 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let chunk = items.len().div_ceil(threads);
+    let mut chunks = Vec::with_capacity(threads);
+    let mut it = items.into_iter();
+    loop {
+        let c: Vec<T> = it.by_ref().take(chunk).collect();
+        if c.is_empty() {
+            break;
+        }
+        chunks.push(c);
+    }
+    let f = &f;
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|c| sc.spawn(move || c.into_iter().map(f).collect::<Vec<U>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| match h.join() {
+                Ok(v) => v,
+                Err(p) => std::panic::resume_unwind(p),
+            })
+            .collect()
+    })
 }
 
 fn numeric(t: ColumnType) -> bool {
