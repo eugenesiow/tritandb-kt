@@ -4,6 +4,7 @@
 #
 #   tsbs-devops.sh [host-type] [client-type] [spot|on-demand] [az]
 #   SYSTEMS="tritan-musl tritan-glibc victoria-metrics" KEEP=1 tsbs-devops.sh ...
+#   CLIENT_MARKET=on-demand tsbs-devops.sh ...
 #   SRC_REF=perf/mimalloc SYSTEMS="tritan-musl-sys tritan-musl-mi" ROUNDS=2 tsbs-devops.sh ...
 #
 # SRC_REF builds tritan-server variants from a git ref of this repo (remote/build-variants.sh):
@@ -39,11 +40,12 @@ fi
 cleanup() { [ "${KEEP:-}" = 1 ] && echo "KEEP=1: machines left running" || "$here/teardown.sh"; }
 trap cleanup EXIT
 
-launch() {  # launch <name> <type>: with the placement group, or without it if that has no capacity
-  "$here/launch.sh" "$1" "$2" "$hours" "$market" "$az" "$pg" 2>/dev/null ||
-    "$here/launch.sh" "$1" "$2" "$hours" "$market" "$az"
+launch() {  # launch <name> <type> <market>: with the placement group, or without it if that has no capacity
+  "$here/launch.sh" "$1" "$2" "$hours" "$3" "$az" "$pg" 2>/dev/null ||
+    "$here/launch.sh" "$1" "$2" "$hours" "$3" "$az"
 }
-host=$(launch host "$host_type"); client=$(launch client "$client_type")
+# CLIENT_MARKET=on-demand keeps the load client from being reclaimed mid-campaign; it is not measured.
+host=$(launch host "$host_type" "$market"); client=$(launch client "$client_type" "${CLIENT_MARKET:-$market}")
 echo "host $host, client $client"
 aws ec2 wait instance-running --instance-ids "$host" "$client"
 for id in "$host" "$client"; do
