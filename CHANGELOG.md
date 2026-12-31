@@ -3,7 +3,7 @@
 All crates in the workspace share one version. Versions before 1.0 may break the API in any minor
 release; breaking changes are listed under each release.
 
-## Unreleased
+## 0.2.4 (2026-12-31)
 
 ### Faster server binaries
 
@@ -11,6 +11,11 @@ release; breaking changes are listed under each release.
   devops 1.6× faster (2.8M to 4.4M values/s on an m6id.4xlarge) and ran the heavy queries in
   half the time; glibc builds also load about 30% faster. Peak memory rises from about 230 MB to
   450 MB on that workload. Building with `--no-default-features` keeps the system allocator.
+
+### Fixed
+
+- The Homebrew formula's `brew test` failed: it expected `\n` line endings from the server's CSV
+  output, which uses `\r\n`.
 
 ## 0.2.3 (2026-12-31)
 

@@ -9,8 +9,8 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-tritan-format = { version = "0.2.3", path = "../tritan-format" }
-tritan-storage = { version = "0.2.3", path = "../tritan-storage" }
+tritan-format = { version = "0.2.4", path = "../tritan-format" }
+tritan-storage = { version = "0.2.4", path = "../tritan-storage" }
 
 [dev-dependencies]
 tritan-sim = { path = "../tritan-sim" }
