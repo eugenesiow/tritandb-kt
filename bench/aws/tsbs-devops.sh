@@ -21,7 +21,8 @@ CAMPAIGN=${CAMPAIGN:-$(date -u +%Y-%m-%d)-$host_type-$AWS_REGION-$market}
 hours=${HOURS:-4}; rounds=${ROUNDS:-1}
 if [ -n "${SRC_REF:-}" ]; then
   src_key=src/$CAMPAIGN-$(git -C "$here" rev-parse --short "$SRC_REF").tar.gz
-  git -C "$here" archive --format=tar.gz "$SRC_REF" |
+  # From the top level: in a subfolder, git archive packs only that subfolder.
+  git -C "$(git -C "$here" rev-parse --show-toplevel)" archive --format=tar.gz "$SRC_REF" |
     aws s3 cp --quiet - "s3://tritandb-bench-$(aws sts get-caller-identity --query Account --output text)/$src_key"
   echo "source: $SRC_REF ($(git -C "$here" rev-parse --short "$SRC_REF")) at $src_key"
 fi

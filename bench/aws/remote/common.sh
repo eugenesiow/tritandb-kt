@@ -1,5 +1,6 @@
 # Shared by the remote scripts. Sourced, not run.
-set -euo pipefail
+set -Eeuo pipefail   # -E: the ERR trap also fires in functions
+trap 'echo "failed (exit $?) at line $LINENO: $BASH_COMMAND" >&2' ERR
 export DEBIAN_FRONTEND=noninteractive
 B=/opt/bench          # binaries and tools
 D=/data               # the instance-store NVMe

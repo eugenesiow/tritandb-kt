@@ -10,11 +10,12 @@ command -v aws >/dev/null || snap install aws-cli --classic >/dev/null
 rm -rf "$D/branch" && mkdir -p "$D/branch"
 aws s3 cp --quiet "s3://tritandb-bench-$(account)/$SRC_KEY" /tmp/src.tar.gz
 tar xzf /tmp/src.tar.gz -C "$D/branch"
+[ -f "$D/branch/Cargo.toml" ] || { echo "no Cargo.toml in $SRC_KEY" >&2; exit 1; }
 cd "$D/branch"
 arch=$(uname -m)
 for libc in musl gnu; do
   t=$arch-unknown-linux-$libc
-  rustup target add "$t" >/dev/null 2>&1
+  rustup target add "$t" 2>&1 | grep -v "^info:" || true
   for v in sys mi; do
     flags=(); [ $v = sys ] && flags=(--no-default-features)
     start=$(date +%s)
