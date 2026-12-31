@@ -3,6 +3,16 @@
 All crates in the workspace share one version. Versions before 1.0 may break the API in any minor
 release; breaking changes are listed under each release.
 
+## Unreleased
+
+### Faster queries
+
+- Queries read their series on all cores, and PromQL builds samples, evaluates range functions
+  and writes JSON results in parallel, with far fewer copies. On TSBS devops (m6id.4xlarge),
+  the heavy group-by queries run 4–7× faster than in 0.2.4: double-groupby-all takes 12 ms
+  instead of 82 ms (VictoriaMetrics: 15 ms). Small queries are unchanged or faster.
+- The block cache is sharded, so parallel scans do not wait on one lock.
+
 ## 0.2.4 (2026-12-31)
 
 ### Faster server binaries
