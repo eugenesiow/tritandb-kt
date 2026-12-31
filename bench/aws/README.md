@@ -95,3 +95,18 @@ aws s3 rb "s3://tritandb-bench-${A}" --force               # deletes the results
   so a forgotten machine terminates itself after a fixed number of hours.
 - A campaign ends with the teardown in the benchmark environment's §6, and a check that
   nothing tagged `project=tritandb-bench` is still running.
+
+## Scripts
+
+All three use the `tritandb-bench` profile and `us-east-1` by default, and run under bash.
+
+| Script | Does |
+|---|---|
+| `launch.sh <name> <type> <hours> [spot\|on-demand] [az] [placement-group]` | Launches one tagged Ubuntu 24.04 machine with the instance role, and prints its id. It terminates itself after `<hours>`. `DRY_RUN=1` checks permissions and parameters without launching. |
+| `run.sh <instance-id> <script> [timeout]` | Runs a shell script on the machine through SSM, prints the output and returns its exit code. The full output is also saved under `ssm/` in the results bucket. |
+| `teardown.sh` | Terminates every tagged machine, cancels spot requests, deletes tagged volumes and placement groups, and fails if anything is left. Results in S3 are kept. |
+
+Smoke test (2026-12-31): a c6gd.2xlarge spot machine in us-east-1d registered with SSM within
+seconds. It had its shutdown scheduled one hour out, saw its 441 GB local NVMe, and wrote to the
+results bucket through its role. Teardown left nothing running. If a zone has no spot capacity
+(`InsufficientInstanceCapacity`), pick another zone.
