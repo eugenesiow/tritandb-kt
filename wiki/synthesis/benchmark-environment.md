@@ -3,7 +3,7 @@ title: Benchmark environment and campaign runbook (AWS)
 type: synthesis
 tags: [benchmarking, aws, hardware, reproducibility, runbook, plan]
 sources: [benchmarking-methodology, rebuild-plan, clickbench, https://runs-on.com/benchmarks/aws-ec2-instances/, https://go.runs-on.com/instances/ec2/m8id, https://ec2pricing.net/, https://aws.amazon.com/about-aws/whats-new/2022/12/amazon-ec2-c6id-m6id-r6id-instances-available-additional-regions, https://bex.co/blog/2026/09/17/hetzner-server-auction-dedicated-vs-cloud-fleet-nodes]
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 
 # Benchmark environment and campaign runbook
@@ -15,6 +15,12 @@ updated: 2026-12-30
 - **Cost:** a campaign of a few hours costs single-digit dollars.
 - **Why AWS:** anyone can rent the same instance type and reproduce the numbers, which answers the "vendor benchmark" objection ([[benchmarking-methodology]], [[clickbench]]).
 - **When to revisit:** a monthly bare-metal box only pays off above about 220 hours a month, that is, if benchmarks become a nightly job.
+
+## 0. Account setup (2026-12-31)
+- **Region: `us-east-1`** (owner's decision). It had spot capacity and quotas on hand (32 spot vCPUs; on-demand raised from 16 to 32, requested 2026-12-31), five zones offering all four instance types, and it is where most published database benchmarks run. ap-southeast-1 had 5-vCPU quotas.
+- **Load client: c6gd.2xlarge (ARM) for both x86 and ARM runs.** It cost $0.06–0.15/h spot in us-east-1 against $0.40/h for c6id.2xlarge, and the client's architecture does not affect the server's numbers. Disclosed with each result.
+- **Access:** a `tritandb-bench` CLI profile assumes a role limited to tagged resources in `us-east-1`; machines are reached through SSM, with no SSH keys or inbound ports. Setup and policies: `bench/aws/README.md`.
+- **Spend:** a `tritandb-bench` budget of $25 a month, and every machine terminates itself on a shutdown timer.
 
 ## 1. Machines
 | Role | Instance | vCPU / cores | RAM | Local storage | Spot (approx.) | On-demand (approx.) |

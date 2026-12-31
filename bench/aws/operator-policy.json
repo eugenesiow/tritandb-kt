@@ -1,0 +1,153 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadOnlyEverywhereInRegion",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:Describe*",
+        "ssm:DescribeInstanceInformation",
+        "ssm:GetCommandInvocation",
+        "ssm:ListCommandInvocations",
+        "ssm:ListCommands",
+        "servicequotas:Get*",
+        "servicequotas:List*"
+      ],
+      "Resource": "*",
+      "Condition": { "StringEquals": { "aws:RequestedRegion": "us-east-1" } }
+    },
+    {
+      "Sid": "CostReadOnly",
+      "Effect": "Allow",
+      "Action": ["budgets:ViewBudget", "ce:GetCostAndUsage"],
+      "Resource": "*"
+    },
+    {
+      "Sid": "LaunchOnlyTaggedBenchmarkMachines",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": [
+        "arn:aws:ec2:us-east-1:ACCOUNT_ID:instance/*",
+        "arn:aws:ec2:us-east-1:ACCOUNT_ID:volume/*",
+        "arn:aws:ec2:us-east-1:ACCOUNT_ID:network-interface/*",
+        "arn:aws:ec2:us-east-1:ACCOUNT_ID:spot-instances-request/*"
+      ],
+      "Condition": {
+        "StringEquals": { "aws:RequestTag/project": "tritandb-bench" }
+      }
+    },
+    {
+      "Sid": "OnlyTheBenchmarkInstanceTypes",
+      "Effect": "Deny",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:us-east-1:ACCOUNT_ID:instance/*",
+      "Condition": {
+        "StringNotEquals": {
+          "ec2:InstanceType": ["m6id.4xlarge", "m6gd.4xlarge", "c6gd.2xlarge", "c6id.2xlarge"]
+        }
+      }
+    },
+    {
+      "Sid": "LaunchUsesSharedResources",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": [
+        "arn:aws:ec2:us-east-1::image/*",
+        "arn:aws:ec2:us-east-1:ACCOUNT_ID:subnet/*",
+        "arn:aws:ec2:us-east-1:ACCOUNT_ID:security-group/*",
+        "arn:aws:ec2:us-east-1:ACCOUNT_ID:placement-group/*"
+      ]
+    },
+    {
+      "Sid": "CreateOnlyTaggedSupportingResources",
+      "Effect": "Allow",
+      "Action": ["ec2:CreateSecurityGroup", "ec2:CreatePlacementGroup", "ec2:CreateVolume"],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/project": "tritandb-bench",
+          "aws:RequestedRegion": "us-east-1"
+        }
+      }
+    },
+    {
+      "Sid": "CreateSecurityGroupNeedsTheVpc",
+      "Effect": "Allow",
+      "Action": "ec2:CreateSecurityGroup",
+      "Resource": "arn:aws:ec2:us-east-1:ACCOUNT_ID:vpc/*"
+    },
+    {
+      "Sid": "TagOnlyWhileCreating",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "ec2:CreateAction": [
+            "RunInstances",
+            "CreateSecurityGroup",
+            "CreatePlacementGroup",
+            "CreateVolume"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "ManageOnlyTaggedResources",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:TerminateInstances",
+        "ec2:StopInstances",
+        "ec2:RebootInstances",
+        "ec2:AttachVolume",
+        "ec2:DetachVolume",
+        "ec2:DeleteVolume",
+        "ec2:DeleteSecurityGroup",
+        "ec2:AuthorizeSecurityGroupEgress",
+        "ec2:RevokeSecurityGroupEgress",
+        "ec2:AuthorizeSecurityGroupIngress",
+        "ec2:RevokeSecurityGroupIngress",
+        "ec2:DeletePlacementGroup",
+        "ec2:CancelSpotInstanceRequests"
+      ],
+      "Resource": "*",
+      "Condition": { "StringEquals": { "ec2:ResourceTag/project": "tritandb-bench" } }
+    },
+    {
+      "Sid": "SpotNeedsItsServiceRoleOnce",
+      "Effect": "Allow",
+      "Action": "iam:CreateServiceLinkedRole",
+      "Resource": "*",
+      "Condition": { "StringEquals": { "iam:AWSServiceName": "spot.amazonaws.com" } }
+    },
+    {
+      "Sid": "GiveMachinesOnlyTheBenchmarkRole",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::ACCOUNT_ID:role/tritandb-bench-instance",
+      "Condition": { "StringEquals": { "iam:PassedToService": "ec2.amazonaws.com" } }
+    },
+    {
+      "Sid": "RunCommandsOnlyOnTaggedMachines",
+      "Effect": "Allow",
+      "Action": "ssm:SendCommand",
+      "Resource": "arn:aws:ec2:us-east-1:ACCOUNT_ID:instance/*",
+      "Condition": { "StringEquals": { "ssm:resourceTag/project": "tritandb-bench" } }
+    },
+    {
+      "Sid": "RunCommandsWithTheShellDocument",
+      "Effect": "Allow",
+      "Action": "ssm:SendCommand",
+      "Resource": "arn:aws:ssm:us-east-1::document/AWS-RunShellScript"
+    },
+    {
+      "Sid": "ResultsBucketOnly",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket", "s3:GetObject", "s3:PutObject"],
+      "Resource": [
+        "arn:aws:s3:::tritandb-bench-ACCOUNT_ID",
+        "arn:aws:s3:::tritandb-bench-ACCOUNT_ID/*"
+      ]
+    }
+  ]
+}
