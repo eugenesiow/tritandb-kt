@@ -231,7 +231,10 @@ fn remote_read(req: &Request, st: &State, cancel: &dyn Fn() -> bool) -> Response
             Ok(series) => results.push(
                 series
                     .into_iter()
-                    .map(|(labels, samples)| remote::Series { labels, samples })
+                    .map(|(labels, samples)| remote::Series {
+                        labels,
+                        samples: samples.pairs(),
+                    })
                     .collect::<Vec<_>>(),
             ),
             Err(e) => return Response::text(422, e + "\n"),

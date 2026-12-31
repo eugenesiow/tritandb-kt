@@ -12,6 +12,7 @@
 
 use super::parse::{AggOp, BinOp, Expr, Grouping, MatchOp, Matcher, Matching, Selector};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use tritan::{Array, ColumnType, Db, Query, TagFilter, Values};
 
 /// Labels, sorted by name.
@@ -41,10 +42,40 @@ pub enum Val {
 }
 
 /// A series' samples: (timestamp ms, value), time-ordered.
-pub type Samples = Vec<(i64, f64)>;
+/// A series' samples in time order, as columns: times in milliseconds and values. The metrics
+/// read from one row group share the time column when none of them has a null.
+#[derive(Debug, Clone)]
+pub struct Samples {
+    /// Times, milliseconds since the epoch.
+    pub ts: Arc<Vec<i64>>,
+    /// Values, one per time.
+    pub vs: Vec<f64>,
+}
+
+impl Samples {
+    /// Number of samples.
+    pub fn len(&self) -> usize {
+        self.vs.len()
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.vs.is_empty()
+    }
+
+    /// The samples as (time, value) pairs.
+    pub fn pairs(&self) -> Vec<(i64, f64)> {
+        self.ts
+            .iter()
+            .copied()
+            .zip(self.vs.iter().copied())
+            .collect()
+    }
+}
 
 /// A function of a window's samples, its start (exclusive) and end (inclusive).
-type WindowFn<'a> = dyn Fn(&[(i64, f64)], i64, i64) -> Option<f64> + Sync + 'a;
+/// A range function of a window's times and values, and the window's start and end.
+type WindowFn<'a> = dyn Fn(&[i64], &[f64], i64, i64) -> Option<f64> + Sync + 'a;
 
 /// Prometheus' staleness marker.
 pub const STALE_NAN: u64 = 0x7ff0_0000_0000_0002;
@@ -221,14 +252,16 @@ impl Ctx<'_> {
                 batches,
                 |b| b.ts.len() * b.columns.len(),
                 |b| {
-                    let ts: Vec<i64> = b.ts.iter().map(|&t| units_to_ms(t, per_second)).collect();
+                    let ts: Arc<Vec<i64>> =
+                        Arc::new(b.ts.iter().map(|&t| units_to_ms(t, per_second)).collect());
+                    let tags = b.tags;
                     let mut got = Vec::new();
-                    for ((metric, _), col) in metrics.iter().zip(&b.columns) {
+                    for ((metric, _), col) in metrics.iter().zip(b.columns) {
                         let samples = samples_of(&ts, col);
                         if samples.is_empty() {
                             continue;
                         }
-                        let mut labels: Labels = b.tags.clone();
+                        let mut labels: Labels = tags.clone();
                         labels.push(("__name__".into(), metric.clone()));
                         labels.sort();
                         got.push((labels, samples));
@@ -250,13 +283,15 @@ impl Ctx<'_> {
             let mut hi = 0; // samples[..hi] have ts <= t
             for i in 0..self.steps {
                 let t = self.t(i) - sel.offset_ms;
-                while hi < samples.len() && samples[hi].0 <= t {
+                while hi < samples.len() && samples.ts[hi] <= t {
                     hi += 1;
                 }
-                values.push(match hi.checked_sub(1).map(|k| samples[k]) {
-                    Some((ts, v)) if ts > t - self.lookback && !is_stale(v) => Some(v),
-                    _ => None,
-                });
+                values.push(
+                    match hi.checked_sub(1).map(|k| (samples.ts[k], samples.vs[k])) {
+                        Some((ts, v)) if ts > t - self.lookback && !is_stale(v) => Some(v),
+                        _ => None,
+                    },
+                );
             }
             if values.iter().any(Option::is_some) {
                 out.push(Series {
@@ -283,19 +318,32 @@ impl Ctx<'_> {
             selected,
             |(_, s)| s.len(),
             |(labels, mut samples)| {
-                samples.retain(|s| !is_stale(s.1));
+                if samples.vs.iter().any(|&v| is_stale(v)) {
+                    let (ts, vs) = samples
+                        .ts
+                        .iter()
+                        .zip(&samples.vs)
+                        .filter(|&(_, &v)| !is_stale(v))
+                        .map(|(&t, &v)| (t, v))
+                        .unzip();
+                    samples = Samples {
+                        ts: Arc::new(ts),
+                        vs,
+                    };
+                }
+                let (ts, vs) = (&samples.ts[..], &samples.vs[..]);
                 let mut values = Vec::with_capacity(steps);
                 let (mut lo, mut hi) = (0, 0);
                 for i in 0..steps {
                     let t = start + step * i as i64 - offset;
-                    while hi < samples.len() && samples[hi].0 <= t {
+                    while hi < ts.len() && ts[hi] <= t {
                         hi += 1;
                     }
-                    while lo < hi && samples[lo].0 <= t - range {
+                    while lo < hi && ts[lo] <= t - range {
                         lo += 1;
                     }
                     values.push(if lo < hi {
-                        f(&samples[lo..hi], t - range, t)
+                        f(&ts[lo..hi], &vs[lo..hi], t - range, t)
                     } else {
                         None
                     });
@@ -337,37 +385,37 @@ impl Ctx<'_> {
             self.over_range(&args[0], f, keep)
         };
         match name {
-            "rate" => range_fn(&|s, a, b| extrapolated(s, a, b, true, true), false),
-            "increase" => range_fn(&|s, a, b| extrapolated(s, a, b, true, false), false),
-            "delta" => range_fn(&|s, a, b| extrapolated(s, a, b, false, false), false),
-            "irate" => range_fn(&|s, _, _| instant_delta(s, true), false),
-            "idelta" => range_fn(&|s, _, _| instant_delta(s, false), false),
+            "rate" => range_fn(&|t, v, a, b| extrapolated(t, v, a, b, true, true), false),
+            "increase" => range_fn(&|t, v, a, b| extrapolated(t, v, a, b, true, false), false),
+            "delta" => range_fn(&|t, v, a, b| extrapolated(t, v, a, b, false, false), false),
+            "irate" => range_fn(&|t, v, _, _| instant_delta(t, v, true), false),
+            "idelta" => range_fn(&|t, v, _, _| instant_delta(t, v, false), false),
             "changes" => range_fn(
-                &|s, _, _| {
+                &|_, v, _, _| {
                     Some(
-                        s.windows(2)
-                            .filter(|w| w[0].1 != w[1].1 && !(w[0].1.is_nan() && w[1].1.is_nan()))
+                        v.windows(2)
+                            .filter(|w| w[0] != w[1] && !(w[0].is_nan() && w[1].is_nan()))
                             .count() as f64,
                     )
                 },
                 false,
             ),
             "resets" => range_fn(
-                &|s, _, _| Some(s.windows(2).filter(|w| w[1].1 < w[0].1).count() as f64),
+                &|_, v, _, _| Some(v.windows(2).filter(|w| w[1] < w[0]).count() as f64),
                 false,
             ),
-            "avg_over_time" => range_fn(&|s, _, _| Some(mean(s.iter().map(|x| x.1))), false),
-            "sum_over_time" => range_fn(&|s, _, _| Some(s.iter().map(|x| x.1).sum()), false),
-            "min_over_time" => range_fn(&|s, _, _| s.iter().map(|x| x.1).reduce(pmin), false),
-            "max_over_time" => range_fn(&|s, _, _| s.iter().map(|x| x.1).reduce(pmax), false),
-            "count_over_time" => range_fn(&|s, _, _| Some(s.len() as f64), false),
-            "last_over_time" => range_fn(&|s, _, _| s.last().map(|x| x.1), true),
-            "present_over_time" => range_fn(&|_, _, _| Some(1.0), false),
+            "avg_over_time" => range_fn(&|_, v, _, _| Some(mean(v.iter().copied())), false),
+            "sum_over_time" => range_fn(&|_, v, _, _| Some(v.iter().sum()), false),
+            "min_over_time" => range_fn(&|_, v, _, _| v.iter().copied().reduce(pmin), false),
+            "max_over_time" => range_fn(&|_, v, _, _| v.iter().copied().reduce(pmax), false),
+            "count_over_time" => range_fn(&|_, v, _, _| Some(v.len() as f64), false),
+            "last_over_time" => range_fn(&|_, v, _, _| v.last().copied(), true),
+            "present_over_time" => range_fn(&|_, _, _, _| Some(1.0), false),
             "stddev_over_time" => range_fn(
-                &|s, _, _| Some(variance(s.iter().map(|x| x.1)).sqrt()),
+                &|_, v, _, _| Some(variance(v.iter().copied()).sqrt()),
                 false,
             ),
-            "stdvar_over_time" => range_fn(&|s, _, _| Some(variance(s.iter().map(|x| x.1))), false),
+            "stdvar_over_time" => range_fn(&|_, v, _, _| Some(variance(v.iter().copied())), false),
             "quantile_over_time" => {
                 n_args(2)?;
                 let q = self.scalar_arg(args, 0, name)?;
@@ -381,7 +429,7 @@ impl Ctx<'_> {
                 }
                 self.over_range(
                     &args[1],
-                    &|s, _, _| Some(quantile(phi, s.iter().map(|x| x.1).collect())),
+                    &|_, v, _, _| Some(quantile(phi, v.to_vec())),
                     false,
                 )
             }
@@ -709,21 +757,37 @@ fn resolve(
         .collect())
 }
 
-/// A column's non-null values as samples (integers and booleans as floats).
-fn samples_of(ts: &[i64], col: &Array) -> Samples {
-    let pick = |f: &dyn Fn(usize) -> f64| -> Samples {
-        let mut out = Vec::with_capacity(ts.len());
-        match &col.validity {
-            None => out.extend((0..ts.len()).map(|i| (ts[i], f(i)))),
-            Some(v) => out.extend((0..ts.len()).filter(|&i| v[i]).map(|i| (ts[i], f(i)))),
-        }
-        out
-    };
-    match &col.values {
-        Values::F64(v) => pick(&|i| v[i]),
-        Values::I64(v) => pick(&|i| v[i] as f64),
-        Values::Bool(v) => pick(&|i| f64::from(u8::from(v[i]))),
+/// A column's non-null values as samples (integers and booleans as floats). Float values move
+/// over without a copy, and the times are shared when the column has no nulls.
+fn samples_of(ts: &Arc<Vec<i64>>, col: Array) -> Samples {
+    let vs: Vec<f64> = match col.values {
+        Values::F64(v) => v,
+        Values::I64(v) => v.into_iter().map(|x| x as f64).collect(),
+        Values::Bool(v) => v.into_iter().map(|b| f64::from(u8::from(b))).collect(),
         Values::Str(_) => Vec::new(),
+    };
+    match col.validity {
+        _ if vs.is_empty() => Samples {
+            ts: Arc::new(Vec::new()),
+            vs,
+        },
+        None => Samples {
+            ts: Arc::clone(ts),
+            vs,
+        },
+        Some(valid) => {
+            let (t, v) = ts
+                .iter()
+                .zip(vs)
+                .zip(valid)
+                .filter(|&(_, k)| k)
+                .map(|((&t, v), _)| (t, v))
+                .unzip();
+            Samples {
+                ts: Arc::new(t),
+                vs: v,
+            }
+        }
     }
 }
 
@@ -957,21 +1021,23 @@ fn quantile(q: f64, mut xs: Vec<f64>) -> f64 {
 
 /// Prometheus' extrapolatedRate (rate, increase, delta) over `(range_start, range_end]`.
 fn extrapolated(
-    s: &[(i64, f64)],
+    ts: &[i64],
+    vs: &[f64],
     range_start: i64,
     range_end: i64,
     counter: bool,
     rate: bool,
 ) -> Option<f64> {
-    if s.len() < 2 {
+    let n = vs.len();
+    if n < 2 {
         return None;
     }
-    let (first, last) = (s[0], s[s.len() - 1]);
+    let (first, last) = ((ts[0], vs[0]), (ts[n - 1], vs[n - 1]));
     let mut result = last.1 - first.1;
     if counter {
-        for w in s.windows(2) {
-            if w[1].1 < w[0].1 {
-                result += w[0].1;
+        for w in vs.windows(2) {
+            if w[1] < w[0] {
+                result += w[0];
             }
         }
     }
@@ -979,7 +1045,7 @@ fn extrapolated(
     let mut to_start = secs(first.0 - range_start);
     let to_end = secs(range_end - last.0);
     let sampled = secs(last.0 - first.0);
-    let avg = sampled / (s.len() - 1) as f64;
+    let avg = sampled / (n - 1) as f64;
     if counter && result > 0.0 && first.1 >= 0.0 {
         let to_zero = sampled * (first.1 / result);
         if to_zero < to_start {
@@ -1006,11 +1072,12 @@ fn extrapolated(
 }
 
 /// irate / idelta from the last two samples.
-fn instant_delta(s: &[(i64, f64)], rate: bool) -> Option<f64> {
-    if s.len() < 2 {
+fn instant_delta(ts: &[i64], vs: &[f64], rate: bool) -> Option<f64> {
+    let n = vs.len();
+    if n < 2 {
         return None;
     }
-    let (a, b) = (s[s.len() - 2], s[s.len() - 1]);
+    let (a, b) = ((ts[n - 2], vs[n - 2]), (ts[n - 1], vs[n - 1]));
     if !rate {
         return Some(b.1 - a.1);
     }
@@ -1339,6 +1406,10 @@ mod tests {
         assert_eq!(mean([1.0, f64::INFINITY].into_iter()), f64::INFINITY);
     }
 
+    fn cols(s: &[(i64, f64)]) -> (Vec<i64>, Vec<f64>) {
+        s.iter().copied().unzip()
+    }
+
     #[test]
     fn rate_extrapolation_matches_prometheus() {
         // A counter rising 1/s, sampled every 10 s from t=5 s to t=55 s, window (0, 60 s].
@@ -1346,16 +1417,18 @@ mod tests {
             .map(|i| (5_000 + i * 10_000, (5 + i * 10) as f64))
             .collect();
         // sampled 50 s, avg 10 s; to_start 5 s and to_end 5 s are under 11 s: extrapolate to 60 s.
-        let inc = extrapolated(&s, 0, 60_000, true, false).unwrap();
+        let (t, v) = cols(&s);
+        let inc = extrapolated(&t, &v, 0, 60_000, true, false).unwrap();
         assert!((inc - 60.0).abs() < 1e-9, "{inc}");
-        let r = extrapolated(&s, 0, 60_000, true, true).unwrap();
+        let r = extrapolated(&t, &v, 0, 60_000, true, true).unwrap();
         assert!((r - 1.0).abs() < 1e-9, "{r}");
         // A reset: 0..50 then back to 5: increase counts the reset.
         let s = [(0, 40.0), (10_000, 50.0), (20_000, 5.0)];
-        let inc = extrapolated(&s, -5_000, 25_000, true, false).unwrap();
+        let (t, v) = cols(&s);
+        let inc = extrapolated(&t, &v, -5_000, 25_000, true, false).unwrap();
         // raw 15 (10 + 5 after reset); interval 20 s + 5 + 5 = 30 s.
         assert!((inc - 15.0 * 30.0 / 20.0).abs() < 1e-9, "{inc}");
-        assert_eq!(instant_delta(&[(0, 10.0), (2_000, 4.0)], true), Some(2.0));
+        assert_eq!(instant_delta(&[0, 2_000], &[10.0, 4.0], true), Some(2.0));
     }
 
     #[test]
