@@ -1,7 +1,7 @@
 [package]
 name = "tritan-node"
 description = "Node.js bindings for TritanDB (the tritandb package on npm)"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -12,10 +12,10 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-tritan = { version = "0.2.4", path = "../tritan" }
-tritan-sql = { version = "0.2.4", path = "../tritan-sql" }
+tritan = { version = "0.2.5", path = "../tritan" }
+tritan-sql = { version = "0.2.5", path = "../tritan-sql" }
 # The server crate for its Arrow IPC writer and reader (results out, columnar writes in).
-tritan-server = { version = "0.2.4", path = "../tritan-server", default-features = false }
+tritan-server = { version = "0.2.5", path = "../tritan-server", default-features = false }
 # Binding-only (DEPENDENCIES.md): Node-API through napi-rs. Node-API 8 is in every supported
 # Node (20+); work runs on the libuv pool through AsyncTask, so no async runtime.
 napi = { version = "3.18", default-features = false, features = ["napi8", "dyn-symbols"] }

@@ -3,7 +3,7 @@
 All crates in the workspace share one version. Versions before 1.0 may break the API in any minor
 release; breaking changes are listed under each release.
 
-## Unreleased
+## 0.2.5 (2026-12-31)
 
 ### Faster queries
 

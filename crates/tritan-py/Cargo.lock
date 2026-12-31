@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "tritan"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "tritan-format",
  "tritan-query",
@@ -530,11 +530,11 @@ dependencies = [
 
 [[package]]
 name = "tritan-codec"
-version = "0.2.4"
+version = "0.2.5"
 
 [[package]]
 name = "tritan-format"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "crc32c",
  "tritan-codec",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "tritan-py"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "tritan-query"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "tritan-format",
  "tritan-storage",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "tritan-sql"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "regex-lite",
  "tritan",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "tritan-storage"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "tritan-format",
 ]

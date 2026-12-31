@@ -106,7 +106,7 @@ while let Some(batch) = rows.next_batch()? { /* batch.ts, batch.column("avg(temp
 
 ## Performance, honestly
 
-Our own measurements so far are all on one Apple M-series laptop (ARM, NVMe). **Linux x86 numbers and comparisons with QuestDB, InfluxDB 3 and DuckDB are not done yet**; they will run on the [AWS setup](wiki/synthesis/benchmark-environment.md), and until then treat these as early indications.
+Our own measurements so far are on one Apple M-series laptop (ARM, NVMe) and, for TSBS against VictoriaMetrics, on an AWS m6id.4xlarge (x86, 16 vCPUs, local NVMe). **ARM servers and comparisons with QuestDB, InfluxDB 3 and DuckDB are not done yet.** The AWS runs are on spot instances, two rounds each, so treat them as indications rather than published results; the method is in the [benchmark runbook](wiki/synthesis/benchmark-environment.md).
 
 | What | Result |
 |---|---|
@@ -115,8 +115,10 @@ Our own measurements so far are all on one Apple M-series laptop (ARM, NVMe). **
 | Query over 1 hour of one series, cold cache | 12–278 µs at p50, depending on the query |
 | TSBS devops (100 hosts, 1 day) load | 7.1M values/s, 56 MB on disk after compaction (VictoriaMetrics: 53 MB) |
 | Memory during HTTP ingest | 100–117 MB peak (VictoriaMetrics: 430 MB) |
+| TSBS devops load on AWS x86 | 4.6M values/s, 370 MB peak memory (VictoriaMetrics: 3.9M, 1.7 GB) |
+| TSBS devops queries on AWS x86 | all 11 query types at or ahead of VictoriaMetrics; `double-groupby-all` 10 ms (VictoriaMetrics: 14 ms) |
 
-**Slower today:** large aggregations across every host. TSBS `double-groupby-all` takes 47 ms with default settings and 11.5 ms with `--cache-mb 256`, against 12 ms for VictoriaMetrics. PromQL results on the same data match VictoriaMetrics exactly. Methods and details are in [the VictoriaMetrics comparison](wiki/systems/victoriametrics.md).
+**Not measured yet:** more than 100 hosts, high-cardinality data, and queries outside the TSBS devops set. `cpu-max-all-8` is a tie, not a win. PromQL results on the same data match VictoriaMetrics exactly. Methods and details are in [the VictoriaMetrics comparison](wiki/systems/victoriametrics.md) and the [AWS campaign log](wiki/synthesis/benchmark-environment.md).
 
 ## How it is tested
 

@@ -12,7 +12,7 @@ keywords = ["time-series", "database", "sql", "influxql", "line-protocol"]
 categories = ["database-implementations", "parser-implementations"]
 
 [dependencies]
-tritan = { version = "0.2.4", path = "../tritan" }
+tritan = { version = "0.2.5", path = "../tritan" }
 regex-lite = "0.1"
 
 [lints]

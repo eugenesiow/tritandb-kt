@@ -1,6 +1,6 @@
 {
   "name": "tritandb",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "TritanDB, an embedded time-series database for Node.js, with SQL, a query builder and Arrow results",
   "license": "Apache-2.0",
   "homepage": "https://tritandb.com/docs/node/",
