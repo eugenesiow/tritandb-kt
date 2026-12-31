@@ -200,3 +200,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2026-12-31] benchmark | First AWS campaign (x86 spot pilot)
 - TSBS devops on m6id.4xlarge, run with `bench/aws/tsbs-devops.sh`. The release musl `tritan-server` loads at 2.77M values/s against 4.32M for a glibc build of the same commit, and heavy queries take about twice as long: musl's allocator is the bottleneck. VictoriaMetrics: 3.80M/s, much faster on wide group-bys, 4–8× the memory. [[benchmark-environment]] §7, [[victoriametrics]].
+
+## [2026-12-31] benchmark | Allocator A/B: mimalloc adopted
+- Four builds of `perf/mimalloc` on one m6id.4xlarge, two rounds each. musl + mimalloc loads 4.42M values/s against 2.80M for musl's malloc (the 0.2.3 release) and halves heavy-query times; glibc + mimalloc reaches 5.41M. mimalloc becomes the server's allocator in 0.2.4. [[benchmark-environment]] §7.

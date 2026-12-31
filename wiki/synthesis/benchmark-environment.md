@@ -111,6 +111,21 @@ Scripts: `bench/aws/tsbs-devops.sh`. Results in `s3://tritandb-bench-80615233211
 - Small queries are on par with VictoriaMetrics. Wide group-bys over all hosts are 4–7× slower: the next thing to profile.
 - TritanDB uses far less memory than VictoriaMetrics; disk sizes match.
 
+### 2026-12-31, allocator A/B (m6id.4xlarge spot host, c6gd.2xlarge on-demand client, us-east-1c)
+`SRC_REF=perf/mimalloc ROUNDS=2 CLIENT_MARKET=on-demand tsbs-devops.sh`: four builds of the same commit (dist profile), two interleaved rounds. Results in `results/2026-12-31-alloc-ab-m6id.4xlarge/`. Mean of the two rounds:
+
+| | load, values/s | peak RSS | compaction | cpu-max-all-8 | double-groupby-all | single-groupby-5-1-12 |
+|---|---|---|---|---|---|---|
+| musl, system malloc (= the 0.2.3 release) | 2.80M | 232 MB | 9.3 s | 6.9 ms | 196 ms | 4.0 ms |
+| musl + mimalloc | 4.42M | 450 MB | 2.7 s | 3.3 ms | 99 ms | 2.8 ms |
+| glibc, system malloc | 4.22M | 473 MB | 3.0 s | 3.3 ms | 97 ms | 1.8 ms |
+| glibc + mimalloc | 5.41M | 480 MB | 2.7 s | 3.1 ms | 90 ms | 1.6 ms |
+
+- Round-to-round spread is within about 5%, except glibc-sys's double-groupby-5/all in round 2 (+20–40%).
+- mimalloc makes the musl build as fast as glibc's own malloc and halves heavy-query times; it also lifts glibc load by 28%. Adopted for 0.2.4 as a default feature of `tritan-server` (DEPENDENCIES.md).
+- Peak memory doubles against musl's malloc but matches glibc's.
+- musl + mimalloc still trails glibc + mimalloc by about 20% on load and on the light queries, probably musl's slower `memcpy` and friends. Shipping glibc Linux builds as well is an option, not decided.
+
 ## Relevance to a lightweight TSDB
 - **Adopt:** reproducible cloud hardware with local NVMe, spot for iteration and on-demand for anything published, and same-family ARM and x86 machines.
 - **Avoid:** comparisons on EBS-only machines (fsync dominates), burstable instances (`t3`/`t4g`: CPU credits make runs non-repeatable), and putting the load client on the database host without pinning and disclosure.
