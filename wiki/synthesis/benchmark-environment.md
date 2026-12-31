@@ -88,6 +88,29 @@ Prices are third-party snapshots, scaled from the per-size rates of the `large` 
 
 The billing dashboard should show nothing left running after a campaign.
 
+## 7. Campaign log
+
+### 2026-12-31, x86 spot pilot (m6id.4xlarge host, c6gd.2xlarge client, us-east-1d)
+Scripts: `bench/aws/tsbs-devops.sh`. Results in `s3://tritandb-bench-806152332119/results/2026-12-31-m6id.4xlarge-us-east-1-spot/`. One run per system, spot, so these numbers are indicative only and not for publication.
+
+- Baseline: fsync (4 KiB) p50 129 µs, p99 782 µs; sequential write 656 MB/s on the instance NVMe.
+- TSBS devops scale 100, one day, 87.3M values, 8 load workers, 50 queries per type (median):
+
+| | tritan musl (release) | tritan glibc | VictoriaMetrics 1.159 |
+|---|---|---|---|
+| load, values/s | 2.77M | 4.32M | 3.80M |
+| peak RSS | 226 MB | 488 MB | 1805 MB |
+| disk after compaction | 58.7 MB | 58.7 MB | 56.6 MB |
+| cpu-max-all-8 | 7.09 ms | 3.53 ms | 1.51 ms |
+| double-groupby-1 | 22.05 ms | 10.44 ms | 2.54 ms |
+| double-groupby-all | 183.89 ms | 97.30 ms | 14.70 ms |
+| single-groupby-1-1-1 | 0.64 ms | 0.55 ms | 0.64 ms |
+| single-groupby-5-1-12 | 4.35 ms | 2.14 ms | 2.22 ms |
+
+- **musl's allocator costs about half the throughput.** The same commit built for glibc loads 56% faster and runs the heavy queries in about half the time. Caveat: the musl run went first, so the client read the 3.1 GB data file cold; the query gap does not depend on that.
+- Small queries are on par with VictoriaMetrics. Wide group-bys over all hosts are 4–7× slower: the next thing to profile.
+- TritanDB uses far less memory than VictoriaMetrics; disk sizes match.
+
 ## Relevance to a lightweight TSDB
 - **Adopt:** reproducible cloud hardware with local NVMe, spot for iteration and on-demand for anything published, and same-family ARM and x86 machines.
 - **Avoid:** comparisons on EBS-only machines (fsync dominates), burstable instances (`t3`/`t4g`: CPU credits make runs non-repeatable), and putting the load client on the database host without pinning and disclosure.

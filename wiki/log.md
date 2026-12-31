@@ -197,3 +197,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2026-12-31] build | Server distribution for 0.2.3
 - Took over the distribution work from another session: cargo-dist builds `tritan-server` for Linux musl (x86_64, aarch64, armv7) and macOS (arm64, x86_64) with a shell installer and attestations; `after-release.yml` publishes a Homebrew formula and a ghcr.io image. The crates.io workflow is now `crates.yml`. Checked locally: dist config and workflow agree, the macOS arm64 archive runs. [[distribution-plan]].
+
+## [2026-12-31] benchmark | First AWS campaign (x86 spot pilot)
+- TSBS devops on m6id.4xlarge, run with `bench/aws/tsbs-devops.sh`. The release musl `tritan-server` loads at 2.77M values/s against 4.32M for a glibc build of the same commit, and heavy queries take about twice as long: musl's allocator is the bottleneck. VictoriaMetrics: 3.80M/s, much faster on wide group-bys, 4–8× the memory. [[benchmark-environment]] §7, [[victoriametrics]].

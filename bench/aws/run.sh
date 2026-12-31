@@ -10,7 +10,12 @@ export AWS_PROFILE=${AWS_PROFILE:-tritandb-bench} AWS_REGION=${AWS_REGION:-us-ea
 
 id=${1:?instance id}; script=${2:?script file}; timeout=${3:-3600}
 account=$(aws sts get-caller-identity --query Account --output text)
-params=$(python3 -c 'import json,sys; print(json.dumps({"commands": [open(sys.argv[1]).read()], "executionTimeout": [sys.argv[2]]}))' "$script" "$timeout")
+# SSM runs commands with sh (dash on Ubuntu); ship the script encoded and run it with bash.
+params=$(python3 -c '
+import base64, json, sys
+b = base64.b64encode(open(sys.argv[1], "rb").read()).decode()
+cmd = "f=$(mktemp) && echo %s | base64 -d > $f && exec bash $f" % b
+print(json.dumps({"commands": [cmd], "executionTimeout": [sys.argv[2]]}))' "$script" "$timeout")
 
 cid=$(aws ssm send-command --instance-ids "$id" --document-name AWS-RunShellScript \
   --parameters "$params" --timeout-seconds 600 \
