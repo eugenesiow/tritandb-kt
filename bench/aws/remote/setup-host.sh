@@ -22,28 +22,22 @@ fio --name=seq --rw=write --bs=1m --size=4g --direct=1 --ioengine=libaio --iodep
   --output-format=json | jq -r '"sequential write: \(.jobs[0].write.bw_bytes/1e6|floor) MB/s"'
 rm -f "$D"/fsync.* "$D"/seq.*
 
-# TritanDB 0.2.3, the release binary (static musl), checksum from the release's sha256.sum.
-fetch https://github.com/eugenesiow/tritandb-kt/releases/download/v0.2.3/tritan-server-x86_64-unknown-linux-musl.tar.xz \
-  23a601e540775e49f61d97d7d2a69632d06f47598874ac6e2db2da5d1348f3df /tmp/tritan.tar.xz
-tar xJf /tmp/tritan.tar.xz -C /tmp && cp /tmp/tritan-server-x86_64-unknown-linux-musl/tritan-server "$B/tritan-musl"
+# TritanDB, the release binary (static musl), checksum from the release's sha256.sum.
+fetch https://github.com/eugenesiow/tritandb-kt/releases/download/v0.2.4/tritan-server-x86_64-unknown-linux-musl.tar.xz \
+  08fdf181200b1a30b1b43aba9be54ee9f5cb4d9f9e4e78db7205973a3a4a0228 /tmp/tritan.tar.xz
+tar xJf /tmp/tritan.tar.xz -C /tmp && cp /tmp/tritan-server-x86_64-unknown-linux-musl/tritan-server "$B/tritan-release"
 
 # VictoriaMetrics v1.159.0 single-node, checksum from its release.
 fetch https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/v1.159.0/victoria-metrics-linux-amd64-v1.159.0.tar.gz \
   0c618112363f0e9e98969f344e3d8f478a523a8e040eb87c386d9d722806127f /tmp/vm.tar.gz
 tar xzf /tmp/vm.tar.gz -C "$B" && mv "$B/victoria-metrics-prod" "$B/victoria-metrics"
 
-# TritanDB 0.2.3 built with glibc from the same tag, for the allocator A/B.
-if [ ! -x "$B/tritan-glibc" ]; then
-  export HOME=/root CARGO_HOME=/root/.cargo RUSTUP_HOME=/root/.rustup
+# Rust, for build-variants.sh (the toolchain itself is installed from rust-toolchain.toml).
+export HOME=/root CARGO_HOME=/root/.cargo RUSTUP_HOME=/root/.rustup
+[ -x /root/.cargo/bin/rustup ] ||
   curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none >/dev/null 2>&1
-  git clone -q --depth 1 --branch v0.2.3 https://github.com/eugenesiow/tritandb-kt "$D/src"
-  start=$(date +%s)
-  (cd "$D/src" && /root/.cargo/bin/cargo build -q --release -p tritan-server --target x86_64-unknown-linux-gnu)
-  echo "glibc build: $(( $(date +%s) - start )) s"
-  cp "$D/src/target/x86_64-unknown-linux-gnu/release/tritan-server" "$B/tritan-glibc"
-fi
-for b in tritan-musl tritan-glibc victoria-metrics; do
+for b in tritan-release victoria-metrics; do
   printf '%-18s %s\n' "$b" "$("$B/$b" --version 2>&1 | head -1)"
 done
-file "$B/tritan-musl" "$B/tritan-glibc" | sed 's/, BuildID[^,]*//'
+file "$B/tritan-release" | sed 's/, BuildID[^,]*//'
 upload "$D/results" host

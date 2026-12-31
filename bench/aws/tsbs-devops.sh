@@ -3,7 +3,7 @@
 # baselines, then load, compaction and queries for each system, and tears everything down.
 #
 #   tsbs-devops.sh [host-type] [client-type] [spot|on-demand] [az]
-#   SYSTEMS="tritan-musl tritan-glibc victoria-metrics" KEEP=1 tsbs-devops.sh ...
+#   SYSTEMS="tritan-release victoria-metrics" KEEP=1 tsbs-devops.sh ...
 #   CLIENT_MARKET=on-demand tsbs-devops.sh ...
 #   SRC_REF=perf/mimalloc SYSTEMS="tritan-musl-sys tritan-musl-mi" ROUNDS=2 tsbs-devops.sh ...
 #
@@ -17,7 +17,7 @@ export AWS_PROFILE=${AWS_PROFILE:-tritandb-bench} AWS_REGION=${AWS_REGION:-us-ea
 here=$(cd "$(dirname "$0")" && pwd)
 
 host_type=${1:-m6id.4xlarge}; client_type=${2:-c6gd.2xlarge}; market=${3:-spot}; az=${4:-us-east-1a}
-SYSTEMS=${SYSTEMS:-"tritan-musl tritan-glibc victoria-metrics"}
+SYSTEMS=${SYSTEMS:-"tritan-release victoria-metrics"}
 CAMPAIGN=${CAMPAIGN:-$(date -u +%Y-%m-%d)-$host_type-$AWS_REGION-$market}
 hours=${HOURS:-4}; rounds=${ROUNDS:-1}
 if [ -n "${SRC_REF:-}" ]; then
@@ -72,7 +72,8 @@ wait $cp || { cat "$logs/client"; exit 1; }; cat "$logs/client"
 
 if [ -n "${src_key:-}" ]; then
   echo "== build variants from $SRC_REF"
-  step "$host" build-variants.sh SRC_KEY="$src_key"
+  vars=(SRC_KEY="$src_key"); [ -n "${VARIANTS:-}" ] && vars+=(VARIANTS="'$VARIANTS'")
+  step "$host" build-variants.sh "${vars[@]}"
 fi
 
 for r in $(seq 1 "$rounds"); do

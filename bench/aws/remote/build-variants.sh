@@ -1,6 +1,7 @@
 # Database host: builds tritan-server variants from a source tarball in the bench bucket, for
 # allocator A/Bs. Needs SRC_KEY (the tarball's key in the bucket) and CAMPAIGN; run after
-# setup-host.sh (which installs rustup). Source common.sh first.
+# setup-host.sh (which installs rustup). VARIANTS picks the builds (default: all four).
+# Source common.sh first.
 #   tritan-<libc>-sys: the system allocator (--no-default-features)
 #   tritan-<libc>-mi:  mimalloc (default features)
 # All use the dist profile, as the release binaries do.
@@ -13,15 +14,13 @@ tar xzf /tmp/src.tar.gz -C "$D/branch"
 [ -f "$D/branch/Cargo.toml" ] || { echo "no Cargo.toml in $SRC_KEY" >&2; exit 1; }
 cd "$D/branch"
 arch=$(uname -m)
-for libc in musl gnu; do
-  t=$arch-unknown-linux-$libc
+for v in ${VARIANTS:-musl-sys musl-mi glibc-sys glibc-mi}; do
+  libc=${v%-*}; alloc=${v#*-}
+  t=$arch-unknown-linux-${libc/glibc/gnu}
   rustup target add "$t" 2>&1 | grep -v "^info:" || true
-  for v in sys mi; do
-    flags=(); [ $v = sys ] && flags=(--no-default-features)
-    start=$(date +%s)
-    cargo build -q --profile dist -p tritan-server --target "$t" "${flags[@]}"
-    name=tritan-${libc/gnu/glibc}-$v
-    cp "target/$t/dist/tritan-server" "$B/$name"
-    echo "$name: built in $(( $(date +%s) - start )) s, $(stat -c %s "$B/$name") bytes, $(file -b "$B/$name" | cut -d, -f1-5)"
-  done
+  flags=(); [ "$alloc" = sys ] && flags=(--no-default-features)
+  start=$(date +%s)
+  cargo build -q --profile dist -p tritan-server --target "$t" "${flags[@]}"
+  cp "target/$t/dist/tritan-server" "$B/tritan-$v"
+  echo "tritan-$v: built in $(( $(date +%s) - start )) s, $(stat -c %s "$B/tritan-$v") bytes"
 done

@@ -1,6 +1,7 @@
 # Database host: start, settle or stop one system under test, as the systemd unit bench-server.
 # Needs ACTION (start | settle | stop), SYSTEM (tritan-* | victoria-metrics: a binary in /opt/bench),
-# CAMPAIGN and RUN. Source common.sh first.
+# CAMPAIGN and RUN. A TritanDB system may end in +cacheN: the same binary with --cache-mb N.
+# Source common.sh first.
 unit=bench-server
 pid() { systemctl show -p MainPID --value $unit; }
 rss() { awk '/VmHWM/ {printf "%.0f MB", $2/1024}' "/proc/$(pid)/status"; }
@@ -15,7 +16,8 @@ start)
   rm -rf "$D/db" && mkdir -p "$D/db"
   case "$SYSTEM" in
     # Manual compaction, so the day is compacted once, by the settle step, and timed.
-    tritan-*) cmd=("$B/$SYSTEM" --dir "$D/db" --listen 0.0.0.0:8086 --sync 1 --compaction manual) ;;
+    tritan-*) cmd=("$B/${SYSTEM%%+*}" --dir "$D/db" --listen 0.0.0.0:8086 --sync 1 --compaction manual)
+              case "$SYSTEM" in *+cache*) cmd+=(--cache-mb "${SYSTEM##*+cache}") ;; esac ;;
     victoria-metrics) cmd=("$B/victoria-metrics" -storageDataPath="$D/db" -httpListenAddr=0.0.0.0:8428
                            -retentionPeriod=100y -search.disableCache -loggerLevel=ERROR) ;;
   esac
