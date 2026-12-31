@@ -241,7 +241,8 @@ Until now, other languages reach TritanDB only through the server: Python and No
     - Python lifetime, leak and thread tests;
     - the Node v1 slice in `crates/tritan-node` ([[language-bindings-api]] §12).
   - Since then (2026-12-31): Node leak and lifetime tests, and the npm packages built and tested in CI (`node-packages.yml`).
-  - Still open: npm publishing (needs the owner's npm account), and running the free-threaded stress test in CI.
+  - **Released 2026-12-31: 0.2.2** on crates.io, PyPI and npm (`tritandb` and six `@tritandb/<platform>` packages, published from CI with provenance). The free-threaded stress test passes in CI on the `cp314t` wheels.
+  - **M5b gate: met** for both bindings (2026-12-31): conformance round trips match Rust, zero copy is verified by buffer address, prebuilt packages for every target are built and tested in CI, and overhead is measured. Details and what is left for later: [[language-bindings-api]] §11 and §12.
 
 ### M6: Tiering and operations, **v0.3**
 - Day close: fold the late overlays into the partition, and optionally re-sort the segment.

@@ -3,7 +3,7 @@ title: Python and Node API design (M5b bindings)
 type: synthesis
 tags: [api, bindings, python, nodejs, arrow, pyo3, napi-rs, plan]
 sources: [rebuild-plan, query-wire-format-recommendation, duckdb, https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html, https://peps.python.org/pep-0249/, https://peps.python.org/pep-0803/, https://napi.rs/docs/concepts/async-task, https://duckdb.org/docs/stable/clients/node_neo/overview]
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 
 # Python and Node API design (M5b bindings)
@@ -276,9 +276,10 @@ Most of these need a **SQLAlchemy dialect** too, which is a separate piece of wo
   Python, Node and the Rust runner now call one copy.
 - `latest` returns each field's last value per series (`last(field)` columns, no time column), as `Query::latest` defines it. The cases pin that down.
 
-**Still open for the M5b gate (Python):**
+**M5b gate (Python): met.**
 - Wheels are built and tested in CI (`python-wheels.yml`): abi3 for manylinux_2_28 and musllinux_1_2 on x86_64 and aarch64, macOS arm64 and x86_64, `cp314t` for Linux x86_64 and aarch64 and macOS arm64, and an sdist that builds outside the repository. Each wheel runs the test suite after it is installed.
-- Free-threaded stress: the tests below run in CI on the `cp314t` wheels. No free-threaded interpreter has run them locally yet.
+- Free-threaded stress: the tests below passed in CI on the `cp314t` wheels (first run 2026-12-31). No free-threaded interpreter has run them locally.
+- Released: 0.2.1 (2026-12-30) and 0.2.2 (2026-12-31) on PyPI, with provenance.
 
 **Lifetime, leak and thread tests (2026-12-30), `tests/test_lifetime.py`, 15 cases:**
 - **Lifetimes:**
@@ -380,10 +381,20 @@ Most of these need a **SQLAlchemy dialect** too, which is a separate piece of wo
 - `npx tsc -p .` (TypeScript 7.1, `strict`, `noEmit`) checks `index.d.ts` against `examples/quickstart.mts`; Node 24+ also runs the example. Python's stubs pass `mypy --strict` against `examples/quickstart.py`. Both run in CI.
 - Zero copy is now tested, as in Python: `Result._valueAddresses()` compares where Rust built each column's values with where the JavaScript typed array keeps them. They match for times, f64, i64 and booleans. Mutation check: handing JavaScript a copy of the f64 values fails the test ("f was copied").
 
-**Still open for the M5b gate (Node):**
-- Publishing: `npm.yml` is written (2026-12-31). On a `v*` tag it builds and tests through `node-packages.yml`, then publishes the platform packages and `tritandb` by trusted publishing (OIDC, with provenance), behind the `npm` environment. Run by hand, it is a dry run. Waiting on the owner: an npm account, the `tritandb` organization (for the `@tritandb` scope), the `npm` environment on GitHub, and a trusted publisher for each of the 7 packages. npm attaches a trusted publisher to a package that already exists, so the first publish of each may need a short-lived token.
-- The last point of ingest overhead (11% against the 10% target).
-- A general Arrow IPC reader.
+**M5b gate (Node): met (2026-12-31).**
+- Released on npm: `tritandb` and six `@tritandb/<platform>` packages. 0.2.1 was published by hand from the CI-built tarballs, because npm can only attach a trusted publisher to a package that already exists. 0.2.2 was published from CI (`npm.yml`) by trusted publishing, with SLSA provenance, behind the `npm` environment (owner approval; branch `master` and tags `v*`). Token publishing is disallowed on the packages.
+- A clean `npm install tritandb@0.2.2` on macOS arm64 installs only the matching platform package and runs queries.
+- Lessons from the first publish:
+  - `npm publish dir/file.tgz` reads `dir/file` as a GitHub `owner/repo`; pass `./dir/file.tgz`.
+  - In a GitHub expression, `cond && '' || 'x'` is always `'x'` (the empty string is falsy). `npm.yml` first decided "dry run unless tag" that way, so the v0.2.2 tag run published nothing; it now decides in shell, and a manual run with `publish` ticked publishes from `master`.
+  - A new package first shows a `0.0.0-stage` placeholder while npm processes it; the real version appears within about a minute.
+  - A new trusted-publisher configuration expires if no publish uses it within 2 days.
+- Found on the way, in CI: a connect racing a close of the same directory could fail with `Locked` (both bindings). Fixed in `tritan-sql::handle`: every open and close happens under the registry lock, and a connect waits for a closing handle.
+
+**Left for later (not gating):**
+- The last point of Node ingest overhead (11% against the 10% target).
+- A general Arrow IPC reader for `db.write` (today: int64, float64, bool, utf8 and UTC timestamps).
+- `SELECT count(v)` on a table with no series returns no row (see the Python notes above).
 
 ## Relevance to a lightweight TSDB
 - **Adopt:** Arrow-first results (the PyCapsule protocol in Python), columnar bulk writes, transactions as context managers or callbacks, and typed stubs.

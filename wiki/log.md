@@ -186,3 +186,8 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 ## [2026-12-31] build | Type checks and a Node zero-copy test (M5b)
 - CI now type-checks both bindings: `tsc --strict` on `index.d.ts` against `examples/quickstart.mts`, and `mypy --strict` on the Python stubs against `examples/quickstart.py`. Both examples also run.
 - Node gains a zero-copy test: result columns reach JavaScript in the buffers Rust built. Mutation check: handing JavaScript a copy fails it. [[language-bindings-api]] §12.
+
+## [2026-12-31] release | 0.2.2: tritandb on npm; M5b done
+- Released 0.2.2 on crates.io, PyPI and npm. npm: `tritandb` and six `@tritandb/<platform>` packages. 0.2.1 was published by hand to create the packages; 0.2.2 came from CI by trusted publishing, with provenance. Token publishing is now disallowed on the packages.
+- CI found a race before the release: a connect racing a close of the same directory failed with `Locked`. Fixed in `tritan-sql::handle`, with a Rust test that fails on the old code.
+- The v0.2.2 tag's npm run only did a dry run (a GitHub expression bug); `npm.yml` was fixed and 0.2.2 published from `master` by hand-started run. M5b's gate is met for both bindings. [[language-bindings-api]] §12, [[rebuild-plan]].
