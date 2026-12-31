@@ -725,3 +725,34 @@ fn cache_respects_capacity_and_lru() {
         }
     );
 }
+
+#[test]
+fn sharded_cache_keeps_budget_and_hits() {
+    let mut rng = Rng(5);
+    let blocks: Vec<Block> = (0..64).map(|i| random_block(&mut rng, i, 0, 500)).collect();
+    let cap = 64 << 20; // large enough for several shards
+    let cache = BlockCache::new(cap);
+    let mut first = Vec::new();
+    for round in 0..2 {
+        for (i, b) in blocks.iter().enumerate() {
+            let got = cache
+                .get_or_load((7, i as u64 * 4096, 0), || Ok(b.clone()))
+                .unwrap();
+            assert_eq!(got.timestamps, b.timestamps);
+            if round == 0 {
+                first.push(got);
+            } else {
+                assert!(
+                    std::sync::Arc::ptr_eq(&got, &first[i]),
+                    "a hit returns the cached block"
+                );
+            }
+        }
+        let s = cache.stats();
+        assert!(s.used <= cap);
+        assert_eq!(s.entries, 64);
+        assert_eq!(s.hits, 64 * round);
+    }
+    cache.invalidate_file(7);
+    assert_eq!((cache.stats().entries, cache.stats().used), (0, 0));
+}
