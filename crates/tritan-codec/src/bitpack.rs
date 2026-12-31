@@ -150,10 +150,14 @@ pub fn unpack(input: &[u8], n: usize, width: u32, out: &mut [u64; VECTOR_SIZE]) 
     if input.len() != words * 8 {
         return Err(DecodeError::Corrupt("bitpack: payload length mismatch"));
     }
-    let mut packed = [0u64; VECTOR_SIZE];
-    for (w, c) in packed.iter_mut().zip(input.as_chunks::<8>().0) {
-        *w = u64::from_le_bytes(*c);
-    }
+    // Exactly the words this width needs: zeroing a whole vector's worth cost as much as
+    // unpacking it.
+    let packed: Vec<u64> = input
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
     let packed = &packed[..words];
     if n == VECTOR_SIZE {
         dispatch!(unpack_fl, width as usize, packed, out;
