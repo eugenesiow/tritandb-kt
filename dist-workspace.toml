@@ -23,8 +23,6 @@ install-path = ["$XDG_BIN_HOME/", "$XDG_DATA_HOME/../bin", "~/.local/bin"]
 install-updater = false
 # Sigstore-backed build provenance for every archive (`gh attestation verify`).
 github-attestations = true
-# TEMPORARY (0.2.4 PR): build every artifact on the PR to check mimalloc on all targets. Revert before merging.
-pr-run-mode = "upload"
 # Each crate keeps its own crates.io release (crates.yml); dist only builds and hosts binaries.
 
 # dist defaults to ubuntu-22.04 runners, which GitHub retires in April 2027.
