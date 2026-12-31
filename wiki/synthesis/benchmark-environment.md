@@ -126,6 +126,28 @@ Scripts: `bench/aws/tsbs-devops.sh`. Results in `s3://tritandb-bench-80615233211
 - Peak memory doubles against musl's malloc but matches glibc's.
 - musl + mimalloc still trails glibc + mimalloc by about 20% on load and on the light queries, probably musl's slower `memcpy` and friends. Shipping glibc Linux builds as well is an option, not decided.
 
+### 2026-12-31, query work against VictoriaMetrics (m6id.4xlarge spot host, us-east-1c)
+Branch `perf/query`, built from source (`SRC_REF=perf/query VARIANTS="musl-mi musl-mi-prof" PROFILE=tritan-musl-mi ROUNDS=2`), against the 0.2.4 release and VictoriaMetrics 1.159 in the same session. Results in `results/2026-12-31-query{,2,3,4}-m6id.4xlarge/`; perf reports beside them.
+
+| Query (median ms) | 0.2.4 | first pass | final | VictoriaMetrics |
+|---|---|---|---|---|
+| double-groupby-all | 83.5 | 21.8 | **12.0** | 14.8 |
+| double-groupby-5 | 34.0 | 11.0 | **7.7** | 7.7 |
+| double-groupby-1 | 9.2 | 3.9 | 2.6 | 2.2 |
+| cpu-max-all-8 | 3.0 | 2.1 | 1.6 | 1.2 |
+| single-groupby-1-8-1 | 0.49 | 0.70 | 0.46 | 0.46 |
+| single-groupby-5-1-12 | 2.7 | 2.6 | **1.4** | 1.8 |
+
+Load 4.6M values/s against 4.0M; peak memory 375 MB against 1.74 GB.
+
+What each step did (perf on the host, and per-thread `sample` profiles on a Mac):
+1. Parallel series scan in `tritan-query` (`std::thread::scope`; the calling thread alone polls cancel) and columns sized from the index: the first pass. It slowed the 8-host queries (0.49 → 0.70 ms) until threads were sized by estimated work (64k values each) instead of series count.
+2. Sharded block cache: threads had queued on its one mutex.
+3. Columnar PromQL samples (shared time column, values moved from the decoded batch): pair building had been a third of CPU time.
+4. JSON range output written into per-series buffers in parallel, aggregation without per-step allocations, and `par_map` with dynamic chunks: 20.5 → 12.0 ms. Once the scan was parallel, the serial formatting (4+ allocations per point) set the wall time; a profile summed over threads hid it, a per-thread one showed it.
+
+A 512 MB block cache instead of 64 MB gained only 7%, so the default stays. Remaining gaps: double-groupby-1 (1.2×) and cpu-max-all-8 (1.3×). Next candidates: scan and evaluate in one parallel pass (no materialized intermediate, one round of threads), and faster grouping.
+
 ## Relevance to a lightweight TSDB
 - **Adopt:** reproducible cloud hardware with local NVMe, spot for iteration and on-demand for anything published, and same-family ARM and x86 machines.
 - **Avoid:** comparisons on EBS-only machines (fsync dominates), burstable instances (`t3`/`t4g`: CPU credits make runs non-repeatable), and putting the load client on the database host without pinning and disclosure.
