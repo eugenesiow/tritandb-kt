@@ -32,13 +32,26 @@ pub fn execute_with<I: Io, C: Clock>(
     q: &Query,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Rows> {
+    let batches = execute_map(db, q, cancel, &|b| b)?;
+    Ok(Rows::new(batches))
+}
+
+/// Runs `q` and applies `f` to each batch, in batch order. For raw selects `f` runs on the
+/// query's worker threads as each series is read, while its data is still in cache, and
+/// nothing is kept but what `f` returns; aggregate queries are mapped once complete.
+pub fn execute_map<I: Io, C: Clock, T: Send>(
+    db: &Db<I, C>,
+    q: &Query,
+    cancel: &dyn Fn() -> bool,
+    f: &(dyn Fn(RecordBatch) -> T + Sync),
+) -> Result<Vec<T>> {
     let table = db
         .table(&q.table)
         .ok_or_else(|| invalid(format!("no table {:?}", q.table)))?
         .clone();
     let series = db.find_series(&q.table, &q.filters)?;
     let preds = predicates(&table, q)?;
-    let batches = match &q.select {
+    Ok(match &q.select {
         Select::Raw { fields, windows } => raw(
             db,
             &table,
@@ -48,6 +61,7 @@ pub fn execute_with<I: Io, C: Clock>(
             windows,
             &preds,
             cancel,
+            f,
         )?,
         Select::Aggregate {
             bucket,
@@ -56,9 +70,11 @@ pub fn execute_with<I: Io, C: Clock>(
             fill,
         } => aggregate(
             db, &table, &series, q, *bucket, aggs, group_by, *fill, &preds, cancel,
-        )?,
-    };
-    Ok(Rows::new(batches))
+        )?
+        .into_iter()
+        .map(f)
+        .collect(),
+    })
 }
 
 /// The columns a query returns (after the timestamp), with their types, as every batch of
@@ -255,7 +271,7 @@ fn standalone(
 // Raw queries
 
 #[allow(clippy::too_many_arguments)]
-fn raw<I: Io, C: Clock>(
+fn raw<I: Io, C: Clock, T: Send>(
     db: &Db<I, C>,
     table: &TableDef,
     series: &[SeriesId],
@@ -264,7 +280,8 @@ fn raw<I: Io, C: Clock>(
     windows: &[Window],
     preds: &[Pred],
     cancel: &dyn Fn() -> bool,
-) -> Result<Vec<RecordBatch>> {
+    f: &(dyn Fn(RecordBatch) -> T + Sync),
+) -> Result<Vec<T>> {
     let projected: Vec<(usize, ColumnType)> = match fields {
         None => table
             .fields
@@ -369,7 +386,7 @@ fn raw<I: Io, C: Clock>(
         })
     });
     let work = rows * needed.len().max(1) * series.len();
-    let out = per_series(series, work, cancel, one)?;
+    let out = per_series(series, work, cancel, |s| Ok(one(s)?.map(f)))?;
     Ok(out.into_iter().flatten().collect())
 }
 

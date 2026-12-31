@@ -160,6 +160,19 @@ impl<I: Io, C: Clock> Db<I, C> {
         tritan_query::execute_with(self.read()?.db(), q, cancel)
     }
 
+    /// Runs `q` and applies `f` to each batch, returning the results in batch order. For raw
+    /// selects `f` runs on the query's worker threads as each series is read, so per-series
+    /// work (conversion, windowing) happens in parallel while the data is in cache and only
+    /// what `f` returns is kept. `cancel` is polled as by [`query_with`](Self::query_with).
+    pub fn query_map<T: Send>(
+        &self,
+        q: &Query,
+        cancel: &dyn Fn() -> bool,
+        f: &(dyn Fn(RecordBatch) -> T + Sync),
+    ) -> Result<Vec<T>> {
+        tritan_query::execute_map(self.read()?.db(), q, cancel, f)
+    }
+
     /// The columns `q` returns after the timestamp, with their types (see
     /// [`tritan_query::schema`]).
     pub fn schema(&self, q: &Query) -> Result<Vec<(String, ColumnType)>> {

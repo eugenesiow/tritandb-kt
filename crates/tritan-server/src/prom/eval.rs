@@ -166,8 +166,22 @@ impl Ctx<'_> {
         from: i64,
         to: i64,
     ) -> Result<Vec<(Labels, Samples)>, String> {
+        self.select_map(sel, from, to, &|labels, samples| Some((labels, samples)))
+    }
+
+    /// Applies `g` to each series of a selector (its labels and samples in `[from, to]`, in
+    /// milliseconds) on the query's worker threads, as each is read, and returns what `g` keeps
+    /// in series order.
+    pub fn select_map<U: Send>(
+        &self,
+        sel: &Selector,
+        from: i64,
+        to: i64,
+        g: &(dyn Fn(Labels, Samples) -> Option<U> + Sync),
+    ) -> Result<Vec<U>, String> {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         let mut out = Vec::new();
-        let mut loaded = 0usize;
+        let loaded = AtomicUsize::new(0);
         // The selected metrics, per table: one columnar query per table reads them all.
         let mut tables: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
         for (metric, table, field, _) in resolve(self.db, &sel.matchers)? {
@@ -226,50 +240,48 @@ impl Ctx<'_> {
                     q = q.filter(TagFilter::In(m.label.clone(), vs.into_iter().collect()));
                 }
             }
-            let rows = self
-                .db
-                .query_with(&q, self.cancel)
-                .map_err(|e| e.to_string())?;
-            let batches: Vec<_> = rows
-                .collect()
-                .into_iter()
-                .filter(|b| b.series.is_some_and(|id| ids.contains(&id)))
-                .collect();
-            for b in &batches {
-                for col in &b.columns {
-                    loaded += col
-                        .validity
-                        .as_ref()
-                        .map_or(b.ts.len(), |v| v.iter().filter(|&&x| x).count());
+            let per_second = self.per_second;
+            let (ids, metrics, loaded) = (&ids, &metrics, &loaded);
+            let per_series = |b: tritan::RecordBatch| -> Vec<U> {
+                if !b.series.is_some_and(|id| ids.contains(&id)) {
+                    return Vec::new();
                 }
-            }
-            if loaded > MAX_SAMPLES {
+                let n: usize = b
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        c.validity
+                            .as_ref()
+                            .map_or(b.ts.len(), |v| v.iter().filter(|&&x| x).count())
+                    })
+                    .sum();
+                if loaded.fetch_add(n, Relaxed) + n > MAX_SAMPLES {
+                    return Vec::new(); // reported once the scan ends
+                }
+                let ts: Arc<Vec<i64>> =
+                    Arc::new(b.ts.iter().map(|&t| units_to_ms(t, per_second)).collect());
+                let tags = b.tags;
+                let mut got = Vec::new();
+                for ((metric, _), col) in metrics.iter().zip(b.columns) {
+                    let samples = samples_of(&ts, col);
+                    if samples.is_empty() {
+                        continue;
+                    }
+                    let mut labels: Labels = tags.clone();
+                    labels.push(("__name__".into(), metric.clone()));
+                    labels.sort();
+                    got.extend(g(labels, samples));
+                }
+                got
+            };
+            let got = self
+                .db
+                .query_map(&q, self.cancel, &per_series)
+                .map_err(|e| e.to_string())?;
+            if loaded.load(Relaxed) > MAX_SAMPLES {
                 return Err(format!("the query would load over {MAX_SAMPLES} samples"));
             }
-            let per_second = self.per_second;
-            let metrics = &metrics;
-            let converted = par_map(
-                batches,
-                |b| b.ts.len() * b.columns.len(),
-                |b| {
-                    let ts: Arc<Vec<i64>> =
-                        Arc::new(b.ts.iter().map(|&t| units_to_ms(t, per_second)).collect());
-                    let tags = b.tags;
-                    let mut got = Vec::new();
-                    for ((metric, _), col) in metrics.iter().zip(b.columns) {
-                        let samples = samples_of(&ts, col);
-                        if samples.is_empty() {
-                            continue;
-                        }
-                        let mut labels: Labels = tags.clone();
-                        labels.push(("__name__".into(), metric.clone()));
-                        labels.sort();
-                        got.push((labels, samples));
-                    }
-                    got
-                },
-            );
-            out.extend(converted.into_iter().flatten());
+            out.extend(got.into_iter().flatten());
         }
         Ok(out)
     }
@@ -277,30 +289,34 @@ impl Ctx<'_> {
     fn instant(&self, sel: &Selector) -> Result<Val, String> {
         let from = self.start - sel.offset_ms - self.lookback + 1;
         let to = self.t(self.steps - 1) - sel.offset_ms;
-        let mut out = Vec::new();
-        for (labels, samples) in self.select(sel, from, to)? {
-            let mut values = Vec::with_capacity(self.steps);
+        let (start, step, steps, offset, lookback) = (
+            self.start,
+            self.step,
+            self.steps,
+            sel.offset_ms,
+            self.lookback,
+        );
+        let out = self.select_map(sel, from, to, &|labels, samples| {
+            let mut values = Vec::with_capacity(steps);
             let mut hi = 0; // samples[..hi] have ts <= t
-            for i in 0..self.steps {
-                let t = self.t(i) - sel.offset_ms;
+            for i in 0..steps {
+                let t = start + step * i as i64 - offset;
                 while hi < samples.len() && samples.ts[hi] <= t {
                     hi += 1;
                 }
                 values.push(
                     match hi.checked_sub(1).map(|k| (samples.ts[k], samples.vs[k])) {
-                        Some((ts, v)) if ts > t - self.lookback && !is_stale(v) => Some(v),
+                        Some((ts, v)) if ts > t - lookback && !is_stale(v) => Some(v),
                         _ => None,
                     },
                 );
             }
-            if values.iter().any(Option::is_some) {
-                out.push(Series {
-                    labels,
-                    values,
-                    drop_name: false,
-                });
-            }
-        }
+            values.iter().any(Option::is_some).then_some(Series {
+                labels,
+                values,
+                drop_name: false,
+            })
+        })?;
         Ok(Val::Vector(out))
     }
 
@@ -313,49 +329,44 @@ impl Ctx<'_> {
         let to = self.t(self.steps - 1) - sel.offset_ms;
         let (start, step, steps, offset) = (self.start, self.step, self.steps, sel.offset_ms);
         let range = *range;
-        let selected = self.select(sel, from, to)?;
-        let series = par_map(
-            selected,
-            |(_, s)| s.len(),
-            |(labels, mut samples)| {
-                if samples.vs.iter().any(|&v| is_stale(v)) {
-                    let (ts, vs) = samples
-                        .ts
-                        .iter()
-                        .zip(&samples.vs)
-                        .filter(|&(_, &v)| !is_stale(v))
-                        .map(|(&t, &v)| (t, v))
-                        .unzip();
-                    samples = Samples {
-                        ts: Arc::new(ts),
-                        vs,
-                    };
+        let series = self.select_map(sel, from, to, &|labels, mut samples| {
+            if samples.vs.iter().any(|&v| is_stale(v)) {
+                let (ts, vs) = samples
+                    .ts
+                    .iter()
+                    .zip(&samples.vs)
+                    .filter(|&(_, &v)| !is_stale(v))
+                    .map(|(&t, &v)| (t, v))
+                    .unzip();
+                samples = Samples {
+                    ts: Arc::new(ts),
+                    vs,
+                };
+            }
+            let (ts, vs) = (&samples.ts[..], &samples.vs[..]);
+            let mut values = Vec::with_capacity(steps);
+            let (mut lo, mut hi) = (0, 0);
+            for i in 0..steps {
+                let t = start + step * i as i64 - offset;
+                while hi < ts.len() && ts[hi] <= t {
+                    hi += 1;
                 }
-                let (ts, vs) = (&samples.ts[..], &samples.vs[..]);
-                let mut values = Vec::with_capacity(steps);
-                let (mut lo, mut hi) = (0, 0);
-                for i in 0..steps {
-                    let t = start + step * i as i64 - offset;
-                    while hi < ts.len() && ts[hi] <= t {
-                        hi += 1;
-                    }
-                    while lo < hi && ts[lo] <= t - range {
-                        lo += 1;
-                    }
-                    values.push(if lo < hi {
-                        f(&ts[lo..hi], &vs[lo..hi], t - range, t)
-                    } else {
-                        None
-                    });
+                while lo < hi && ts[lo] <= t - range {
+                    lo += 1;
                 }
-                values.iter().any(Option::is_some).then_some(Series {
-                    labels,
-                    values,
-                    drop_name: !keep_name,
-                })
-            },
-        );
-        Ok(Val::Vector(series.into_iter().flatten().collect()))
+                values.push(if lo < hi {
+                    f(&ts[lo..hi], &vs[lo..hi], t - range, t)
+                } else {
+                    None
+                });
+            }
+            values.iter().any(Option::is_some).then_some(Series {
+                labels,
+                values,
+                drop_name: !keep_name,
+            })
+        })?;
+        Ok(Val::Vector(series))
     }
 
     fn scalar_arg(&self, args: &[Expr], i: usize, f: &str) -> Result<Vec<f64>, String> {

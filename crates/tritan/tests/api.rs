@@ -718,3 +718,52 @@ fn many_series_query_cancels() {
         "{r:?}"
     );
 }
+
+/// `query_map` applies its function per series (on the scan's threads for raw selects) and keeps
+/// series order; aggregate queries are mapped after they complete.
+#[test]
+fn query_map_runs_per_series_in_order() {
+    let db = sim_db();
+    db.create_table("m", &[("v", ColumnType::F64)]).unwrap();
+    let mut w = db.writer();
+    for h in 0..64 {
+        for i in 0..2200 {
+            w.append(
+                "m",
+                &[("host", &format!("h{h:02}"))],
+                T0 + i * 1_000,
+                &[Value::F64(h as f64)],
+            )
+            .unwrap();
+        }
+    }
+    w.commit().unwrap();
+    let never = || false;
+    let raw = db
+        .query_map(&Query::table("m"), &never, &|b| {
+            (b.series.unwrap(), b.ts.len())
+        })
+        .unwrap();
+    assert_eq!(raw.len(), 64);
+    assert!(raw.windows(2).all(|w| w[0].0 < w[1].0), "series order");
+    assert!(raw.iter().all(|&(_, n)| n == 2200));
+    let plain: Vec<_> = db
+        .query(&Query::table("m"))
+        .unwrap()
+        .collect()
+        .into_iter()
+        .map(|b| (b.series.unwrap(), b.ts.len()))
+        .collect();
+    assert_eq!(raw, plain);
+    let q = Query::table("m").bucket(Duration::from_secs(3600), [Agg::avg("v")]);
+    let agg = db.query_map(&q, &never, &|b| b.ts.len()).unwrap();
+    assert_eq!(
+        agg,
+        db.query(&q)
+            .unwrap()
+            .collect()
+            .iter()
+            .map(|b| b.ts.len())
+            .collect::<Vec<_>>()
+    );
+}
