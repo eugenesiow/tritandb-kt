@@ -52,7 +52,15 @@ release; breaking changes are listed under each release.
   within a bucket, as Prometheus 3 does; histograms at different scales merge exactly.
   `histogram_quantile` answers classic `le` buckets and native histograms side by side. Queries
   that return histograms (`sum(rate(x[5m]))`) answer in Prometheus' `histogram`/`histograms`
-  form, which Grafana's heatmaps read. SQL functions over histograms come later.
+  form, which Grafana's heatmaps read. Also `histogram_stddev`, `histogram_stdvar`, `irate`,
+  `avg`, `*` and `/` by a scalar, and `+`/`-` between histogram series (with `on`/`ignoring`).
+- SQL and the query builder: `histogram_count(f)`, `histogram_sum(f)`, `histogram_avg(f)`,
+  `histogram_quantile(q, f)` and `histogram_fraction(lo, hi, f)` aggregate the observations a
+  histogram field recorded in each bucket or time range (`Agg::histogram_quantile` and the rest;
+  `tritan.histogram_quantile(0.9, "latency")` in Python, `histogramQuantile(0.9, 'latency')` in
+  Node). Delta series add their points; cumulative series count each change, the later point
+  alone after a reset (a fall in count or a new `start_time`). Groups merge histograms at
+  different scales exactly.
 
 ### Counters in SQL
 

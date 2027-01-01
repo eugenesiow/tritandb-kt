@@ -29,12 +29,13 @@
 //! I/O error poisons the database, which must then be reopened (its log is replayed).
 
 pub use tritan_query::{
-    Agg, AggKind, Array, CmpOp, FieldFilter, Fill, GroupBy, Query, RecordBatch, Rows, Select,
+    Agg, AggKind, Array, CmpOp, FieldFilter, Fill, GroupBy, Num, Query, RecordBatch, Rows, Select,
     TagFilter, Window, schema,
 };
 pub use tritan_storage::{
-    Buckets, ColumnType, Compaction, CompactionMode, DbStats, Error, FieldDef, Histogram, Options,
-    Precision, Result, Row, SeriesId, SyncMode, TableDef, Value, Values,
+    Buckets, ColumnType, Compaction, CompactionMode, DbStats, Error, FieldDef, FloatBuckets,
+    FloatHistogram, Histogram, Options, Precision, Result, Row, SeriesId, SyncMode, TableDef,
+    Value, Values,
 };
 
 use std::collections::HashMap;

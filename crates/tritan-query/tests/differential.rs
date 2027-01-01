@@ -376,6 +376,11 @@ fn naive(kind: AggKind, ty: ColumnType, pts: &Points) -> Vec<Cell> {
     let as_ty = |x: Option<&&(i64, u64, Value)>| x.map(|p| p.2.clone());
     match kind {
         AggKind::Increase | AggKind::Rate => unreachable!("per series, in the oracle"),
+        AggKind::HistogramCount
+        | AggKind::HistogramSum
+        | AggKind::HistogramAvg
+        | AggKind::HistogramQuantile(_)
+        | AggKind::HistogramFraction(..) => unreachable!("no histograms here"),
         AggKind::Count => vec![exact(&Some(Value::I64(pts.len() as i64)))],
         AggKind::Sum => match ty {
             ColumnType::F64 => vec![approx((!real.is_empty()).then_some(sum))],

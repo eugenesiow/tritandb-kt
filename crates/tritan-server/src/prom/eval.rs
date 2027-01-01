@@ -10,10 +10,10 @@
 //! samples in `(t - r, t]`; `rate`/`increase`/`delta` extrapolate as Prometheus does;
 //! arithmetic drops the metric name, filtering comparisons keep it.
 
-use super::hist::FHist;
 use super::parse::{AggOp, BinOp, Expr, Grouping, MatchOp, Matcher, Matching, Selector};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use tritan::FloatHistogram as FHist;
 use tritan::{Array, ColumnType, Db, Histogram, Query, TagFilter, Values};
 
 /// Labels, sorted by name.
@@ -484,10 +484,15 @@ impl Ctx<'_> {
     pub fn hist_expr(&self, e: &Expr) -> Result<Option<Vec<HSeries>>, String> {
         Ok(match e {
             Expr::Vector(sel) if self.selects_histograms(sel)? => Some(self.hist_instant(sel)?),
-            Expr::Call(name, args) if matches!(name.as_str(), "rate" | "increase") => {
+            Expr::Call(name, args) if matches!(name.as_str(), "rate" | "increase" | "irate") => {
                 match args.as_slice() {
                     [Expr::Range(sel, range)] if self.selects_histograms(sel)? => {
-                        let mut v = self.hist_range(sel, *range, name == "rate")?;
+                        let kind = match name.as_str() {
+                            "rate" => RangeKind::Rate,
+                            "increase" => RangeKind::Increase,
+                            _ => RangeKind::Irate,
+                        };
+                        let mut v = self.hist_range(sel, *range, kind)?;
                         for s in &mut v {
                             s.labels.retain(|(k, _)| k != "__name__");
                         }
@@ -497,13 +502,57 @@ impl Ctx<'_> {
                 }
             }
             Expr::Agg {
-                op: AggOp::Sum,
+                op: op @ (AggOp::Sum | AggOp::Avg),
                 param: None,
                 expr,
                 grouping,
             } => self
                 .hist_expr(expr)?
-                .map(|v| hist_sum(v, grouping, self.steps)),
+                .map(|v| hist_sum(v, grouping, self.steps, *op == AggOp::Avg)),
+            Expr::Binary {
+                op: op @ (BinOp::Mul | BinOp::Div),
+                lhs,
+                rhs,
+                ..
+            } => {
+                // A histogram times or divided by a scalar; a scalar times a histogram.
+                let (h, k) = match self.hist_expr(lhs)? {
+                    Some(h) => (h, rhs),
+                    None if *op == BinOp::Mul => match self.hist_expr(rhs)? {
+                        Some(h) => (h, lhs),
+                        None => return Ok(None),
+                    },
+                    None => return Ok(None),
+                };
+                let Val::Scalar(k) = self.eval(k)? else {
+                    return Ok(None);
+                };
+                let mut h = h;
+                for s in &mut h {
+                    s.labels.retain(|(n, _)| n != "__name__");
+                    for (i, x) in s.values.iter_mut().enumerate() {
+                        if let Some(x) = x {
+                            x.mul(if *op == BinOp::Div { 1.0 / k[i] } else { k[i] });
+                        }
+                    }
+                }
+                Some(h)
+            }
+            Expr::Binary {
+                op: op @ (BinOp::Add | BinOp::Sub),
+                lhs,
+                rhs,
+                matching,
+                ..
+            } => match (self.hist_expr(lhs)?, self.hist_expr(rhs)?) {
+                (Some(a), Some(b)) => Some(hist_binary(
+                    a,
+                    b,
+                    if *op == BinOp::Sub { -1.0 } else { 1.0 },
+                    matching,
+                )?),
+                _ => None,
+            },
             _ => None,
         })
     }
@@ -545,7 +594,13 @@ impl Ctx<'_> {
     /// `rate` or `increase` of a histogram range selector: cumulative series extrapolate as
     /// Prometheus does (a fall in count, or a new OTLP reset time, is a reset); delta series
     /// add their points.
-    fn hist_range(&self, sel: &Selector, range: i64, rate: bool) -> Result<Vec<HSeries>, String> {
+    fn hist_range(
+        &self,
+        sel: &Selector,
+        range: i64,
+        kind: RangeKind,
+    ) -> Result<Vec<HSeries>, String> {
+        let rate = kind != RangeKind::Increase;
         let from = self.start - sel.offset_ms - range + 1;
         let to = self.t(self.steps - 1) - sel.offset_ms;
         let (start, step, steps, offset) = (self.start, self.step, self.steps, sel.offset_ms);
@@ -572,6 +627,25 @@ impl Ctx<'_> {
                 }
                 values.push(if lo >= hi {
                     None
+                } else if kind == RangeKind::Irate {
+                    // The last two points: a delta point over its gap; otherwise their
+                    // difference (the last one alone after a reset), per second.
+                    let n = hi - lo;
+                    if n < 2 {
+                        None
+                    } else {
+                        let (a, b) = (hi - 2, hi - 1);
+                        let dt = (ts[b] - ts[a]) as f64 / 1000.0;
+                        let mut x = FHist::of(hs[b]);
+                        let reset = is_reset(&counts[a..=b], st.get(a..=b).unwrap_or(&[]), 1);
+                        if !delta && !reset {
+                            x.add(&FHist::of(hs[a]), -1.0);
+                        }
+                        (dt > 0.0).then(|| {
+                            x.mul(1.0 / dt);
+                            x
+                        })
+                    }
                 } else if delta {
                     let mut sum = FHist::empty();
                     for h in &hs[lo..hi] {
@@ -845,12 +919,15 @@ impl Ctx<'_> {
                 }
                 Ok(Val::Vector(out))
             }
-            "histogram_count" | "histogram_sum" | "histogram_avg" => {
+            "histogram_count" | "histogram_sum" | "histogram_avg" | "histogram_stddev"
+            | "histogram_stdvar" => {
                 n_args(1)?;
                 let f = |x: &FHist, _: usize| match name {
                     "histogram_count" => x.count,
                     "histogram_sum" => x.sum,
-                    _ => x.sum / x.count,
+                    "histogram_avg" => x.sum / x.count,
+                    "histogram_stddev" => x.stdvar().sqrt(),
+                    _ => x.stdvar(),
                 };
                 Ok(Val::Vector(
                     self.hist_expr(&args[0])?
@@ -1509,15 +1586,24 @@ fn group_key(l: &Labels, grouping: &Grouping) -> Labels {
     }
 }
 
-/// `sum` of histogram series by group, step by step.
-fn hist_sum(v: Vec<HSeries>, grouping: &Grouping, steps: usize) -> Vec<HSeries> {
-    let mut groups: BTreeMap<Labels, Vec<Option<FHist>>> = BTreeMap::new();
+/// Which range function of histograms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeKind {
+    Rate,
+    Increase,
+    Irate,
+}
+
+/// `sum` (or with `avg`, the mean) of histogram series by group, step by step.
+fn hist_sum(v: Vec<HSeries>, grouping: &Grouping, steps: usize, avg: bool) -> Vec<HSeries> {
+    let mut groups: BTreeMap<Labels, Vec<(Option<FHist>, u32)>> = BTreeMap::new();
     for s in v {
         let acc = groups
             .entry(group_key(&s.labels, grouping))
-            .or_insert_with(|| vec![None; steps]);
-        for (a, x) in acc.iter_mut().zip(s.values) {
+            .or_insert_with(|| vec![(None, 0); steps]);
+        for ((a, n), x) in acc.iter_mut().zip(s.values) {
             if let Some(x) = x {
+                *n += 1;
                 match a {
                     Some(a) => a.add(&x, 1.0),
                     None => *a = Some(x),
@@ -1527,8 +1613,71 @@ fn hist_sum(v: Vec<HSeries>, grouping: &Grouping, steps: usize) -> Vec<HSeries> 
     }
     groups
         .into_iter()
-        .map(|(labels, values)| HSeries { labels, values })
+        .map(|(labels, values)| HSeries {
+            labels,
+            values: values
+                .into_iter()
+                .map(|(x, n)| {
+                    x.map(|mut x| {
+                        if avg {
+                            x.mul(1.0 / f64::from(n));
+                        }
+                        x
+                    })
+                })
+                .collect(),
+        })
         .collect()
+}
+
+/// `a + sign · b`, series matched one to one on their labels (`on`/`ignoring` applied); the
+/// metric name is dropped. Steps where either side has no histogram have none.
+fn hist_binary(
+    a: Vec<HSeries>,
+    b: Vec<HSeries>,
+    sign: f64,
+    m: &Matching,
+) -> Result<Vec<HSeries>, String> {
+    if m.group.is_some() {
+        return Err("group_left/group_right are not supported between histograms".into());
+    }
+    let mut right: BTreeMap<Labels, HSeries> = BTreeMap::new();
+    for s in b {
+        if right.insert(signature(&s.labels, m), s).is_some() {
+            return Err("many-to-many matching between histograms".into());
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for s in a {
+        let key = signature(&s.labels, m);
+        let Some(r) = right.get(&key) else { continue };
+        if !seen.insert(key.clone()) {
+            return Err("many-to-one matching between histograms needs group_left".into());
+        }
+        let labels = match &m.on {
+            Some((true, _)) => key,
+            _ => s
+                .labels
+                .into_iter()
+                .filter(|(k, _)| k != "__name__")
+                .collect(),
+        };
+        let values = s
+            .values
+            .into_iter()
+            .zip(&r.values)
+            .map(|(x, y)| match (x, y) {
+                (Some(mut x), Some(y)) => {
+                    x.add(y, sign);
+                    Some(x)
+                }
+                _ => None,
+            })
+            .collect();
+        out.push(HSeries { labels, values });
+    }
+    Ok(out)
 }
 
 /// A float per step from each histogram series; the metric name is dropped.

@@ -110,13 +110,39 @@ pub enum AggKind {
     /// [`Increase`](AggKind::Increase) per second of the bucket, or of the query's time range
     /// without buckets.
     Rate,
+    /// Native histograms: the observations recorded in the bucket (per series, as for
+    /// [`Increase`](AggKind::Increase): a delta series' points added up, a cumulative series'
+    /// differences, a fall in count or a new `start_time` being a reset), merged over the
+    /// group. This one: their count.
+    HistogramCount,
+    /// Their sum.
+    HistogramSum,
+    /// Their mean (sum / count).
+    HistogramAvg,
+    /// Their estimated `q`-quantile, interpolated exponentially within a bucket.
+    HistogramQuantile(Num),
+    /// The estimated fraction of them between the two bounds.
+    HistogramFraction(Num, Num),
 }
+
+/// A number parameter of an aggregate, compared by its bits (so `Agg` stays `Eq`).
+#[derive(Debug, Clone, Copy)]
+pub struct Num(pub f64);
+
+impl PartialEq for Num {
+    fn eq(&self, o: &Num) -> bool {
+        self.0.to_bits() == o.0.to_bits()
+    }
+}
+
+impl Eq for Num {}
 
 /// The tag that marks OTLP delta series, whose points are increments rather than totals.
 pub const TEMPORALITY_TAG: &str = "__temporality__";
 
 impl AggKind {
-    fn name(self) -> &'static str {
+    /// The function's name, as SQL spells it.
+    pub fn name(self) -> &'static str {
         match self {
             AggKind::Count => "count",
             AggKind::Sum => "sum",
@@ -129,7 +155,24 @@ impl AggKind {
             AggKind::M4 => "m4",
             AggKind::Increase => "increase",
             AggKind::Rate => "rate",
+            AggKind::HistogramCount => "histogram_count",
+            AggKind::HistogramSum => "histogram_sum",
+            AggKind::HistogramAvg => "histogram_avg",
+            AggKind::HistogramQuantile(_) => "histogram_quantile",
+            AggKind::HistogramFraction(..) => "histogram_fraction",
         }
+    }
+
+    /// True for the native histogram aggregates.
+    pub fn is_histogram(self) -> bool {
+        matches!(
+            self,
+            AggKind::HistogramCount
+                | AggKind::HistogramSum
+                | AggKind::HistogramAvg
+                | AggKind::HistogramQuantile(_)
+                | AggKind::HistogramFraction(..)
+        )
     }
 }
 
@@ -154,7 +197,24 @@ macro_rules! agg_ctor {
 impl Agg {
     agg_ctor!(count => Count, sum => Sum, avg => Avg, min => Min, max => Max, first => First,
         last => Last, time_weighted_avg => TimeWeightedAvg, m4 => M4, increase => Increase,
-        rate => Rate);
+        rate => Rate, histogram_count => HistogramCount, histogram_sum => HistogramSum,
+        histogram_avg => HistogramAvg);
+
+    /// `histogram_quantile(q, field)`.
+    pub fn histogram_quantile(q: f64, field: impl Into<String>) -> Agg {
+        Agg {
+            kind: AggKind::HistogramQuantile(Num(q)),
+            field: field.into(),
+        }
+    }
+
+    /// `histogram_fraction(lo, hi, field)`.
+    pub fn histogram_fraction(lo: f64, hi: f64, field: impl Into<String>) -> Agg {
+        Agg {
+            kind: AggKind::HistogramFraction(Num(lo), Num(hi)),
+            field: field.into(),
+        }
+    }
 }
 
 /// How aggregated series are grouped.

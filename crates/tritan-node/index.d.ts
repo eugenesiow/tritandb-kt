@@ -119,6 +119,8 @@ export class Agg {
   private constructor()
   readonly fn: string
   readonly field: string
+  /** Numeric parameters, such as histogramQuantile's q. */
+  readonly params: readonly number[]
 }
 export function count(field: string): Agg
 export function sum(field: string): Agg
@@ -133,6 +135,16 @@ export function timeWeightedAvg(field: string): Agg
 export function increase(field: string): Agg
 /** A counter's increase per second of the bucket or time range. */
 export function rate(field: string): Agg
+/** Observations a histogram field recorded in the bucket or time range. */
+export function histogramCount(field: string): Agg
+/** Sum of the observations a histogram field recorded. */
+export function histogramSum(field: string): Agg
+/** Mean of the observations a histogram field recorded. */
+export function histogramAvg(field: string): Agg
+/** The q quantile (0 to 1) of the observations a histogram field recorded. */
+export function histogramQuantile(q: number, field: string): Agg
+/** The fraction of the observations a histogram field recorded between lo and hi. */
+export function histogramFraction(lo: number, hi: number, field: string): Agg
 
 export class Query {
   constructor(table: string)
@@ -187,5 +199,10 @@ declare const tritan: {
   timeWeightedAvg: typeof timeWeightedAvg
   increase: typeof increase
   rate: typeof rate
+  histogramCount: typeof histogramCount
+  histogramSum: typeof histogramSum
+  histogramAvg: typeof histogramAvg
+  histogramQuantile: typeof histogramQuantile
+  histogramFraction: typeof histogramFraction
 }
 export default tritan

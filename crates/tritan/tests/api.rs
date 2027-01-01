@@ -820,3 +820,146 @@ fn histogram_fields_read_back_and_count() {
     let first = Query::table("rpc").aggregate([Agg::first("latency")]);
     assert!(matches!(db.query(&first), Err(Error::Invalid(_))));
 }
+
+#[test]
+fn histogram_aggregates_count_observations() {
+    let db = sim_db();
+    db.create_table(
+        "rpc",
+        &[
+            ("latency", ColumnType::Histogram),
+            ("start_time", ColumnType::I64),
+        ],
+    )
+    .unwrap();
+    // Each 30 s step observes 1 value in (2^0.25, 2^0.5] and 2 in (2^0.5, 2^0.75], summing 5.
+    let obs = |n: u64| Histogram {
+        scale: 2,
+        count: 3 * n,
+        sum: 5.0 * n as f64,
+        positive: Buckets {
+            offset: 1,
+            counts: vec![n, 2 * n],
+        },
+        ..Histogram::default()
+    };
+    let at = |i: u64| T0 + i as i64 * 30_000;
+    let mut w = db.writer();
+    for i in 0..240u64 {
+        // a: cumulative, restarting at step 100; only its count falling tells.
+        let n = if i < 100 { i } else { i - 99 };
+        w.append(
+            "rpc",
+            &[("job", "a")],
+            at(i),
+            &[Value::from(obs(n)), Value::I64(T0)],
+        )
+        .unwrap();
+        // b: the same observations, as deltas.
+        if i > 0 {
+            w.append(
+                "rpc",
+                &[("job", "b"), ("__temporality__", "delta")],
+                at(i),
+                &[Value::from(obs(1)), Value::I64(at(i - 1))],
+            )
+            .unwrap();
+        }
+    }
+    // c: cumulative, gone after step 4; back at step 200 with a new start time and a count that
+    // does not fall, so only the start time tells the restart.
+    for i in (1..5u64).chain(200..210) {
+        let (n, start) = if i < 5 { (i, T0) } else { (i - 190, at(190)) };
+        w.append(
+            "rpc",
+            &[("job", "c")],
+            at(i),
+            &[Value::from(obs(n)), Value::I64(start)],
+        )
+        .unwrap();
+    }
+    w.commit().unwrap();
+    db.checkpoint().unwrap();
+    let hourly = |job: &str, agg: Agg, name: &str| -> Vec<Option<Value>> {
+        let q = Query::table("rpc")
+            .filter_tag("job", job)
+            .time(T0..T0 + 2 * 3_600_000)
+            .bucket(Duration::from_secs(3600), [agg]);
+        let out = db.query(&q).unwrap().collect();
+        let c = out[0].column(name).unwrap();
+        (0..out[0].len()).map(|i| c.get(i)).collect()
+    };
+    let f = |x: f64| Some(Value::F64(x));
+    for job in ["a", "b"] {
+        assert_eq!(
+            hourly(
+                job,
+                Agg::histogram_count("latency"),
+                "histogram_count(latency)"
+            ),
+            [f(357.0), f(360.0)],
+            "{job}"
+        );
+        assert_eq!(
+            hourly(job, Agg::histogram_sum("latency"), "histogram_sum(latency)"),
+            [f(595.0), f(600.0)],
+            "{job}"
+        );
+        assert_eq!(
+            hourly(job, Agg::histogram_avg("latency"), "histogram_avg(latency)"),
+            [f(5.0 / 3.0), f(5.0 / 3.0)],
+            "{job}"
+        );
+        // A third of the observations are at most 2^0.5.
+        assert_eq!(
+            hourly(
+                job,
+                Agg::histogram_fraction(0.0, 2f64.sqrt(), "latency"),
+                "histogram_fraction(0, 1.4142135623730951, latency)"
+            ),
+            [f(1.0 / 3.0), f(1.0 / 3.0)],
+            "{job}"
+        );
+    }
+    // The median, rank 1.5 of 3, is a quarter into the upper bucket, exponentially: 2^0.5625.
+    let q = hourly(
+        "b",
+        Agg::histogram_quantile(0.5, "latency"),
+        "histogram_quantile(0.5, latency)",
+    );
+    let Some(Some(Value::F64(m))) = q.first() else {
+        panic!("{q:?}")
+    };
+    assert!((m - 2f64.powf(0.5625)).abs() < 1e-12, "{m}");
+    // c: 3 changes before it left (9 observations), then 10·3 after the restart (the first
+    // point alone) plus 9 changes.
+    assert_eq!(
+        hourly(
+            "c",
+            Agg::histogram_count("latency"),
+            "histogram_count(latency)"
+        ),
+        [f(9.0), f(30.0 + 27.0)]
+    );
+    // Across the series, with count beside it.
+    let q = Query::table("rpc")
+        .time(T0..T0 + 2 * 3_600_000)
+        .bucket(
+            Duration::from_secs(3600),
+            [Agg::histogram_count("latency"), Agg::count("latency")],
+        )
+        .group_by(GroupBy::All);
+    let out = db.query(&q).unwrap().collect();
+    let c = out[0].column("histogram_count(latency)").unwrap();
+    assert_eq!((c.get(0), c.get(1)), (f(723.0), f(777.0)));
+    let n = out[0].column("count(latency)").unwrap();
+    assert_eq!(
+        (n.get(0), n.get(1)),
+        (Some(Value::I64(243)), Some(Value::I64(250)))
+    );
+    // Histogram aggregates need a histogram field, and the others refuse one.
+    let bad = Query::table("rpc").aggregate([Agg::histogram_count("start_time")]);
+    assert!(matches!(db.query(&bad), Err(Error::Invalid(_))));
+    let bad = Query::table("rpc").aggregate([Agg::sum("latency")]);
+    assert!(matches!(db.query(&bad), Err(Error::Invalid(_))));
+}

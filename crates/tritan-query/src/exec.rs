@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tritan_format::io::{Clock, Io};
-use tritan_format::{Block, Stats, Summary};
+use tritan_format::{Block, FloatHistogram, Histogram, Stats, Summary};
 use tritan_storage::{Db, IndexEntry, Row, Sources, TableDef};
 
 /// Most buckets a filled aggregate may report per group.
@@ -581,8 +581,16 @@ fn moving(src: &Array, ts: &[i64], len: i64, is_ema: bool) -> Array {
 /// Per bucket start, one summary per needed field.
 type Buckets = BTreeMap<i64, Vec<Summary>>;
 
+/// Per bucket, per histogram field read: the observations recorded in the bucket.
+type HistBuckets = BTreeMap<i64, Vec<Option<FloatHistogram>>>;
+
 /// A group of an aggregate query: its series (per-series grouping), its tags, its buckets.
-type Group = (Option<SeriesId>, Vec<(String, String)>, Buckets);
+type Group = (
+    Option<SeriesId>,
+    Vec<(String, String)>,
+    Buckets,
+    HistBuckets,
+);
 
 #[allow(clippy::too_many_arguments)]
 fn aggregate<I: Io, C: Clock>(
@@ -600,11 +608,13 @@ fn aggregate<I: Io, C: Clock>(
     let width = bucket.map(|d| units(db, d)).transpose()?;
     // The distinct fields the aggregates read, and each aggregate's index among them.
     let mut needed: Vec<(usize, ColumnType)> = Vec::new();
+    let mut hist_fields: Vec<(usize, ColumnType)> = Vec::new();
     let mut plan = Vec::new();
     for a in aggs {
         let (fid, ty) = resolve(table, &a.field)?;
         let ok = match a.kind {
             AggKind::Count => true,
+            k if k.is_histogram() => ty == ColumnType::Histogram,
             AggKind::First | AggKind::Last => {
                 matches!(ty, ColumnType::F64 | ColumnType::I64 | ColumnType::Bool)
             }
@@ -623,15 +633,25 @@ fn aggregate<I: Io, C: Clock>(
         if a.kind == AggKind::Rate && width.is_none() && (q.t0 == i64::MIN || q.t1 == i64::MAX) {
             return Err(invalid("rate needs time_bucket or a bounded time range"));
         }
-        let k = match needed.iter().position(|&(f, _)| f == fid) {
+        // Histogram aggregates index the histogram fields; the others, the summarised ones.
+        let list = if a.kind.is_histogram() {
+            &mut hist_fields
+        } else {
+            &mut needed
+        };
+        let k = match list.iter().position(|&(f, _)| f == fid) {
             Some(k) => k,
             None => {
-                needed.push((fid, ty));
-                needed.len() - 1
+                list.push((fid, ty));
+                list.len() - 1
             }
         };
         plan.push((a, k, ty));
     }
+    let start_field = table
+        .fields
+        .iter()
+        .position(|f| f.name == "start_time" && f.column_type == ColumnType::I64);
     if fill != Fill::None {
         let w = width.ok_or_else(|| invalid("fill needs a bucket"))?;
         if q.t0 == i64::MIN || q.t1 == i64::MAX {
@@ -667,20 +687,37 @@ fn aggregate<I: Io, C: Clock>(
         if cancel() {
             return Err(cancelled());
         }
-        let mut buckets = series_buckets(db, s, &needed, q.t0, q.t1, width, preds, counters)?;
-        if buckets.is_empty() {
+        let mut buckets = if needed.is_empty() {
+            Buckets::new()
+        } else {
+            series_buckets(db, s, &needed, q.t0, q.t1, width, preds, counters)?
+        };
+        let tags = tags_of(s);
+        let delta = tags
+            .iter()
+            .any(|(k, v)| k == TEMPORALITY_TAG && v == "delta");
+        let hist = if hist_fields.is_empty() {
+            HistBuckets::new()
+        } else {
+            let hf: Vec<usize> = hist_fields.iter().map(|&(f, _)| f).collect();
+            let hw = HistWindow {
+                t0: q.t0,
+                t1: q.t1,
+                width,
+                start_field,
+                delta,
+            };
+            hist_buckets(db, s, table, &hf, &hw, preds)?
+        };
+        if buckets.is_empty() && hist.is_empty() {
             continue;
         }
-        let tags = tags_of(s);
         if counters {
-            let delta = tags
-                .iter()
-                .any(|(k, v)| k == TEMPORALITY_TAG && v == "delta");
             counter_buckets(&mut buckets, delta);
         }
         match group_by {
             GroupBy::Series => {
-                groups.insert(vec![format!("{s:020}")], (Some(s), tags, buckets));
+                groups.insert(vec![format!("{s:020}")], (Some(s), tags, buckets, hist));
             }
             GroupBy::Tags(_) | GroupBy::All => {
                 let keys: &[String] = match group_by {
@@ -699,7 +736,19 @@ fn aggregate<I: Io, C: Clock>(
                 let gtags = keys.iter().cloned().zip(values.iter().cloned()).collect();
                 let g = groups
                     .entry(values)
-                    .or_insert_with(|| (None, gtags, Buckets::new()));
+                    .or_insert_with(|| (None, gtags, Buckets::new(), HistBuckets::new()));
+                for (b, hs) in hist {
+                    let acc =
+                        g.3.entry(b)
+                            .or_insert_with(|| vec![None; hist_fields.len()]);
+                    for (a, h) in acc.iter_mut().zip(hs) {
+                        match (a.as_mut(), h) {
+                            (Some(a), Some(h)) => a.add(&h, 1.0),
+                            (None, h) => *a = h,
+                            (_, None) => {}
+                        }
+                    }
+                }
                 for (b, sums) in buckets {
                     let acc = g.2.entry(b).or_insert_with(|| {
                         needed.iter().map(|&(_, ty)| Summary::empty(ty)).collect()
@@ -713,8 +762,97 @@ fn aggregate<I: Io, C: Clock>(
     }
     groups
         .into_values()
-        .map(|(series, tags, buckets)| emit(&plan, series, tags, &buckets, q, width, span, fill))
+        .map(|(series, tags, buckets, hist)| {
+            emit(&plan, series, tags, &buckets, &hist, q, width, span, fill)
+        })
         .collect()
+}
+
+/// Where histogram observations are counted: the range, the buckets, the table's
+/// `start_time` field (OTLP reset times) and whether the series is a delta series.
+struct HistWindow {
+    t0: i64,
+    t1: i64,
+    width: Option<i64>,
+    start_field: Option<usize>,
+    delta: bool,
+}
+
+/// One series' histogram observations per bucket, for each of `fields`: a delta series' points
+/// added up; a cumulative series' change from each point to the next (the later point alone
+/// after a reset: a fall in count or a new reset time), counted in the later point's bucket.
+/// Stale markers break the chain; the first point has nothing before it to differ from.
+fn hist_buckets<I: Io, C: Clock>(
+    db: &Db<I, C>,
+    s: SeriesId,
+    table: &TableDef,
+    fields: &[usize],
+    w: &HistWindow,
+    preds: &[Pred],
+) -> Result<HistBuckets> {
+    // Columns: the histograms, then start_time, then the fields filters read.
+    let mut read: Vec<(usize, ColumnType)> =
+        fields.iter().map(|&f| (f, ColumnType::Histogram)).collect();
+    let pos = |read: &mut Vec<(usize, ColumnType)>, f: usize| match read
+        .iter()
+        .position(|&(x, _)| x == f)
+    {
+        Some(i) => i,
+        None => {
+            read.push((f, table.fields[f].column_type));
+            read.len() - 1
+        }
+    };
+    let start_col = w.start_field.map(|f| pos(&mut read, f));
+    let pred_cols: Vec<usize> = preds.iter().map(|p| pos(&mut read, p.field)).collect();
+    let (ts, cols) = raw_series(db, s, &read, w.t0, w.t1)?;
+    let mut out = HistBuckets::new();
+    for (k, col) in cols.iter().take(fields.len()).enumerate() {
+        let mut prev: Option<(Histogram, i64)> = None;
+        for (i, &t) in ts.iter().enumerate() {
+            if !preds
+                .iter()
+                .zip(&pred_cols)
+                .all(|(p, &c)| passes(p, cols[c].get(i).as_ref()))
+            {
+                continue;
+            }
+            let Some(Value::Histogram(h)) = col.get(i) else {
+                continue;
+            };
+            if h.is_stale() {
+                prev = None;
+                continue;
+            }
+            let start = match start_col.map(|c| cols[c].get(i)) {
+                Some(Some(Value::I64(x))) => x,
+                _ => 0,
+            };
+            let obs = if w.delta {
+                Some(FloatHistogram::of(&h))
+            } else {
+                prev.as_ref().map(|(p, ps)| {
+                    let mut x = FloatHistogram::of(&h);
+                    let restarted = *ps != 0 && start != 0 && *ps != start;
+                    if h.count >= p.count && !restarted {
+                        x.add(&FloatHistogram::of(p), -1.0);
+                    }
+                    x
+                })
+            };
+            if let Some(obs) = obs {
+                let slot = &mut out
+                    .entry(bucket_of(t, w.width, w.t0))
+                    .or_insert_with(|| vec![None; fields.len()])[k];
+                match slot {
+                    Some(a) => a.add(&obs, 1.0),
+                    None => *slot = Some(obs),
+                }
+            }
+            prev = Some((*h, start));
+        }
+    }
+    Ok(out)
 }
 
 /// The start of the bucket of `ts` (`t0` without buckets).
@@ -988,6 +1126,16 @@ fn columns_of(a: &Agg, ty: ColumnType) -> Vec<(String, ColumnType)> {
     let one = |kind: &str, t| vec![(format!("{kind}({f})"), t)];
     match a.kind {
         AggKind::Count => one("count", ColumnType::I64),
+        AggKind::HistogramQuantile(q) => {
+            vec![(format!("histogram_quantile({}, {f})", q.0), ColumnType::F64)]
+        }
+        AggKind::HistogramFraction(lo, hi) => vec![(
+            format!("histogram_fraction({}, {}, {f})", lo.0, hi.0),
+            ColumnType::F64,
+        )],
+        AggKind::HistogramCount | AggKind::HistogramSum | AggKind::HistogramAvg => {
+            one(a.kind.name(), ColumnType::F64)
+        }
         AggKind::Avg | AggKind::TimeWeightedAvg | AggKind::Increase | AggKind::Rate => {
             one(a.kind.name(), ColumnType::F64)
         }
@@ -1054,7 +1202,12 @@ fn values_of(kind: AggKind, s: &Summary, span: Option<f64>) -> Result<Vec<Option
                     (!min.is_nan()).then_some(Value::I64(t_min)),
                     (!max.is_nan()).then_some(Value::I64(t_max)),
                 ],
-                AggKind::Count => unreachable!(),
+                AggKind::Count
+                | AggKind::HistogramCount
+                | AggKind::HistogramSum
+                | AggKind::HistogramAvg
+                | AggKind::HistogramQuantile(_)
+                | AggKind::HistogramFraction(..) => unreachable!(),
             }
         }
         (
@@ -1097,7 +1250,12 @@ fn values_of(kind: AggKind, s: &Summary, span: Option<f64>) -> Result<Vec<Option
                     ts(t_min),
                     ts(t_max),
                 ],
-                AggKind::Count => unreachable!(),
+                AggKind::Count
+                | AggKind::HistogramCount
+                | AggKind::HistogramSum
+                | AggKind::HistogramAvg
+                | AggKind::HistogramQuantile(_)
+                | AggKind::HistogramFraction(..) => unreachable!(),
             }
         }
         (AggKind::First, Stats::Bool { first, .. }) => vec![(!none).then_some(Value::Bool(first))],
@@ -1113,25 +1271,40 @@ fn emit(
     series: Option<SeriesId>,
     tags: Vec<(String, String)>,
     buckets: &Buckets,
+    hist: &HistBuckets,
     q: &Query,
     width: Option<i64>,
     span: Option<f64>,
     fill: Fill,
 ) -> Result<RecordBatch> {
     let starts: Vec<i64> = match (fill, width) {
-        (Fill::None, _) | (_, None) => buckets.keys().copied().collect(),
+        (Fill::None, _) | (_, None) => buckets
+            .keys()
+            .chain(hist.keys())
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect(),
         (_, Some(w)) => {
             let (b0, b1) = (bucket_of(q.t0, Some(w), 0), bucket_of(q.t1, Some(w), 0));
             let n = (b1 - b0) / w + 1;
             (0..n).map(|k| b0 + k * w).collect()
         }
     };
-    let present: Vec<bool> = starts.iter().map(|b| buckets.contains_key(b)).collect();
+    let present: Vec<bool> = starts
+        .iter()
+        .map(|b| buckets.contains_key(b) || hist.contains_key(b))
+        .collect();
     let (mut names, mut columns) = (Vec::new(), Vec::new());
     for &(a, k, ty) in plan {
         let cols = columns_of(a, ty);
         let mut arrays: Vec<Array> = cols.iter().map(|&(_, t)| Array::new(t)).collect();
         for b in &starts {
+            if a.kind.is_histogram() {
+                let h = hist.get(b).and_then(|hs| hs[k].as_ref());
+                arrays[0].push(h.and_then(|h| hist_value(a.kind, h)));
+                continue;
+            }
             match buckets.get(b) {
                 Some(sums) => {
                     for (arr, v) in arrays.iter_mut().zip(values_of(a.kind, &sums[k], span)?) {
@@ -1153,6 +1326,19 @@ fn emit(
         names,
         columns,
     })
+}
+
+/// A histogram aggregate's value (null where it is undefined, such as a quantile of nothing).
+fn hist_value(kind: AggKind, h: &FloatHistogram) -> Option<Value> {
+    let x = match kind {
+        AggKind::HistogramCount => h.count,
+        AggKind::HistogramSum => h.sum,
+        AggKind::HistogramAvg => h.sum / h.count,
+        AggKind::HistogramQuantile(q) => h.quantile(q.0),
+        AggKind::HistogramFraction(lo, hi) => h.fraction(lo.0, hi.0),
+        _ => return None,
+    };
+    (!x.is_nan()).then_some(Value::F64(x))
 }
 
 /// Fills the rows of buckets without data.

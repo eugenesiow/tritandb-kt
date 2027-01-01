@@ -250,6 +250,16 @@ describe('queries', () => {
     await db.close()
   })
 
+  test('histogram aggregates reach the engine', async () => {
+    const db = await weather()
+    const q = tritan.histogramQuantile(0.9, 'temp')
+    assert.deepEqual([q.fn, q.field, q.params], ['histogram_quantile', 'temp', [0.9]])
+    for (const a of [q, tritan.histogramFraction(0, Infinity, 'temp'), tritan.histogramAvg('temp')]) {
+      await assert.rejects(db.query(Query.table('weather').aggregate(a)), code('TRITAN_INVALID'))
+    }
+    assert.throws(() => Query.table('weather').aggregate(tritan.histogramQuantile('0.9', 'temp')), TypeError)
+  })
+
   test('builder matches SQL', async () => {
     const db = await weather()
     const q = Query.table('weather').where({ station: 'A' }).time(0, 3_600_000)

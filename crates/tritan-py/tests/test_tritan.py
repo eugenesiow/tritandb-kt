@@ -247,6 +247,17 @@ class Queries(Base):
         with self.assertRaises(tritan.InvalidError):
             tritan.Query("weather").filter("temp", "~", 1.0)
 
+    def test_histogram_aggregates(self):
+        self.assertEqual(repr(tritan.histogram_quantile(0.9, "lat")),
+                         'tritan.histogram_quantile(0.9, "lat")')
+        self.assertEqual(repr(tritan.histogram_fraction(0, 2.5, "lat")),
+                         'tritan.histogram_fraction(0.0, 2.5, "lat")')
+        self.assertEqual(repr(tritan.histogram_count("lat")), 'tritan.histogram_count("lat")')
+        # They reach the engine, which wants a histogram field.
+        for agg in (tritan.histogram_sum("temp"), tritan.histogram_quantile(0.5, "temp")):
+            with self.assertRaisesRegex(tritan.InvalidError, "histogram"):
+                self.db.query(tritan.Query("weather").aggregate(agg))
+
     def test_builder_fill_and_windows(self):
         self.db.write_lp("gap v=1 0\ngap v=3 7200000000000")
         q = tritan.Query("gap").time(0, 3 * 3_600_000).bucket("1h", tritan.avg("v")).fill("linear")

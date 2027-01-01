@@ -19,20 +19,14 @@ pub(crate) struct PyAgg {
 #[pymethods]
 impl PyAgg {
     fn __repr__(&self) -> String {
-        let name = match self.agg.kind {
-            AggKind::Count => "count",
-            AggKind::Sum => "sum",
-            AggKind::Avg => "avg",
-            AggKind::Min => "min",
-            AggKind::Max => "max",
-            AggKind::First => "first",
-            AggKind::Last => "last",
-            AggKind::TimeWeightedAvg => "time_weighted_avg",
-            AggKind::M4 => "m4",
-            AggKind::Increase => "increase",
-            AggKind::Rate => "rate",
-        };
-        format!("tritan.{name}({:?})", self.agg.field)
+        let f = &self.agg.field;
+        match self.agg.kind {
+            AggKind::HistogramQuantile(q) => format!("tritan.histogram_quantile({:?}, {f:?})", q.0),
+            AggKind::HistogramFraction(lo, hi) => {
+                format!("tritan.histogram_fraction({:?}, {:?}, {f:?})", lo.0, hi.0)
+            }
+            k => format!("tritan.{}({f:?})", k.name()),
+        }
     }
 }
 
@@ -48,6 +42,8 @@ macro_rules! agg_fns {
         /// Adds the aggregate functions to the module.
         pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
             $(m.add_function(wrap_pyfunction!($name, m)?)?;)*
+            m.add_function(wrap_pyfunction!(histogram_quantile, m)?)?;
+            m.add_function(wrap_pyfunction!(histogram_fraction, m)?)?;
             Ok(())
         }
     };
@@ -65,6 +61,25 @@ agg_fns! {
     m4 => m4: "First, last, min and max per bucket (M4 downsampling for charts).",
     increase => increase: "A counter's increase: restarts count from zero; deltas are summed.",
     rate => rate: "A counter's increase per second of the bucket or time range.",
+    histogram_count => histogram_count: "Observations a histogram field recorded in the bucket.",
+    histogram_sum => histogram_sum: "Sum of the observations a histogram field recorded.",
+    histogram_avg => histogram_avg: "Mean of the observations a histogram field recorded.",
+}
+
+/// The `q` quantile (0 to 1) of the observations a histogram field recorded.
+#[pyfunction]
+fn histogram_quantile(q: f64, field: String) -> PyAgg {
+    PyAgg {
+        agg: Agg::histogram_quantile(q, field),
+    }
+}
+
+/// The fraction of the observations a histogram field recorded between `lo` and `hi`.
+#[pyfunction]
+fn histogram_fraction(lo: f64, hi: f64, field: String) -> PyAgg {
+    PyAgg {
+        agg: Agg::histogram_fraction(lo, hi, field),
+    }
 }
 
 /// Tag filters from a dict: a value means `=`, a list or tuple of values means `IN` (or, with

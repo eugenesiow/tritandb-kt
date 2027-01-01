@@ -68,6 +68,12 @@ fn time(j: &Json, per_second: i64) -> Result<i64> {
 fn agg(j: &Json) -> Result<Agg> {
     let a = arr(j, "aggregate")?;
     let field = s(arg(a, 1, "aggregate field")?, "aggregate field")?.to_owned();
+    // Parameters follow the field: ["histogram_quantile", "latency", {"f64": 0.9}].
+    let num = |i: usize| match value(arg(a, i, "aggregate parameter")?)? {
+        Value::F64(x) => Ok(x),
+        Value::I64(x) => Ok(x as f64),
+        _ => Err(bad("aggregate parameter", &a[i])),
+    };
     Ok(match s(arg(a, 0, "aggregate")?, "aggregate")? {
         "count" => Agg::count(field),
         "sum" => Agg::sum(field),
@@ -80,6 +86,11 @@ fn agg(j: &Json) -> Result<Agg> {
         "m4" => Agg::m4(field),
         "increase" => Agg::increase(field),
         "rate" => Agg::rate(field),
+        "histogram_count" => Agg::histogram_count(field),
+        "histogram_sum" => Agg::histogram_sum(field),
+        "histogram_avg" => Agg::histogram_avg(field),
+        "histogram_quantile" => Agg::histogram_quantile(num(2)?, field),
+        "histogram_fraction" => Agg::histogram_fraction(num(2)?, num(3)?, field),
         other => return Err(invalid(format!("unknown aggregate {other:?}"))),
     })
 }

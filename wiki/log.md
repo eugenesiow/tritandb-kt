@@ -225,3 +225,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2027-01-01] build | Native histograms, stage 3: PromQL
 - `histogram_quantile`, `histogram_count`, `histogram_sum`, `histogram_avg` and `histogram_fraction` over native histograms, with `rate`/`increase` (delta and cumulative, exact resets) and `sum` by group; histogram results in Prometheus' JSON form. Delta, cumulative and restarted copies agree exactly. SQL functions over histograms are next. [[otlp-metrics-design]] §7.
+
+## [2027-01-01] build | Native histograms, stage 4: remaining functions
+- PromQL `histogram_stddev`/`stdvar`, `irate`, `avg`, scalar `*`/`/`, and `+`/`-` between histogram series. SQL/builder/binding aggregates `histogram_count`/`sum`/`avg`/`quantile(q, f)`/`fraction(lo, hi, f)`, delta- and reset-aware. Query-time histogram math moved to `tritan-format` so both share it. Mutation checks of the reset rules fail the new test. [[otlp-metrics-design]] §7.

@@ -34,7 +34,7 @@ pub use db::{CompactedDay, Compaction, CompactionPlan, Db, DbStats, Row, Sources
 pub use record::Batch;
 pub use tritan_format::ColumnType;
 pub use tritan_format::index::IndexEntry;
-pub use tritan_format::{Block, Buckets, Column, Histogram, Values};
+pub use tritan_format::{Block, Buckets, Column, FloatBuckets, FloatHistogram, Histogram, Values};
 
 use std::fmt;
 use std::time::Duration;

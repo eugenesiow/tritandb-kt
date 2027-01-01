@@ -24,7 +24,7 @@ pub mod segment;
 pub mod summary;
 
 pub use block::{Block, BlockMeta, Column, ColumnMeta, ColumnType, Values};
-pub use histogram::{Buckets, Histogram};
+pub use histogram::{Buckets, FloatBuckets, FloatHistogram, Histogram};
 pub use summary::{HistStats, Stats, Summary};
 
 use std::fmt;

@@ -943,6 +943,34 @@ fn promql_reads_native_histograms() {
             ("shop/c".into(), 12.0)
         ]
     );
+    // avg, scalar products and quotients, irate, and + / − between matched histograms.
+    each(
+        &format!("histogram_count(avg by (job) (increase({x}[1m])))"),
+        24.0,
+    );
+    let avg = by_job(&format!("histogram_count(avg(increase({x}[1m])))"));
+    assert!(close(avg[0].1, 24.0), "{avg:?}");
+    each(&format!("histogram_count(increase({x}[1m]) * 2)"), 48.0);
+    each(&format!("histogram_count(2 * increase({x}[1m]))"), 48.0);
+    each(&format!("histogram_count(increase({x}[1m]) / 4)"), 6.0);
+    each(&format!("histogram_count(irate({x}[1m]))"), 0.4);
+    let diff = by_job(&format!(
+        r#"histogram_count(increase({x}{{job="shop/a"}}[1m]) - ignoring(job) increase({x}{{job="shop/c"}}[1m]))"#
+    ));
+    assert_eq!(diff.len(), 1);
+    assert!(close(diff[0].1, 0.0), "{diff:?}");
+    assert_eq!(diff[0].0, "shop/a", "the left side's labels");
+    let both = by_job(&format!(
+        r#"histogram_sum(increase({x}{{job="shop/a"}}[1m]) + on(instance) increase({x}{{job="shop/b"}}[1m]))"#
+    ));
+    assert!(close(both[0].1, 120.0), "{both:?}");
+    // Observations at bucket midpoints √2, √8 and √32 (6, 12 and 6 of them), mean 2.5.
+    let var = (6.0 * (2f64.sqrt() - 2.5).powi(2)
+        + 12.0 * (8f64.sqrt() - 2.5).powi(2)
+        + 6.0 * (32f64.sqrt() - 2.5).powi(2))
+        / 24.0;
+    each(&format!("histogram_stdvar(increase({x}[1m]))"), var);
+    each(&format!("histogram_stddev(increase({x}[1m]))"), var.sqrt());
     // Functions of classic histograms still work beside these; floats give nothing.
     assert!(by_job(&format!("histogram_count(rate({x}_count[1m]))")).is_empty());
     // Histogram results, as Prometheus' API shows them.

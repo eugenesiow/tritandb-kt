@@ -107,9 +107,10 @@ function duration(d) {
 
 /** An aggregate over one field, made by count(), avg(), ... */
 class Agg {
-  constructor(fn, field) {
+  constructor(fn, field, params = []) {
     this.fn = fn
     this.field = field
+    this.params = Object.freeze(params)
     Object.freeze(this)
   }
 }
@@ -119,11 +120,19 @@ for (const fn of ['count', 'sum', 'avg', 'min', 'max', 'first', 'last', 'm4', 'i
   aggregates[fn] = (field) => new Agg(fn, field)
 }
 aggregates.timeWeightedAvg = (field) => new Agg('time_weighted_avg', field)
+aggregates.histogramCount = (field) => new Agg('histogram_count', field)
+aggregates.histogramSum = (field) => new Agg('histogram_sum', field)
+aggregates.histogramAvg = (field) => new Agg('histogram_avg', field)
+aggregates.histogramQuantile = (q, field) => new Agg('histogram_quantile', field, [q])
+aggregates.histogramFraction = (lo, hi, field) => new Agg('histogram_fraction', field, [lo, hi])
 
 function aggArgs(aggs) {
   return aggs.map((a) => {
     if (!(a instanceof Agg)) throw new TypeError('expected aggregates such as avg("temp")')
-    return [a.fn, a.field]
+    return [a.fn, a.field, ...a.params.map((p) => {
+      if (typeof p !== 'number') throw new TypeError(`${a.fn}: expected a number, got ${typeof p}`)
+      return typed(p)
+    })]
   })
 }
 

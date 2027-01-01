@@ -12,7 +12,6 @@
 //!   answers, for clients such as Grafana that probe them.
 
 pub mod eval;
-pub mod hist;
 pub mod parse;
 pub mod remote;
 
@@ -427,7 +426,7 @@ fn query(req: &Request, st: &State, range: bool, cancel: &dyn Fn() -> bool) -> R
                         r#"{{"metric":{},"histogram":[{},{}]}}"#,
                         labels_json(&h.labels),
                         fmt_time(start),
-                        x.to_json(fmt_value)
+                        x.to_prometheus_json(fmt_value)
                     )
                 })
             }));
@@ -486,8 +485,9 @@ fn query(req: &Request, st: &State, range: bool, cancel: &dyn Fn() -> bool) -> R
                         .iter()
                         .enumerate()
                         .filter_map(|(i, x)| {
-                            x.as_ref()
-                                .map(|x| format!("[{},{}]", fmt_time(t(i)), x.to_json(fmt_value)))
+                            x.as_ref().map(|x| {
+                                format!("[{},{}]", fmt_time(t(i)), x.to_prometheus_json(fmt_value))
+                            })
                         })
                         .collect();
                     format!(

@@ -35,7 +35,7 @@ use regex_lite::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use tritan::{
-    Agg, AggKind, CmpOp, ColumnType, FieldDef, FieldFilter, Fill, GroupBy, Query, Select,
+    Agg, AggKind, CmpOp, ColumnType, FieldDef, FieldFilter, Fill, GroupBy, Num, Query, Select,
     TagFilter, Value, Window,
 };
 
@@ -529,6 +529,15 @@ impl P<'_> {
         }
     }
 
+    /// A numeric constant, as a float.
+    fn number(&mut self) -> Result<f64, String> {
+        match self.literal()? {
+            Value::F64(x) => Ok(x),
+            Value::I64(x) => Ok(x as f64),
+            v => Err(format!("expected a number, found {v:?}")),
+        }
+    }
+
     /// A constant: a number (integer or decimal, optionally negative), a string, or a boolean.
     fn literal(&mut self) -> Result<Value, String> {
         let neg = self.sym("-");
@@ -811,6 +820,9 @@ impl P<'_> {
             "m4" => AggKind::M4,
             "increase" => AggKind::Increase,
             "rate" => AggKind::Rate,
+            "histogram_count" => AggKind::HistogramCount,
+            "histogram_sum" => AggKind::HistogramSum,
+            "histogram_avg" => AggKind::HistogramAvg,
             _ => return None,
         })
     }
@@ -848,6 +860,22 @@ impl P<'_> {
                 } else {
                     Window::Ema { field, tau: d }
                 }));
+            }
+            if lower == "histogram_quantile" || lower == "histogram_fraction" {
+                let mut args = vec![self.number()?];
+                self.expect(",")?;
+                if lower == "histogram_fraction" {
+                    args.push(self.number()?);
+                    self.expect(",")?;
+                }
+                let field = self.ident()?;
+                self.expect(")")?;
+                let kind = match args[..] {
+                    [q] => AggKind::HistogramQuantile(Num(q)),
+                    [lo, hi] => AggKind::HistogramFraction(Num(lo), Num(hi)),
+                    _ => unreachable!(),
+                };
+                return Ok(Item::Agg(kind, field));
             }
             let kind = P::agg_kind(&name).ok_or_else(|| format!("unknown function {name}"))?;
             let field = if self.sym("*") {
@@ -1688,6 +1716,51 @@ mod tests {
             r#"{"count":7,"sum":2.5,"min":null,"max":4.0,"scale":-1,"zero_threshold":0.0,"zero_count":1,"positive":{"offset":-2,"counts":[2,4]},"negative":{"offset":0,"counts":[]}}"#
         );
         assert_eq!(histogram_json(&tritan::Histogram::stale()), None);
+    }
+
+    #[test]
+    fn histogram_functions() {
+        let schema = |_: &str| {
+            Ok(TableInfo {
+                fields: vec![FieldDef {
+                    name: "lat".into(),
+                    column_type: ColumnType::Histogram,
+                }],
+                tags: BTreeMap::new(),
+            })
+        };
+        let c = |sql: &str| compile(sql, &Params::new(), &schema, 1000, 1_000_000);
+        let p = c(
+            "SELECT histogram_quantile(0.9, lat), histogram_fraction(-1, 2.5, lat) AS f, \
+                   HISTOGRAM_COUNT(lat), histogram_sum(lat), histogram_avg(lat) FROM t",
+        )
+        .unwrap();
+        let Select::Aggregate { aggs, .. } = &p.query.select else {
+            panic!("{:?}", p.query.select)
+        };
+        assert_eq!(
+            aggs,
+            &[
+                Agg::histogram_quantile(0.9, "lat"),
+                Agg::histogram_fraction(-1.0, 2.5, "lat"),
+                Agg::histogram_count("lat"),
+                Agg::histogram_sum("lat"),
+                Agg::histogram_avg("lat"),
+            ]
+        );
+        let names: Vec<&str> = p.columns.iter().map(OutCol::name).collect();
+        assert_eq!(
+            names,
+            [
+                "histogram_quantile(0.9, lat)",
+                "f",
+                "histogram_count(lat)",
+                "histogram_sum(lat)",
+                "histogram_avg(lat)"
+            ]
+        );
+        assert!(c("SELECT histogram_quantile('x', lat) FROM t").is_err());
+        assert!(c("SELECT histogram_fraction(1, lat) FROM t").is_err());
     }
 
     #[test]

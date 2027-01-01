@@ -258,7 +258,7 @@ Until now, other languages reach TritanDB only through the server: Python and No
 - **Native histogram type** (owner's decision, 2026-12-30), shared by OTel exponential histograms and Prometheus native histograms (remote write 2.0, which skips them today):
   - each series' histograms are stored at one scale per block, and a block is sealed when the scale changes, so storage is exact;
   - the block summary is the merged histogram, so quantiles over settled data are answered from summaries;
-  - PromQL `histogram_quantile`/`histogram_count`/`histogram_sum`/`histogram_fraction` on native histograms, matching SQL functions, and Arrow and JSON output shapes.
+  - PromQL `histogram_quantile`/`histogram_count`/`histogram_sum`/`histogram_fraction` on native histograms, matching SQL functions (built 2027-01-01), and Arrow and JSON output shapes.
   - *Gate:* exact round trips from OTLP and remote write 2.0; answers match Prometheus on the same data; quantiles over whole blocks do no disk reads.
 - **Gate:** object-storage shipping loses no data under crash tests (DST). Measure the day-close re-sort's write amplification against its query gain; this closes open decision 3.
 
