@@ -108,9 +108,10 @@ fn type_of(s: &str) -> Result<ColumnType> {
         "i64" | "int" => ColumnType::I64,
         "bool" => ColumnType::Bool,
         "str" | "string" => ColumnType::Str,
+        "histogram" => ColumnType::Histogram,
         _ => {
             return Err(invalid(format!(
-                "field type {s:?}: expected \"f64\", \"i64\", \"bool\" or \"str\""
+                "field type {s:?}: expected \"f64\", \"i64\", \"bool\", \"str\" or \"histogram\""
             )));
         }
     })

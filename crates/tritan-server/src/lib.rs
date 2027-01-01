@@ -43,7 +43,7 @@ pub mod compact;
 pub mod http;
 pub mod influx;
 pub mod ingest;
-pub mod json;
+pub use tritan_sql::json;
 pub mod metrics;
 pub mod otlp;
 pub mod output;

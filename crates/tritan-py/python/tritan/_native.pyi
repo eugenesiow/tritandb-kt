@@ -7,8 +7,10 @@ from typing import Any, Iterator, Literal, Mapping, Sequence
 
 Time = int | str | datetime.datetime | Any  # int = database units; Any covers numpy.datetime64
 Interval = str | datetime.timedelta
-FieldType = Literal["f64", "i64", "bool", "str", "float", "int"]
-FieldValue = float | int | bool | str | None
+FieldType = Literal["f64", "i64", "bool", "str", "float", "int", "histogram"]
+# A histogram field takes a dict shaped like query results print it (count, sum, min, max,
+# scale, zero_threshold, zero_count, positive and negative as {"offset", "counts"}), or its JSON.
+FieldValue = float | int | bool | str | Mapping[str, Any] | None
 
 class Warning(Exception): ...
 class Error(Exception): ...

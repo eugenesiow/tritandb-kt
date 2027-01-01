@@ -20,14 +20,23 @@ use std::sync::{Arc, Mutex};
 use tritan::{ColumnSlice, ColumnType, FieldColumn, Value};
 use tritan_sql::ingest::{convert_ts, ensure_schema};
 
-fn positions(db: &tritan::Db, table: &str) -> PyResult<HashMap<String, usize>> {
-    tritan_sql::ingest::positions(db, table).map_err(engine_err)
+/// A table's fields: name -> (position, type), empty if there is no such table.
+fn positions(db: &tritan::Db, table: &str) -> PyResult<HashMap<String, (usize, ColumnType)>> {
+    Ok(db
+        .table(table)
+        .map_err(engine_err)?
+        .map(|d| d.fields)
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(i, f)| (f.name, (i, f.column_type)))
+        .collect())
 }
 
 struct State {
     w: tritan::Writer,
-    /// Field names -> positions, per table, as last read from the catalog.
-    fields: HashMap<String, HashMap<String, usize>>,
+    /// Field names -> (position, type), per table, as last read from the catalog.
+    fields: HashMap<String, HashMap<String, (usize, ColumnType)>>,
 }
 
 /// Buffers points and commits them as one atomic batch. As a context manager, it commits on
@@ -95,13 +104,18 @@ impl Writer {
                 known.insert(table.to_owned(), positions(&self.db.db, table)?);
                 at = known.get(table).and_then(|p| p.get(&name)).copied();
             }
-            let at = at.ok_or_else(|| {
+            let (at, ty) = at.ok_or_else(|| {
                 InvalidError::new_err(format!("table {table:?} has no field {name:?}"))
             })?;
             if row.len() <= at {
                 row.resize(at + 1, None);
             }
-            row[at] = convert::value(&v)?;
+            row[at] = if ty == ColumnType::Histogram {
+                convert::histogram(&v)
+                    .map_err(|e| InvalidError::new_err(format!("field {name:?}: {e}")))?
+            } else {
+                convert::value(&v)?
+            };
         }
         let tags: Vec<(&str, &str)> = tag_pairs
             .iter()

@@ -12,6 +12,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 use std::time::Duration;
 use tritan::Value;
+use tritan_sql::json::Json;
 use tritan_sql::timefmt::{parse_duration, parse_rfc3339};
 
 const NS: i128 = 1_000_000_000;
@@ -143,6 +144,68 @@ pub(crate) fn value(v: &Bound<'_, PyAny>) -> PyResult<Option<Value>> {
         "a field value must be a float, int, bool, str or None, not {}",
         v.get_type().name()?
     )))
+}
+
+/// A histogram field's value: a dict in the shape query results print (`count`, `sum`, `min`,
+/// `max`, `scale`, `zero_threshold`, `zero_count`, `positive`/`negative` with `offset` and
+/// `counts`), that JSON as a string, or `None`. NaN, like None, means unknown.
+pub(crate) fn histogram(v: &Bound<'_, PyAny>) -> Result<Option<Value>, String> {
+    if v.is_none() {
+        return Ok(None);
+    }
+    let h = if let Ok(s) = v.cast::<PyString>() {
+        tritan_sql::histogram_from_json(s.to_str().map_err(|e| e.to_string())?)?
+    } else if v.is_instance_of::<PyDict>() {
+        tritan_sql::histogram_of(&to_json(v, 0)?)?
+    } else {
+        return Err(format!(
+            "a histogram must be a dict or its JSON, not {}",
+            v.get_type().name().map_err(|e| e.to_string())?
+        ));
+    };
+    Ok(Some(Value::from(h)))
+}
+
+/// A Python value as JSON (dicts, lists and tuples, ints, floats, strings, bools, None).
+fn to_json(v: &Bound<'_, PyAny>, depth: usize) -> Result<Json, String> {
+    if depth > 8 {
+        return Err("a histogram nests too deep".into());
+    }
+    Ok(if v.is_none() {
+        Json::Null
+    } else if let Ok(b) = v.cast::<PyBool>() {
+        Json::Bool(b.is_true())
+    } else if v.is_instance_of::<PyInt>() {
+        match v.extract::<i64>() {
+            Ok(i) => Json::Int(i),
+            Err(_) => return Err(format!("integer {v} exceeds the i64 range")),
+        }
+    } else if let Ok(f) = v.cast::<PyFloat>() {
+        let x = f.value();
+        if x.is_nan() { Json::Null } else { Json::Num(x) }
+    } else if let Ok(s) = v.cast::<PyString>() {
+        Json::Str(s.to_str().map_err(|e| e.to_string())?.to_owned())
+    } else if let Ok(d) = v.cast::<PyDict>() {
+        let mut m = Vec::with_capacity(d.len());
+        for (k, x) in d.iter() {
+            let k: String = k
+                .extract()
+                .map_err(|_| "histogram keys must be strings".to_owned())?;
+            m.push((k, to_json(&x, depth + 1)?));
+        }
+        Json::Obj(m)
+    } else if v.is_instance_of::<PyList>() || v.is_instance_of::<PyTuple>() {
+        let mut a = Vec::new();
+        for x in v.try_iter().map_err(|e| e.to_string())? {
+            a.push(to_json(&x.map_err(|e| e.to_string())?, depth + 1)?);
+        }
+        Json::Arr(a)
+    } else {
+        return Err(format!(
+            "unexpected {} in a histogram",
+            v.get_type().name().map_err(|e| e.to_string())?
+        ));
+    })
 }
 
 /// A bound parameter: a field value, or an aware datetime (a time in database units).

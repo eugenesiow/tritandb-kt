@@ -1,14 +1,37 @@
 // Types for tritandb, the Node.js binding of TritanDB.
 
 export type Precision = 's' | 'ms' | 'us' | 'ns'
-export type FieldType = 'f64' | 'i64' | 'bool' | 'str'
+export type FieldType = 'f64' | 'i64' | 'bool' | 'str' | 'histogram'
 export type ColumnKind = 'timestamp' | 'str' | 'f64' | 'i64' | 'bool'
 /** A bigint or number (database units; numbers must be safe integers), a Date, or RFC 3339. */
 export type Time = bigint | number | Date | string
 /** A string ("15m", "1h", "1 day") or a number of milliseconds. */
 export type Interval = string | number
-/** Numbers are f64 (or i64 for an i64 field, when a safe integer); bigints are i64. */
-export type FieldValue = number | bigint | boolean | string | null | undefined
+/** Buckets of one sign: counts[i] is bucket offset + i. */
+export interface HistogramBuckets {
+  offset?: number
+  counts?: number[]
+}
+/**
+ * An exponential histogram, in the shape query results print it (as JSON text). Bucket i
+ * covers (2^(i·2^-scale), 2^((i+1)·2^-scale)]. Missing or null sum, min and max are unknown.
+ */
+export interface Histogram {
+  count: number
+  scale: number
+  sum?: number | null
+  min?: number | null
+  max?: number | null
+  zero_threshold?: number
+  zero_count?: number
+  positive?: HistogramBuckets
+  negative?: HistogramBuckets
+}
+/**
+ * Numbers are f64 (or i64 for an i64 field, when a safe integer); bigints are i64. A histogram
+ * field takes a Histogram or its JSON text.
+ */
+export type FieldValue = number | bigint | boolean | string | Histogram | null | undefined
 export type Param = string | number | bigint | boolean | Date
 
 export interface OpenOptions {

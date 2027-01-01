@@ -250,6 +250,38 @@ describe('queries', () => {
     await db.close()
   })
 
+  test('histograms: write, read back, aggregate', async () => {
+    const db = await open(path, { precision: 'ms' })
+    await db.createTable('rpc', { lat: 'histogram', v: 'f64' })
+    // n steps of 1 observation in (2^0.25, 2^0.5] and 2 in (2^0.5, 2^0.75], each summing 5.
+    const obs = (n) => ({ count: 3 * n, sum: 5 * n, min: NaN, scale: 2, positive: { offset: 1, counts: [n, 2 * n] } })
+    await db.transaction((w) => {
+      for (let i = 1; i <= 3; i++) w.append('rpc', { job: 'a' }, i * 1000, { lat: obs(i) })
+    })
+    const text = (await db.query(Query.table('rpc').fields('lat'))).getRows()[0].lat
+    assert.deepEqual(JSON.parse(text).positive, { offset: 1, counts: [1, 2] })
+    assert.equal(JSON.parse(text).min, null)
+    // What a query returns can be written back.
+    await db.transaction((w) => {
+      w.append('rpc', { job: 'a' }, 4000, { lat: obs(4) })
+      w.append('rpc', { job: 'b' }, 1000, { lat: text })
+    })
+    assert.equal((await db.query(Query.table('rpc').where({ job: 'b' }).fields('lat'))).getRows()[0].lat, text)
+    const r = (await db.query(Query.table('rpc').where({ job: 'a' }).aggregate(
+      tritan.histogramCount('lat'), tritan.histogramFraction(0, Math.SQRT2, 'lat'), tritan.histogramQuantile(0.5, 'lat'),
+    ))).getRows()[0]
+    assert.equal(r['histogram_count(lat)'], 9)
+    assert.ok(Math.abs(r['histogram_fraction(0, 1.4142135623730951, lat)'] - 1 / 3) < 1e-12)
+    assert.ok(Math.abs(r['histogram_quantile(0.5, lat)'] - 2 ** 0.5625) < 1e-12)
+    const w = db.writer()
+    for (const bad of [{ scale: 2 }, { count: 1, scale: 99 }, { count: 1, scale: 2, x: 1 }, 'not json', 3.5]) {
+      assert.throws(() => w.append('rpc', null, 0, { lat: bad }), code('TRITAN_INVALID'), JSON.stringify(bad))
+    }
+    assert.throws(() => w.append('rpc', null, 0, { v: obs(1) }), code('TRITAN_INVALID'))
+    w.rollback()
+    await db.close()
+  })
+
   test('histogram aggregates reach the engine', async () => {
     const db = await weather()
     const q = tritan.histogramQuantile(0.9, 'temp')

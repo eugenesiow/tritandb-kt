@@ -145,9 +145,10 @@ pub(crate) fn type_of(s: &str) -> PyResult<ColumnType> {
         "i64" | "int" => ColumnType::I64,
         "bool" => ColumnType::Bool,
         "str" => ColumnType::Str,
+        "histogram" => ColumnType::Histogram,
         _ => {
             return Err(InvalidError::new_err(format!(
-                "field type {s:?}: expected \"f64\", \"i64\", \"bool\" or \"str\""
+                "field type {s:?}: expected \"f64\", \"i64\", \"bool\", \"str\" or \"histogram\""
             )));
         }
     })

@@ -3,6 +3,7 @@ Polars run only when those are installed."""
 
 import datetime as dt
 import importlib.util
+import json
 import subprocess
 import sys
 import sysconfig
@@ -443,6 +444,49 @@ class WithPolars(Base):
         self.assertEqual(out["station"].to_list(), ["KLAS", "KSFO"])
         self.assertEqual(pl.DataFrame(self.db.sql("SELECT temp FROM weather")).height, 2)
 
+
+def obs(n):
+    """n steps of 1 observation in (2^0.25, 2^0.5] and 2 in (2^0.5, 2^0.75], each summing 5."""
+    return {"count": 3 * n, "sum": 5.0 * n, "min": float("nan"), "scale": 2,
+            "positive": {"offset": 1, "counts": [n, 2 * n]}}
+
+
+class Histograms(Base):
+    def test_write_read_and_aggregate(self):
+        self.db.create_table("rpc", {"lat": "histogram"})
+        with self.db.writer() as w:
+            for i in range(1, 4):
+                w.append("rpc", {"job": "a"}, time=T0_MS + i * 1000, fields={"lat": obs(i)})
+        rows = self.db.query(tritan.Query("rpc").fields("lat")).fetchall()
+        text = rows[0][-1]
+        self.assertEqual(json.loads(text)["positive"], {"offset": 1, "counts": [1, 2]})
+        # What a query returns can be written back.
+        with self.db.writer() as w:
+            w.append("rpc", {"job": "a"}, time=T0_MS + 4000, fields={"lat": obs(4)})
+            w.append("rpc", {"job": "b"}, time=T0_MS + 1000, fields={"lat": text})
+        self.assertEqual(self.db.query(tritan.Query("rpc").where(job="b").fields("lat"))
+                         .fetchall()[0][-1], text)
+        q = tritan.Query("rpc").where(job="a").aggregate(
+            tritan.histogram_count("lat"), tritan.histogram_sum("lat"),
+            tritan.histogram_fraction(0, 2 ** 0.5, "lat"), tritan.histogram_quantile(0.5, "lat"))
+        (_, count, total, frac, median), = self.db.query(q).fetchall()
+        self.assertEqual((count, total), (9.0, 15.0))
+        self.assertAlmostEqual(frac, 1 / 3)
+        self.assertAlmostEqual(median, 2 ** 0.5625)
+        sql = self.db.sql("SELECT histogram_count(lat) FROM rpc WHERE job = 'a'").fetchall()
+        self.assertEqual(sql, [(9.0,)])
+
+    def test_bad_histograms_are_refused(self):
+        self.db.create_table("rpc", {"lat": "histogram", "v": "f64"})
+        w = self.db.writer()
+        for bad in ({"scale": 2}, {"count": 1, "scale": 99}, {"count": 1, "scale": 2, "x": 1},
+                    "not json", 3.5, {"count": 1, "scale": 2, "positive": {"counts": [-1]}}):
+            with self.assertRaises(tritan.InvalidError, msg=repr(bad)):
+                w.append("rpc", time=T0_MS, fields={"lat": bad})
+        with self.assertRaises(TypeError):
+            w.append("rpc", time=T0_MS, fields={"v": obs(1)})
+        w.append("rpc", time=T0_MS, fields={"lat": None, "v": 1.0})
+        w.commit()
 
 if __name__ == "__main__":
     unittest.main()

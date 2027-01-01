@@ -1,4 +1,4 @@
-//! A small JSON reader (RFC 8259), for request bodies.
+//! A small JSON reader (RFC 8259), for request bodies and histogram values.
 
 /// A JSON value.
 #[derive(Debug, Clone, PartialEq)]

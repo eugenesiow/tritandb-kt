@@ -3,6 +3,19 @@
 All crates in the workspace share one version. Versions before 1.0 may break the API in any minor
 release; breaking changes are listed under each release.
 
+## Unreleased
+
+- Prometheus remote read returns native histograms, in Prometheus' bucket layout, beside float
+  series.
+- The Python and Node packages write histogram fields: create them with type `"histogram"`, and
+  give `Writer.append` a dict (Python) or object (Node) in the shape queries return
+  (`count`, `scale`, and optionally `sum`, `min`, `max`, `zero_threshold`, `zero_count`,
+  `positive` and `negative` with `offset` and `counts`), or that JSON as text, so values read
+  back can be written again. Invalid histograms are refused. Columnar and Arrow writes do not
+  take histograms yet.
+- `tritan_sql::histogram_from_json` reads that JSON; the JSON reader moved from `tritan-server`
+  to `tritan-sql` (`tritan_server::json` still works).
+
 ## 0.3.0 (2027-01-01)
 
 ### OpenTelemetry metrics

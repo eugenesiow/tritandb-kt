@@ -401,7 +401,7 @@ class Writer {
    * (numbers are f64 unless the field is i64; bigints are i64). Missing fields are null.
    */
   append(table, tags, time, fields) {
-    runSync(() => this.#native.append(table, tags ?? null, units(time, this.#perSecond), fields))
+    runSync(() => this.#native.append(table, tags ?? null, units(time, this.#perSecond), histograms(fields)))
   }
 
   /** Commits the buffered points; resolves to the commit's log sequence number. */
@@ -418,6 +418,19 @@ class Writer {
   get length() {
     return this.#native.length
   }
+}
+
+/** Fields with histogram objects sent as their JSON (NaN, unknown, becomes null). */
+function histograms(fields) {
+  if (fields === null || typeof fields !== 'object') return fields
+  let out = fields
+  for (const [k, v] of Object.entries(fields)) {
+    if (v !== null && typeof v === 'object' && !(v instanceof Date)) {
+      if (out === fields) out = { ...fields }
+      out[k] = JSON.stringify(v)
+    }
+  }
+  return out
 }
 
 const TYPED_INT = [Int8Array, Int16Array, Int32Array, Uint8Array, Uint16Array, Uint32Array]

@@ -27,6 +27,7 @@
 
 pub mod handle;
 pub mod ingest;
+pub mod json;
 pub mod lp;
 pub mod timefmt;
 
@@ -994,6 +995,106 @@ pub fn histogram_json(h: &tritan::Histogram) -> Option<String> {
     ))
 }
 
+/// Reads a histogram from the JSON [`histogram_json`] prints, so values read back can be
+/// written again. `count` and `scale` are required; a missing or null `sum`, `min` or `max` is
+/// unknown, and missing zero-bucket fields and sides are empty. Unknown members are errors.
+/// The result is validated as a write would.
+pub fn histogram_from_json(s: &str) -> Result<tritan::Histogram, String> {
+    let j = json::parse(s).ok_or("a histogram must be a JSON object")?;
+    histogram_of(&j)
+}
+
+/// A whole number from JSON, in `T`'s range.
+fn json_int<T: TryFrom<i64>>(j: &json::Json, what: &str) -> Result<T, String> {
+    let bad = || format!("histogram {what}: expected a whole number in range, got {j:?}");
+    match *j {
+        json::Json::Int(i) => T::try_from(i).map_err(|_| bad()),
+        _ => Err(bad()),
+    }
+}
+
+/// [`histogram_from_json`] on a parsed value.
+pub fn histogram_of(j: &json::Json) -> Result<tritan::Histogram, String> {
+    use json::Json;
+    let Json::Obj(members) = j else {
+        return Err("a histogram must be a JSON object".into());
+    };
+    let num = |k: &str| -> Result<f64, String> {
+        match j.get(k) {
+            None | Some(Json::Null) => Ok(f64::NAN),
+            Some(v) => v
+                .as_f64()
+                .ok_or_else(|| format!("histogram {k}: expected a number or null, got {v:?}")),
+        }
+    };
+    let side = |k: &str| -> Result<tritan::Buckets, String> {
+        let Some(v) = j.get(k) else {
+            return Ok(tritan::Buckets::default());
+        };
+        let Json::Obj(m) = v else {
+            return Err(format!(
+                "histogram {k}: expected {{\"offset\", \"counts\"}}"
+            ));
+        };
+        if let Some((n, _)) = m.iter().find(|(n, _)| n != "offset" && n != "counts") {
+            return Err(format!("histogram {k}: unknown member {n:?}"));
+        }
+        let counts = match v.get("counts") {
+            None => Vec::new(),
+            Some(Json::Arr(xs)) => xs
+                .iter()
+                .map(|x| json_int::<u64>(x, &format!("{k} count")))
+                .collect::<Result<_, _>>()?,
+            Some(x) => {
+                return Err(format!(
+                    "histogram {k}.counts: expected an array, got {x:?}"
+                ));
+            }
+        };
+        Ok(tritan::Buckets {
+            offset: v
+                .get("offset")
+                .map_or(Ok(0), |x| json_int(x, &format!("{k} offset")))?,
+            counts,
+        })
+    };
+    const KNOWN: [&str; 9] = [
+        "count",
+        "sum",
+        "min",
+        "max",
+        "scale",
+        "zero_threshold",
+        "zero_count",
+        "positive",
+        "negative",
+    ];
+    if let Some((n, _)) = members.iter().find(|(n, _)| !KNOWN.contains(&n.as_str())) {
+        return Err(format!("histogram: unknown member {n:?}"));
+    }
+    let req = |k: &str| j.get(k).ok_or_else(|| format!("histogram: missing {k:?}"));
+    let zero_threshold = num("zero_threshold")?;
+    let h = tritan::Histogram {
+        scale: json_int(req("scale")?, "scale")?,
+        count: json_int(req("count")?, "count")?,
+        sum: num("sum")?,
+        min: num("min")?,
+        max: num("max")?,
+        zero_threshold: if zero_threshold.is_nan() {
+            0.0
+        } else {
+            zero_threshold
+        },
+        zero_count: j
+            .get("zero_count")
+            .map_or(Ok(0), |x| json_int(x, "zero_count"))?,
+        positive: side("positive")?,
+        negative: side("negative")?,
+    };
+    h.validate()?;
+    Ok(h)
+}
+
 /// The rows to output, as (batch, row) in output order, after ORDER BY, OFFSET and LIMIT.
 pub fn row_order(plan: &Plan, batches: &[tritan::RecordBatch]) -> Vec<(usize, usize)> {
     let mut rows: Vec<(usize, usize)> = batches
@@ -1716,6 +1817,39 @@ mod tests {
             r#"{"count":7,"sum":2.5,"min":null,"max":4.0,"scale":-1,"zero_threshold":0.0,"zero_count":1,"positive":{"offset":-2,"counts":[2,4]},"negative":{"offset":0,"counts":[]}}"#
         );
         assert_eq!(histogram_json(&tritan::Histogram::stale()), None);
+    }
+
+    #[test]
+    fn histograms_read_back_from_json() {
+        let h = tritan::Histogram {
+            scale: -1,
+            count: 7,
+            sum: 2.5,
+            max: 4.0,
+            zero_count: 1,
+            positive: tritan::Buckets {
+                offset: -2,
+                counts: vec![2, 4],
+            },
+            ..tritan::Histogram::default()
+        };
+        let text = histogram_json(&h).unwrap();
+        let back = histogram_from_json(&text).unwrap();
+        assert_eq!(histogram_json(&back).unwrap(), text);
+        // The least a histogram needs.
+        let h = histogram_from_json(r#"{"count": 0, "scale": 3}"#).unwrap();
+        assert!(h.sum.is_nan() && h.positive.counts.is_empty());
+        for bad in [
+            "[]",
+            r#"{"scale": 3}"#,
+            r#"{"count": 1.5, "scale": 3}"#,
+            r#"{"count": -1, "scale": 3}"#,
+            r#"{"count": 1, "scale": 3, "positve": {}}"#,
+            r#"{"count": 1, "scale": 3, "positive": {"counts": [1, "2"]}}"#,
+            r#"{"count": 1, "scale": 21}"#,
+        ] {
+            assert!(histogram_from_json(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

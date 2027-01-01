@@ -28,10 +28,15 @@ fn parse_time(s: &str, per_second: i64) -> Result<i64> {
 }
 
 /// A value for a field of type `ty`: a JS number may fill an i64 field when it is a safe
-/// integer; otherwise the types must agree.
+/// integer; a histogram field takes the histogram's JSON (JavaScript sends objects as JSON
+/// text); otherwise the types must agree.
 fn field_value(name: &str, ty: ColumnType, p: Param) -> Result<Value> {
     let v = crate::result::value_of(p)?;
     Ok(match (ty, v) {
+        (ColumnType::Histogram, Value::Str(s)) => Value::from(
+            tritan_sql::histogram_from_json(&s)
+                .map_err(|e| invalid(format!("field {name:?}: {e}")))?,
+        ),
         (ColumnType::I64, Value::F64(x)) => {
             if x.fract() != 0.0 || x.abs() > SAFE {
                 return Err(invalid(format!(
