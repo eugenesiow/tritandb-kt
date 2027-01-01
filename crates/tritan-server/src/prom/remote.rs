@@ -97,7 +97,7 @@ fn varint(b: &[u8], mut i: usize) -> Option<(u64, usize)> {
 }
 
 /// A protobuf field: number and value.
-enum Field<'a> {
+pub(crate) enum Field<'a> {
     Varint(u64),
     Fixed64(u64),
     Bytes(&'a [u8]),
@@ -105,7 +105,7 @@ enum Field<'a> {
 }
 
 /// Iterates over the fields of a message.
-struct Fields<'a> {
+pub(crate) struct Fields<'a> {
     b: &'a [u8],
     i: usize,
 }
@@ -163,11 +163,11 @@ impl<'a> Iterator for Fields<'a> {
     }
 }
 
-fn fields(b: &[u8]) -> Fields<'_> {
+pub(crate) fn fields(b: &[u8]) -> Fields<'_> {
     Fields { b, i: 0 }
 }
 
-fn utf8(b: &[u8]) -> Result<String, String> {
+pub(crate) fn utf8(b: &[u8]) -> Result<String, String> {
     String::from_utf8(b.to_vec()).map_err(|_| "protobuf: string is not UTF-8".to_owned())
 }
 
@@ -292,7 +292,7 @@ pub fn snappy_frame(data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+pub(crate) fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
     loop {
         let b = (v & 0x7f) as u8;
         v >>= 7;
@@ -304,7 +304,7 @@ fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
     }
 }
 
-fn pb_bytes(out: &mut Vec<u8>, field: u64, b: &[u8]) {
+pub(crate) fn pb_bytes(out: &mut Vec<u8>, field: u64, b: &[u8]) {
     pb_varint(out, field << 3 | 2);
     pb_varint(out, b.len() as u64);
     out.extend_from_slice(b);

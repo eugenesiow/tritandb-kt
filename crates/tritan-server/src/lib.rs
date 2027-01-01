@@ -23,6 +23,8 @@
 //!   statements, `SHOW` metadata) and, for one `SELECT`, `/api/v3/query_influxql` with the SQL
 //!   endpoint's formats.
 //!
+//! OpenTelemetry: OTLP/HTTP metrics (protobuf or JSON) on `POST /v1/metrics`; see [`otlp`].
+//!
 //! Prometheus: remote write 1.0 and 2.0 on `POST /api/v1/write`, and the query API
 //! (`/api/v1/query`, `query_range`, `series`, `labels`, `label/<name>/values`) over a PromQL
 //! subset; see [`prom`].
@@ -43,6 +45,7 @@ pub mod influx;
 pub mod ingest;
 pub mod json;
 pub mod metrics;
+pub mod otlp;
 pub mod output;
 pub mod prom;
 
@@ -79,6 +82,8 @@ pub struct Config {
     /// `None` compacts only on request. Open the database with `CompactionMode::Manual` so
     /// that checkpoints do not also compact on the writer's thread.
     pub compaction_interval: Option<Duration>,
+    /// OTLP naming and resource attributes.
+    pub otlp: otlp::OtlpConfig,
 }
 
 impl Default for Config {
@@ -90,6 +95,7 @@ impl Default for Config {
             max_body: 64 << 20,
             idle_timeout: Duration::from_secs(60),
             compaction_interval: Some(Duration::from_secs(300)),
+            otlp: otlp::OtlpConfig::default(),
         }
     }
 }
@@ -101,6 +107,7 @@ pub(crate) struct State {
     metrics: Arc<Metrics>,
     precision: Precision,
     max_body: usize,
+    otlp: otlp::OtlpConfig,
 }
 
 /// A running server.
@@ -135,6 +142,7 @@ impl Server {
             metrics,
             precision,
             max_body: cfg.max_body,
+            otlp: cfg.otlp.clone(),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = Arc::clone(&stop);
@@ -281,6 +289,10 @@ fn route_whole(req: &Request, st: &State) -> Response {
                 "tritan-".to_owned() + env!("CARGO_PKG_VERSION"),
             )
             .with("X-Influxdb-Build", "TritanDB"),
+        ("POST", "/v1/metrics" | "/api/v1/otlp/v1/metrics") => otlp::handle(req, st),
+        (_, "/v1/metrics" | "/api/v1/otlp/v1/metrics") => {
+            Response::text(405, "use POST\n").with("Allow", "POST")
+        }
         ("GET" | "HEAD", "/health") => Response::json(200, r#"{"status":"pass"}"#),
         ("POST", "/api/v1/admin/compact") => admin_compact(req, st),
         (_, "/api/v1/admin/compact") => Response::text(405, "use POST\n").with("Allow", "POST"),

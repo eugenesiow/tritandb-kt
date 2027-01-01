@@ -253,6 +253,7 @@ Until now, other languages reach TritanDB only through the server: Python and No
 - Parquet export.
 - Shipping sealed blocks to object storage (feature-gated): content-hashed keys, a persisted cursor, and nothing deleted locally until it has been shipped ([[edge-cloud-sync]], [[object-storage-tiering]]).
 - MQTT subscriber, OTLP ingest, and Arrow buffer compression (LZ4/zstd). OTLP design: [[otlp-metrics-design]] (both temporalities stored as-is, temporality-aware `rate`/`increase`, OTLP over HTTP only).
+  - **OTLP ingest built (2027-01-01):** gauges, sums, explicit histograms and summaries over HTTP; delta-aware PromQL `rate`/`increase`/`irate`; exponential histograms refused visibly until the native type lands. Details and departures in [[otlp-metrics-design]] §7.
 - **Native histogram type** (owner's decision, 2026-12-30), shared by OTel exponential histograms and Prometheus native histograms (remote write 2.0, which skips them today):
   - each series' histograms are stored at one scale per block, and a block is sealed when the scale changes, so storage is exact;
   - the block summary is the merged histogram, so quantiles over settled data are answered from summaries;

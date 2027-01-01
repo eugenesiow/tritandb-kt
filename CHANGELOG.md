@@ -3,6 +3,32 @@
 All crates in the workspace share one version. Versions before 1.0 may break the API in any minor
 release; breaking changes are listed under each release.
 
+## Unreleased
+
+### OpenTelemetry metrics
+
+- `tritan-server` accepts OTLP metrics over HTTP on `POST /v1/metrics` (also
+  `/api/v1/otlp/v1/metrics`, Prometheus' path), in protobuf or JSON, gzip allowed. Point an
+  OpenTelemetry Collector's `otlphttp` exporter or an SDK's `http/protobuf` exporter at the
+  server. gRPC is not supported; put a Collector in front of gRPC-only senders.
+- Names follow Prometheus' OTLP conventions, so OTLP and remote-write data share tables and
+  PromQL: `http.server.duration` in `s` becomes `http_server_duration_seconds`, monotonic sums
+  gain `_total`, and attribute names become `http_method`. `service.name` becomes `job`,
+  `service.instance.id` becomes `instance`, and the other resource attributes go to
+  `target_info`. `--otlp-promote` adds resource attributes to every point;
+  `--otlp-translation none` keeps names as sent.
+- Both temporalities are stored as sent, with no conversion state. Delta sums and histograms
+  carry `__temporality__="delta"`, and PromQL's `rate`, `increase` and `irate` sum their points,
+  so a delta and a cumulative copy of a counter give the same answers. Each point also keeps
+  its reset time in `start_time`.
+- Explicit-bucket histograms are stored as one row per point, not one series per bucket. PromQL
+  reads the buckets as `<name>_bucket{le="..."}`, so `histogram_quantile` works unchanged.
+  Summaries read as `<name>{quantile="..."}`.
+- Exponential histograms are refused and counted in the response's partial success, not
+  dropped silently. Native histograms are planned.
+- Per point, OTLP ingest is as fast as line protocol with one value per line (3.3M values/s
+  against 2.7M on a laptop, 100 hosts × 10 gauges).
+
 ## 0.2.5 (2026-12-31)
 
 ### Faster queries

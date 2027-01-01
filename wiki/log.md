@@ -208,3 +208,7 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 - Branch `perf/query`: parallel series scan sized by work, sharded block cache, columnar PromQL samples, parallel JSON output. TSBS devops on m6id.4xlarge: double-groupby-all 83 → 12 ms (VictoriaMetrics 15 ms), double-groupby-5 34 → 7.7 ms (7.7); load and memory unchanged. Bench driver gained `PROFILE` (perf) and `+cacheN` systems. [[benchmark-environment]] §7.
 - Lesson: never edit the driver script while it runs (bash reads it by offset; one campaign died of it).
 - Later: `Db::query_map` fuses scan, conversion and windows; every TSBS devops query type is now at or ahead of VictoriaMetrics (double-groupby-all 10 ms against 13.7). [[benchmark-environment]] §7.
+
+## [2027-01-01] build | OTLP metrics ingest (M6, branch feat/otlp)
+- `POST /v1/metrics` (protobuf and JSON) with Prometheus naming, `job`/`instance`/`target_info`, both temporalities stored as sent, and delta-aware `rate`/`increase`/`irate`. Explicit histograms are one wide row per point, read in PromQL as `_bucket{le}`. Exponential histograms are refused through partial success. [[otlp-metrics-design]] §7.
+- Measured: per point, OTLP ingest (3.3M values/s) keeps pace with line protocol at one value per line (2.7M). Mutation check: turning off the delta dispatch fails both delta tests.

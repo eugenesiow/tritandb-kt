@@ -455,14 +455,18 @@ fn matching_series(req: &Request, st: &State, required: bool) -> Result<Vec<Labe
     }
     let mut out: BTreeSet<Labels> = BTreeSet::new();
     let metrics = eval::metric_names(&st.db).map_err(|e| error(500, "internal", &e))?;
-    for (name, table, _, _) in metrics {
+    for m in metrics {
         let series = st
             .db
-            .series_list(&table, &[])
+            .series_list(&m.table, &[])
             .map_err(|e| error(500, "internal", &e.to_string()))?;
         for (_, tags) in series {
             let mut labels = tags;
-            labels.push(("__name__".into(), name.clone()));
+            labels.push(("__name__".into(), m.name.clone()));
+            if let Some((k, v)) = &m.label {
+                labels.retain(|(n, _)| n != k);
+                labels.push(((*k).into(), v.clone()));
+            }
             labels.sort();
             let get = |k: &str| {
                 labels

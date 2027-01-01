@@ -3,6 +3,7 @@
 use std::process::ExitCode;
 use std::time::Duration;
 use tritan::{CompactionMode, Db, Options, Precision, SyncMode};
+use tritan_server::otlp::Translation;
 use tritan_server::{Config, Server};
 
 #[cfg(feature = "mimalloc")]
@@ -31,6 +32,11 @@ OPTIONS:
     --queue <n>              Write requests queued before 429 [default: 64]
     --max-connections <n>    Open connections before 503 [default: 512]
     --max-body-mb <n>        Largest request body [default: 64]
+    --otlp-translation <mode>
+                             prometheus | none: OTLP metric and attribute names [default:
+                             prometheus] (http.server.duration in s -> http_server_duration_seconds)
+    --otlp-promote <attrs>   Comma-separated OTLP resource attributes that become tags of every
+                             point, e.g. k8s.namespace.name,deployment.environment [default: none]
     -h, --help               Print this help
     -V, --version            Print the version
 
@@ -113,6 +119,21 @@ fn parse() -> Result<Option<(String, Options, Config)>, String> {
             "--queue" => cfg.queue = num(val()?)? as usize,
             "--max-connections" => cfg.max_connections = num(val()?)? as usize,
             "--max-body-mb" => cfg.max_body = (num(val()?)? as usize) << 20,
+            "--otlp-translation" => {
+                cfg.otlp.translation = match val()?.as_str() {
+                    "prometheus" => Translation::Prometheus,
+                    "none" => Translation::None,
+                    v => return Err(format!("--otlp-translation: bad mode {v:?}")),
+                }
+            }
+            "--otlp-promote" => {
+                cfg.otlp.promote = val()?
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
             _ => return Err(format!("unknown option {a:?} (see --help)")),
         }
     }

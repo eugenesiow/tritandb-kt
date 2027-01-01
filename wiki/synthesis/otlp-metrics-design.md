@@ -3,7 +3,7 @@ title: OTLP metrics in TritanDB (temporality, performance, recommendation)
 type: synthesis
 tags: [otlp, opentelemetry, temporality, ingestion, counters, histograms, design, plan]
 sources: [ingestion-protocols, rebuild-plan, zone-maps, downsampling-and-rollups, https://opentelemetry.io/docs/specs/otel/metrics/data-model/, https://prometheus.io/docs/guides/opentelemetry/, https://github.com/prometheus/proposals/pull/48, https://docs.victoriametrics.com/victoriametrics/integrations/opentelemetry/, https://docs.greptime.com/user-guide/ingest-data/for-observability/opentelemetry/, https://www.elastic.co/docs/manage-data/data-store/data-streams/metric-temporality, https://clickhouse.com/docs/clickstack/ingesting-data/schemas, https://docs.datadoghq.com/opentelemetry/guide/otlp_delta_temporality/, https://docs.newrelic.com/docs/data-apis/understand-data/metric-data/cumulative-metrics/, https://community.dynatrace.com/t5/Troubleshooting/How-to-set-up-OpenTelemetry-metrics-with-delta-temporality/ta-p/269292, https://grafana.com/blog/opentelemetry-metrics-a-guide-to-delta-vs-cumulative-temporality-trade-offs/]
-updated: 2026-12-30
+updated: 2027-01-01
 ---
 
 # OTLP metrics in TritanDB
@@ -198,6 +198,19 @@ The original OTel name and unit are kept in table metadata, so tools can show th
 - Delta `increase` over settled data does no disk reads.
 - Ingest throughput is within 1.5× of line protocol per point.
 - Measure the size of a wide histogram against the series-per-bucket layout.
+
+## 7. Implementation (2027-01-01, branch `feat/otlp`)
+Built in `crates/tritan-server/src/otlp.rs`, with PromQL changes in `prom/eval.rs`; tests in `crates/tritan-server/tests/otlp.rs`.
+
+- **Built:** `POST /v1/metrics` and Prometheus' path `/api/v1/otlp/v1/metrics`, protobuf and JSON, gzip, hand-written decoders (no new dependencies). Gauges, sums, explicit histograms and summaries. Prometheus naming (`UnderscoreEscapingWithSuffixes`, checked against `prometheus/otlptranslator`) or `--otlp-translation none`. `job`/`instance`, `target_info` and `--otlp-promote`. Partial success with `rejected_data_points`, 429 + `Retry-After`, errors as `google.rpc.Status`. "No recorded value" points become stale markers.
+- **Queries:** `rate`, `increase` and `irate` sum delta points (GreptimeDB's definition; no extrapolation). Wide rows are read as `<name>_bucket{le}` and `<name>{quantile}`, and matchers on `le`/`quantile` pick fields, so `histogram_quantile` works unchanged. `start_time` is hidden from metric listings.
+- **Departures from §4, and why:**
+  - Only **delta** streams are tagged (`__temporality__="delta"`). Cumulative streams carry no tag, so they are exactly the series remote write stores, and Prometheus queries and dashboards see no new label.
+  - Monotonic sums gain `_total` **in both temporalities** (Prometheus adds it only to cumulative ones), so a delta and a cumulative copy share one table.
+  - `value` is always f64, even for integer sums, so OTLP and remote-write data never conflict on the field's type.
+  - Bucket bounds and quantiles live in **field names** (`le_0.5`, `quantile_0.99`), not table metadata: the catalog has no metadata, and schema-on-write adds fields when bounds change.
+- **Measured (laptop, 100 hosts × 10 gauges, 4 clients):** OTLP protobuf 3.2–3.4M values/s, 42 bytes/value on the wire. Line protocol with one value per line (the same series shape) 2.7–2.8M values/s, 89 bytes/value. Line protocol with 10 fields per line 15M values/s: that is the denser row model, not faster parsing. The gate "within 1.5× of line protocol per point" is met.
+- **Not yet:** exact cumulative resets from `start_time` (the value-decrease heuristic still applies); SQL `increase`/`rate`; the reset-adjusted counter summary; native (exponential) histograms, which are refused visibly; the gate's end-to-end OTel demo and the comparison with VictoriaMetrics.
 
 ## Relevance to a lightweight TSDB
 - **Adopt:** store-as-is with temporality in the identity (Elasticsearch, GreptimeDB), exact resets from start time, OTLP over HTTP only, and Prometheus-compatible naming with `target_info`.

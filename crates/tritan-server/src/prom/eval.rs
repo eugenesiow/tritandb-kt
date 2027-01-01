@@ -183,16 +183,27 @@ impl Ctx<'_> {
         let mut out = Vec::new();
         let loaded = AtomicUsize::new(0);
         // The selected metrics, per table: one columnar query per table reads them all.
-        let mut tables: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
-        for (metric, table, field, _) in resolve(self.db, &sel.matchers)? {
-            tables.entry(table).or_default().push((metric, field));
+        let mut tables: BTreeMap<String, Vec<MetricRef>> = BTreeMap::new();
+        for m in resolve(self.db, &sel.matchers)? {
+            // Matchers on a wide row's label (`le`, `quantile`) pick its fields.
+            if let Some((k, v)) = &m.label
+                && !sel.matchers.iter().all(|x| x.label != *k || x.matches(v))
+            {
+                continue;
+            }
+            tables.entry(m.table.clone()).or_default().push(m);
         }
-        let tag_matchers: Vec<&Matcher> = sel
-            .matchers
-            .iter()
-            .filter(|m| m.label != "__name__")
-            .collect();
         for (table, metrics) in tables {
+            let tag_matchers: Vec<&Matcher> = sel
+                .matchers
+                .iter()
+                .filter(|m| {
+                    m.label != "__name__"
+                        && !metrics
+                            .iter()
+                            .any(|r| r.label.as_ref().is_some_and(|(k, _)| *k == m.label))
+                })
+                .collect();
             let Some(def) = self.db.table(&table).map_err(|e| e.to_string())? else {
                 continue;
             };
@@ -232,7 +243,7 @@ impl Ctx<'_> {
             }
             let mut q = Query::table(&table)
                 .time(self.ms_to_units(from)..=self.ms_to_units(to))
-                .fields(metrics.iter().map(|(_, f)| def.fields[*f].name.clone()));
+                .fields(metrics.iter().map(|m| def.fields[m.field].name.clone()));
             for (i, m) in tag_matchers.iter().enumerate() {
                 if all_have[i]
                     && let Some(vs) = values.remove(m.label.as_str())
@@ -262,13 +273,17 @@ impl Ctx<'_> {
                     Arc::new(b.ts.iter().map(|&t| units_to_ms(t, per_second)).collect());
                 let tags = b.tags;
                 let mut got = Vec::new();
-                for ((metric, _), col) in metrics.iter().zip(b.columns) {
+                for (m, col) in metrics.iter().zip(b.columns) {
                     let samples = samples_of(&ts, col);
                     if samples.is_empty() {
                         continue;
                     }
                     let mut labels: Labels = tags.clone();
-                    labels.push(("__name__".into(), metric.clone()));
+                    labels.push(("__name__".into(), m.name.clone()));
+                    if let Some((k, v)) = &m.label {
+                        labels.retain(|(n, _)| n != k);
+                        labels.push(((*k).into(), v.clone()));
+                    }
                     labels.sort();
                     got.extend(g(labels, samples));
                 }
@@ -322,6 +337,18 @@ impl Ctx<'_> {
 
     /// Applies `f` to the samples of each window `(t - range, t]` of a range selector.
     fn over_range(&self, e: &Expr, f: &WindowFn<'_>, keep_name: bool) -> Result<Val, String> {
+        self.over_range_by(e, f, None, keep_name)
+    }
+
+    /// As [`over_range`](Self::over_range), with `delta` instead of `f` for OTLP delta series
+    /// (tagged `__temporality__="delta"`), whose points are increments rather than totals.
+    fn over_range_by(
+        &self,
+        e: &Expr,
+        f: &WindowFn<'_>,
+        delta: Option<&WindowFn<'_>>,
+        keep_name: bool,
+    ) -> Result<Val, String> {
         let Expr::Range(sel, range) = e else {
             return Err("expected a range vector (e.g. x[5m])".into());
         };
@@ -330,6 +357,10 @@ impl Ctx<'_> {
         let (start, step, steps, offset) = (self.start, self.step, self.steps, sel.offset_ms);
         let range = *range;
         let series = self.select_map(sel, from, to, &|labels, mut samples| {
+            let f = match delta {
+                Some(d) if is_delta(&labels) => d,
+                _ => f,
+            };
             if samples.vs.iter().any(|&v| is_stale(v)) {
                 let (ts, vs) = samples
                     .ts
@@ -395,11 +426,26 @@ impl Ctx<'_> {
             n_args(1)?;
             self.over_range(&args[0], f, keep)
         };
+        // Counters that also read OTLP delta series: the increase is the sum of the points.
+        let counter_fn = |f: &WindowFn<'_>, delta: &WindowFn<'_>| {
+            n_args(1)?;
+            self.over_range_by(&args[0], f, Some(delta), false)
+        };
         match name {
-            "rate" => range_fn(&|t, v, a, b| extrapolated(t, v, a, b, true, true), false),
-            "increase" => range_fn(&|t, v, a, b| extrapolated(t, v, a, b, true, false), false),
+            "rate" => counter_fn(
+                &|t, v, a, b| extrapolated(t, v, a, b, true, true),
+                &|_, v, a, b| Some(v.iter().sum::<f64>() / ((b - a) as f64 / 1000.0)),
+            ),
+            "increase" => counter_fn(
+                &|t, v, a, b| extrapolated(t, v, a, b, true, false),
+                &|_, v, _, _| Some(v.iter().sum()),
+            ),
+            "irate" => counter_fn(&|t, v, _, _| instant_delta(t, v, true), &|t, v, _, _| {
+                let n = v.len();
+                let dt = (t[n - 1] - t[n.checked_sub(2)?]) as f64 / 1000.0;
+                (dt > 0.0).then(|| v[n - 1] / dt)
+            }),
             "delta" => range_fn(&|t, v, a, b| extrapolated(t, v, a, b, false, false), false),
-            "irate" => range_fn(&|t, v, _, _| instant_delta(t, v, true), false),
             "idelta" => range_fn(&|t, v, _, _| instant_delta(t, v, false), false),
             "changes" => range_fn(
                 &|_, v, _, _| {
@@ -745,26 +791,40 @@ impl Ctx<'_> {
     }
 }
 
-/// The (metric name, table, field index, type) pairs a selector's `__name__` matchers select.
-fn resolve(
-    db: &Db,
-    matchers: &[Matcher],
-) -> Result<Vec<(String, String, usize, ColumnType)>, String> {
+/// A metric: a numeric field of a table, under its PromQL name, with the label a wide OTLP
+/// row adds (`le` for a histogram bucket, `quantile` for a summary quantile).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetricRef {
+    /// PromQL name.
+    pub name: String,
+    /// Table.
+    pub table: String,
+    /// Field index.
+    pub field: usize,
+    /// Extra label.
+    pub label: Option<(&'static str, String)>,
+}
+
+/// The metrics a selector's `__name__` matchers select.
+fn resolve(db: &Db, matchers: &[Matcher]) -> Result<Vec<MetricRef>, String> {
     let names: Vec<&Matcher> = matchers.iter().filter(|m| m.label == "__name__").collect();
     // A plain name: look it up directly.
     if let Some(m) = names.iter().find(|m| m.op == MatchOp::Eq) {
-        let Some(hit) = resolve_name(db, &m.value)? else {
-            return Ok(Vec::new());
-        };
-        return Ok(if names.iter().all(|m| m.matches(&hit.0)) {
-            vec![hit]
-        } else {
-            Vec::new()
-        });
+        let hits = resolve_name(db, &m.value)?;
+        return Ok(
+            if hits
+                .iter()
+                .all(|h| names.iter().all(|m| m.matches(&h.name)))
+            {
+                hits
+            } else {
+                Vec::new()
+            },
+        );
     }
     Ok(metric_names(db)?
         .into_iter()
-        .filter(|(n, ..)| names.iter().all(|m| m.matches(n)))
+        .filter(|h| names.iter().all(|m| m.matches(&h.name)))
         .collect())
 }
 
@@ -877,56 +937,64 @@ fn numeric(t: ColumnType) -> bool {
     t != ColumnType::Str
 }
 
-/// Every metric: `(name, table, field, type)`.
-pub fn metric_names(db: &Db) -> Result<Vec<(String, String, usize, ColumnType)>, String> {
+/// `x` if it is a bound as OTLP rows store them (`0.25`, `+Inf`).
+fn bound(x: &str) -> Option<&str> {
+    (x == "+Inf" || x.parse::<f64>().is_ok_and(f64::is_finite)).then_some(x)
+}
+
+/// A table's metrics: `value` under the table's name; `le_<b>` (OTLP histogram buckets) as
+/// `<table>_bucket{le="<b>"}`; `quantile_<q>` (OTLP summaries) as `<table>{quantile="<q>"}`;
+/// `start_time` (OTLP's reset time) not at all; any other field as `<table>_<field>`.
+fn metrics_of(t: &tritan::TableDef) -> Vec<MetricRef> {
+    let mut out = Vec::new();
+    for (i, f) in t.fields.iter().enumerate() {
+        if !numeric(f.column_type) || f.name == "start_time" {
+            continue;
+        }
+        let (name, label) = if f.name == "value" {
+            (t.name.clone(), None)
+        } else if let Some(b) = f.name.strip_prefix("le_").and_then(bound) {
+            (format!("{}_bucket", t.name), Some(("le", b.to_owned())))
+        } else if let Some(q) = f.name.strip_prefix("quantile_").and_then(bound) {
+            (t.name.clone(), Some(("quantile", q.to_owned())))
+        } else {
+            (format!("{}_{}", t.name, f.name), None)
+        };
+        out.push(MetricRef {
+            name,
+            table: t.name.clone(),
+            field: i,
+            label,
+        });
+    }
+    out
+}
+
+/// Every metric.
+pub fn metric_names(db: &Db) -> Result<Vec<MetricRef>, String> {
     let mut out = Vec::new();
     for t in db.tables().map_err(|e| e.to_string())? {
-        for (i, f) in t.fields.iter().enumerate() {
-            if !numeric(f.column_type) {
-                continue;
-            }
-            let name = if f.name == "value" {
-                t.name.clone()
-            } else {
-                format!("{}_{}", t.name, f.name)
-            };
-            out.push((name, t.name.clone(), i, f.column_type));
-        }
+        out.extend(metrics_of(&t));
     }
     Ok(out)
 }
 
-fn resolve_name(
-    db: &Db,
-    name: &str,
-) -> Result<Option<(String, String, usize, ColumnType)>, String> {
-    let field_of = |table: &str, field: &str| -> Result<Option<(usize, ColumnType)>, String> {
-        Ok(db.table(table).map_err(|e| e.to_string())?.and_then(|t| {
-            t.fields
-                .iter()
-                .position(|f| f.name == field && numeric(f.column_type))
-                .map(|i| (i, t.fields[i].column_type))
-        }))
-    };
-    if let Some((i, ty)) = field_of(name, "value")? {
-        return Ok(Some((name.to_owned(), name.to_owned(), i, ty)));
-    }
-    // <table>_<field>: the longest table name first.
-    for (pos, _) in name
-        .match_indices('_')
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
-        let (table, field) = (&name[..pos], &name[pos + 1..]);
-        if field.is_empty() || field == "value" {
-            continue;
-        }
-        if let Some((i, ty)) = field_of(table, field)? {
-            return Ok(Some((name.to_owned(), table.to_owned(), i, ty)));
+/// The metrics named `name`: from the table `name`, else from the longest table name that is
+/// a prefix of it at an underscore.
+fn resolve_name(db: &Db, name: &str) -> Result<Vec<MetricRef>, String> {
+    let prefixes = name.match_indices('_').rev().map(|(pos, _)| &name[..pos]);
+    for table in std::iter::once(name).chain(prefixes) {
+        if let Some(def) = db.table(table).map_err(|e| e.to_string())? {
+            let hits: Vec<MetricRef> = metrics_of(&def)
+                .into_iter()
+                .filter(|m| m.name == name)
+                .collect();
+            if !hits.is_empty() {
+                return Ok(hits);
+            }
         }
     }
-    Ok(None)
+    Ok(Vec::new())
 }
 
 /// Ends evaluation: drops the metric names marked for removal; series whose labels then
@@ -1095,6 +1163,13 @@ fn extrapolated(
         factor /= secs(range_end - range_start);
     }
     Some(result * factor)
+}
+
+/// True for an OTLP delta series.
+fn is_delta(labels: &Labels) -> bool {
+    labels
+        .iter()
+        .any(|(k, v)| k == crate::otlp::TEMPORALITY_TAG && v == "delta")
 }
 
 /// irate / idelta from the last two samples.

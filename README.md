@@ -5,7 +5,7 @@
 [![rust](https://img.shields.io/badge/rust-1.89%2B-orange)](rust-toolchain.toml)
 [![paper](https://img.shields.io/badge/arXiv-1801.07947-b31b1b)](https://arxiv.org/abs/1801.07947)
 
-**The high-performance time-series database in Rust.** TritanDB stores and queries time series (metrics, sensor readings, anything with a timestamp) quickly, in very little space and memory. It runs anywhere on ARM or x86, either **inside your program as a library** (like SQLite or DuckDB) or **as a server** that speaks the protocols your tools already use: InfluxDB line protocol, Prometheus, Grafana, SQL.
+**The high-performance time-series database in Rust.** TritanDB stores and queries time series (metrics, sensor readings, anything with a timestamp) quickly, in very little space and memory. It runs anywhere on ARM or x86, either **inside your program as a library** (like SQLite or DuckDB) or **as a server** that speaks the protocols your tools already use: InfluxDB line protocol, Prometheus, OpenTelemetry, Grafana, SQL.
 
 It started in 2017 as a research project at the University of Southampton ([the paper](https://arxiv.org/abs/1801.07947)), a Kotlin database for small IoT devices. In 2026 it is being rebuilt from scratch in Rust, using the paper's ideas and current research in compression, storage and query engines.
 
@@ -28,7 +28,7 @@ The design, code and tests are written largely by AI, directed and reviewed by a
 - **Small on disk.** Modern float and integer compression (ALP, FastLanes bit-packing, Chimp), columnar blocks, and per-block summaries.
 - **Fast to answer.** Aggregates over whole blocks (count, sum, avg, min, max, first, last, time-weighted average, M4 downsampling) come from stored summaries without reading the data: hour-aligned rollups of settled data do no disk reads at all.
 - **Light.** No async runtime in the core, one writer thread, one runtime dependency in the core crates (for checksums), and a server binary under 15 MB.
-- **Speaks your tools' language.** InfluxDB line protocol (v1/v2/v3 write APIs), Prometheus remote write and read, the Prometheus query API with PromQL, InfluxQL, and SQL with JSON, CSV or Arrow output. Grafana works with its built-in Prometheus data source.
+- **Speaks your tools' language.** InfluxDB line protocol (v1/v2/v3 write APIs), OpenTelemetry metrics (OTLP over HTTP), Prometheus remote write and read, the Prometheus query API with PromQL, InfluxQL, and SQL with JSON, CSV or Arrow output. Grafana works with its built-in Prometheus data source.
 - **Handles real-world data.** Late and out-of-order points are accepted. Rewriting a timestamp merges field by field (the last non-null value wins).
 
 ## Quick start: the server
@@ -70,6 +70,7 @@ curl -G localhost:8086/api/v1/query --data-urlencode 'query=cpu_usage'
 - **Grafana:** add a Prometheus data source pointing at `http://localhost:8086`.
 - **Prometheus:** add `remote_write: [{url: http://localhost:8086/api/v1/write}]`.
 - **Telegraf and InfluxDB clients:** point them at the InfluxDB output on port 8086.
+- **OpenTelemetry Collector and SDKs:** use the OTLP/HTTP exporter with endpoint `http://localhost:8086` (SDKs: `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://localhost:8086/v1/metrics`). Names follow Prometheus' OTLP conventions, so the same PromQL works for both.
 - `tritan-server --help` lists every flag, including sync mode, retention, cache size and compaction. Server metrics are on `/metrics`.
 
 More in the [server guide](https://tritandb.com/docs/server/).
@@ -139,9 +140,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 | Milestone | What | Status |
 |---|---|---|
 | v0.1 | Embedded library: codecs, block format, storage engine, query engine | Done |
-| v0.2 | Server: InfluxDB, Prometheus, SQL and Arrow interfaces; benchmarks | In progress |
-| v0.2.x | Python and Node packages | Python released (0.2.1); Node released (0.2.2) |
-| v0.3 | Rollups, Parquet export, object-storage tiering, MQTT and OTLP ingest | Planned |
+| v0.2 | Server: InfluxDB, Prometheus, SQL and Arrow interfaces; benchmarks | Done |
+| v0.2.x | Python and Node packages | Done: Python (0.2.1), Node (0.2.2) |
+| v0.3 | OTLP ingest, native histograms, rollups, Parquet export, object-storage tiering, MQTT | In progress: OTLP ingest built |
 | Later | PostgreSQL wire protocol, Flight SQL, SPARQL over the paper's semantic layer, forecasting | On demand |
 
 The full plan, with each milestone's gate and results, is in [`wiki/synthesis/rebuild-plan.md`](wiki/synthesis/rebuild-plan.md).

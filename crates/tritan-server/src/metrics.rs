@@ -17,6 +17,8 @@ pub struct Metrics {
     pub ingest_rejected_busy: AtomicU64,
     /// Write requests refused as invalid.
     pub ingest_rejected_invalid: AtomicU64,
+    /// OTLP data points refused within accepted requests (partial success).
+    pub ingest_rejected_points: AtomicU64,
     /// Queries answered.
     pub queries: AtomicU64,
     /// Queries that failed.
@@ -83,6 +85,12 @@ impl Metrics {
             "counter",
             "Write requests refused as invalid.",
             get(&self.ingest_rejected_invalid),
+        );
+        put(
+            "tritan_ingest_rejected_points_total",
+            "counter",
+            "OTLP data points refused in partially accepted requests.",
+            get(&self.ingest_rejected_points),
         );
         put(
             "tritan_queries_total",

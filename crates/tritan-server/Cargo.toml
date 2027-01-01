@@ -1,6 +1,6 @@
 [package]
 name = "tritan-server"
-description = "TritanDB server: InfluxDB line protocol, Prometheus remote write and query API, SQL over HTTP"
+description = "TritanDB server: InfluxDB line protocol, OpenTelemetry (OTLP/HTTP), Prometheus remote write and query API, SQL over HTTP"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
