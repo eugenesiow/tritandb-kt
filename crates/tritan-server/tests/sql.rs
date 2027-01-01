@@ -327,3 +327,27 @@ fn bound_parameters_over_http() {
         assert!(r.text().contains(want), "{params}: {}", r.text());
     }
 }
+
+#[test]
+fn counter_increase_and_rate() {
+    let ts = TestServer::new();
+    load(&ts);
+    // `n` counts minutes per host: 59 in the first hour, then 60 (the step into the second
+    // hour counts there), summed over both hosts.
+    let out = rows(&get(
+        &ts,
+        "SELECT time_bucket('1 hour', time) AS t, increase(n), rate(n) FROM cpu GROUP BY t",
+        "json",
+    ));
+    let col = |i: usize, k: &str| out[i].get(k).and_then(Json::as_f64).unwrap();
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert_eq!(
+        (col(0, "increase(n)"), col(1, "increase(n)")),
+        (118.0, 120.0)
+    );
+    assert!((col(1, "rate(n)") - 120.0 / 3600.0).abs() < 1e-12);
+    // Without buckets, rate needs a bounded range.
+    let r = get(&ts, "SELECT rate(n) FROM cpu", "json");
+    assert_eq!(r.status, 400, "{}", r.text());
+    assert!(r.text().contains("bounded"), "{}", r.text());
+}

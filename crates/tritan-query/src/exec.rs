@@ -1,5 +1,6 @@
 //! Query execution.
 
+use crate::TEMPORALITY_TAG;
 use crate::batch::{Array, RecordBatch, Rows};
 use crate::window;
 use crate::{
@@ -617,6 +618,9 @@ fn aggregate<I: Io, C: Clock>(
         if a.kind == AggKind::TimeWeightedAvg && *group_by != GroupBy::Series {
             return Err(invalid("time_weighted_avg needs one group per series"));
         }
+        if a.kind == AggKind::Rate && width.is_none() && (q.t0 == i64::MIN || q.t1 == i64::MAX) {
+            return Err(invalid("rate needs time_bucket or a bounded time range"));
+        }
         let k = match needed.iter().position(|&(f, _)| f == fid) {
             Some(k) => k,
             None => {
@@ -642,6 +646,18 @@ fn aggregate<I: Io, C: Clock>(
     if q.t0 > q.t1 {
         return Ok(Vec::new());
     }
+    let counters = plan
+        .iter()
+        .any(|(a, ..)| matches!(a.kind, AggKind::Increase | AggKind::Rate));
+    // Seconds per bucket, for rate.
+    let per_second = db.precision().per_second() as f64;
+    let span = match width {
+        Some(w) => Some(w as f64 / per_second),
+        None if q.t0 != i64::MIN && q.t1 != i64::MAX => {
+            Some((q.t1 as f64 - q.t0 as f64 + 1.0) / per_second)
+        }
+        None => None,
+    };
     let tags_of = |s: SeriesId| db.series_def(s).map(|d| d.tags.clone()).unwrap_or_default();
     // Groups: key -> (series if per series, tags, buckets).
     let mut groups: BTreeMap<Vec<String>, Group> = BTreeMap::new();
@@ -649,11 +665,17 @@ fn aggregate<I: Io, C: Clock>(
         if cancel() {
             return Err(cancelled());
         }
-        let buckets = series_buckets(db, s, &needed, q.t0, q.t1, width, preds)?;
+        let mut buckets = series_buckets(db, s, &needed, q.t0, q.t1, width, preds, counters)?;
         if buckets.is_empty() {
             continue;
         }
         let tags = tags_of(s);
+        if counters {
+            let delta = tags
+                .iter()
+                .any(|(k, v)| k == TEMPORALITY_TAG && v == "delta");
+            counter_buckets(&mut buckets, delta);
+        }
         match group_by {
             GroupBy::Series => {
                 groups.insert(vec![format!("{s:020}")], (Some(s), tags, buckets));
@@ -689,7 +711,7 @@ fn aggregate<I: Io, C: Clock>(
     }
     groups
         .into_values()
-        .map(|(series, tags, buckets)| emit(&plan, series, tags, &buckets, q, width, fill))
+        .map(|(series, tags, buckets)| emit(&plan, series, tags, &buckets, q, width, span, fill))
         .collect()
 }
 
@@ -702,6 +724,7 @@ fn bucket_of(ts: i64, width: Option<i64>, t0: i64) -> i64 {
 }
 
 /// One series' summaries per bucket, from time-ordered, non-overlapping pieces.
+#[allow(clippy::too_many_arguments)]
 fn series_buckets<I: Io, C: Clock>(
     db: &Db<I, C>,
     s: SeriesId,
@@ -710,6 +733,7 @@ fn series_buckets<I: Io, C: Clock>(
     t1: i64,
     width: Option<i64>,
     preds: &[Pred],
+    counters: bool,
 ) -> Result<Buckets> {
     let bucket = |ts: i64| bucket_of(ts, width, t0);
     let src = db.sources(s, t0, t1)?;
@@ -719,6 +743,12 @@ fn series_buckets<I: Io, C: Clock>(
         true => vec![false; src.blocks.len()],
         false => standalone(&src, t0, t1, |a, b| bucket(a) == bucket(b)),
     };
+    // Version 1 blocks store no increase: counters decode them.
+    let alone: Vec<bool> = alone
+        .into_iter()
+        .zip(&src.blocks)
+        .map(|(a, e)| a && !(counters && e.meta.version < 2))
+        .collect();
     // Blocks that overlap no other data but span buckets or the range's edge: decoded once and
     // summarised per bucket, column by column.
     let isolated = match filtered {
@@ -798,6 +828,52 @@ fn series_buckets<I: Io, C: Clock>(
     }
     out.retain(|_, sums| sums.iter().any(|s| s.count > 0));
     Ok(out)
+}
+
+/// A counter's increase from `a` to the next value `b`: a fall is a restart from zero.
+fn step(a: f64, b: f64) -> f64 {
+    if b >= a { b - a } else { b }
+}
+
+/// One series' buckets, ready for increase and rate: a delta series' increase is its sum; a
+/// cumulative series' bucket gains the step from the previous bucket's last value to its first.
+fn counter_buckets(buckets: &mut Buckets, delta: bool) {
+    let n = buckets.values().next().map_or(0, Vec::len);
+    let mut prev: Vec<Option<f64>> = vec![None; n];
+    for sums in buckets.values_mut() {
+        for (s, p) in sums.iter_mut().zip(prev.iter_mut()) {
+            if s.count == 0 {
+                continue;
+            }
+            let (first, last, sum, increase) = match &mut s.stats {
+                Stats::F64 {
+                    first,
+                    last,
+                    sum,
+                    increase,
+                    ..
+                } => (*first, *last, *sum, increase),
+                Stats::I64 {
+                    first,
+                    last,
+                    sum,
+                    increase,
+                    ..
+                } => (*first as f64, *last as f64, *sum as f64, increase),
+                _ => continue,
+            };
+            if delta {
+                *increase = sum;
+                continue;
+            }
+            if let Some(a) = *p
+                && !first.is_nan()
+            {
+                *increase += step(a, first);
+            }
+            *p = (!last.is_nan()).then_some(last);
+        }
+    }
 }
 
 /// Appends the pieces of `block` in `[t0, t1]`: one per bucket, summarised per field straight
@@ -899,7 +975,9 @@ fn columns_of(a: &Agg, ty: ColumnType) -> Vec<(String, ColumnType)> {
     let one = |kind: &str, t| vec![(format!("{kind}({f})"), t)];
     match a.kind {
         AggKind::Count => one("count", ColumnType::I64),
-        AggKind::Avg | AggKind::TimeWeightedAvg => one(a.kind.name(), ColumnType::F64),
+        AggKind::Avg | AggKind::TimeWeightedAvg | AggKind::Increase | AggKind::Rate => {
+            one(a.kind.name(), ColumnType::F64)
+        }
         AggKind::Sum | AggKind::Min | AggKind::Max | AggKind::First | AggKind::Last => {
             one(a.kind.name(), ty)
         }
@@ -916,8 +994,9 @@ fn columns_of(a: &Agg, ty: ColumnType) -> Vec<(String, ColumnType)> {
 }
 
 /// The values of one aggregate for one bucket (one per output column).
-fn values_of(kind: AggKind, s: &Summary) -> Result<Vec<Option<Value>>> {
+fn values_of(kind: AggKind, s: &Summary, span: Option<f64>) -> Result<Vec<Option<Value>>> {
     let none = s.count == 0;
+    let per_second = |x: f64| span.filter(|&d| d > 0.0).map(|d| Value::F64(x / d));
     let ts = |t: i64| (!none).then_some(Value::I64(t));
     let span = s.t_last.wrapping_sub(s.t_first) as u64 as f64;
     Ok(match (kind, s.stats) {
@@ -934,6 +1013,7 @@ fn values_of(kind: AggKind, s: &Summary) -> Result<Vec<Option<Value>>> {
                 t_min,
                 t_max,
                 integral,
+                increase,
             },
         ) => {
             let real = s.count - nans;
@@ -949,6 +1029,8 @@ fn values_of(kind: AggKind, s: &Summary) -> Result<Vec<Option<Value>>> {
                 AggKind::TimeWeightedAvg => {
                     vec![(real > 0 && span > 0.0).then(|| Value::F64(integral / span))]
                 }
+                AggKind::Increase => vec![(real > 0).then_some(Value::F64(increase))],
+                AggKind::Rate => vec![(real > 0).then(|| per_second(increase)).flatten()],
                 AggKind::M4 => vec![
                     f(first),
                     f(last),
@@ -973,6 +1055,7 @@ fn values_of(kind: AggKind, s: &Summary) -> Result<Vec<Option<Value>>> {
                 t_min,
                 t_max,
                 integral,
+                increase,
             },
         ) => {
             let i = |x: i64| (!none).then_some(Value::I64(x));
@@ -989,6 +1072,8 @@ fn values_of(kind: AggKind, s: &Summary) -> Result<Vec<Option<Value>>> {
                 AggKind::TimeWeightedAvg => {
                     vec![(!none && span > 0.0).then(|| Value::F64(integral / span))]
                 }
+                AggKind::Increase => vec![(!none).then_some(Value::F64(increase))],
+                AggKind::Rate => vec![(!none).then(|| per_second(increase)).flatten()],
                 AggKind::M4 => vec![
                     i(first),
                     i(last),
@@ -1009,6 +1094,7 @@ fn values_of(kind: AggKind, s: &Summary) -> Result<Vec<Option<Value>>> {
 }
 
 /// One group's batch.
+#[allow(clippy::too_many_arguments)]
 fn emit(
     plan: &[(&Agg, usize, ColumnType)],
     series: Option<SeriesId>,
@@ -1016,6 +1102,7 @@ fn emit(
     buckets: &Buckets,
     q: &Query,
     width: Option<i64>,
+    span: Option<f64>,
     fill: Fill,
 ) -> Result<RecordBatch> {
     let starts: Vec<i64> = match (fill, width) {
@@ -1034,7 +1121,7 @@ fn emit(
         for b in &starts {
             match buckets.get(b) {
                 Some(sums) => {
-                    for (arr, v) in arrays.iter_mut().zip(values_of(a.kind, &sums[k])?) {
+                    for (arr, v) in arrays.iter_mut().zip(values_of(a.kind, &sums[k], span)?) {
                         arr.push(v);
                     }
                 }

@@ -43,6 +43,7 @@ fn assert_same(got: &Summary, want: &Summary, ctx: &str) {
                 t_min,
                 t_max,
                 integral,
+                increase,
             },
             Stats::F64 {
                 nans: n2,
@@ -54,8 +55,10 @@ fn assert_same(got: &Summary, want: &Summary, ctx: &str) {
                 t_min: tmn2,
                 t_max: tmx2,
                 integral: i2,
+                increase: inc2,
             },
         ) => {
+            assert!(close(increase, inc2), "{ctx}: increase {increase} {inc2}");
             assert_eq!(nans, n2, "{ctx}");
             let bits = |x: f64| if x.is_nan() { u64::MAX } else { x.to_bits() };
             assert_eq!(
@@ -78,6 +81,7 @@ fn assert_same(got: &Summary, want: &Summary, ctx: &str) {
                 t_min,
                 t_max,
                 integral,
+                increase,
             },
             Stats::I64 {
                 sum: s2,
@@ -88,8 +92,10 @@ fn assert_same(got: &Summary, want: &Summary, ctx: &str) {
                 t_min: tmn2,
                 t_max: tmx2,
                 integral: i2,
+                increase: inc2,
             },
         ) => {
+            assert!(close(increase, inc2), "{ctx}: increase {increase} {inc2}");
             assert_eq!(
                 (sum, min, max, first, last, t_min, t_max),
                 (s2, mn2, mx2, f2, l2, tmn2, tmx2),
@@ -187,6 +193,12 @@ fn combine_matches_the_union() {
             want.t_last = b.t_last;
         }
         assert_eq!(got.count, a.count + b.count, "case {case}");
+        // Other series: their increases add, with no step between them.
+        let inc = |s: &Summary| match s.stats {
+            Stats::F64 { increase, .. } | Stats::I64 { increase, .. } => increase,
+            _ => 0.0,
+        };
+        assert!(close(inc(&got), inc(&a) + inc(&b)), "case {case}: increase");
         assert_eq!(
             (got.t_first, got.t_last),
             (want.t_first, want.t_last),

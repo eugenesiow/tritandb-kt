@@ -103,7 +103,17 @@ pub enum AggKind {
     TimeWeightedAvg,
     /// M4 (first, last, min, max and their timestamps): eight columns.
     M4,
+    /// A counter's increase, per series then summed: restarts (a fall in value) count from
+    /// zero, and from one bucket to the next the step between them counts in the later one.
+    /// For OTLP delta series (tag [`TEMPORALITY_TAG`] = `delta`), the sum of the points.
+    Increase,
+    /// [`Increase`](AggKind::Increase) per second of the bucket, or of the query's time range
+    /// without buckets.
+    Rate,
 }
+
+/// The tag that marks OTLP delta series, whose points are increments rather than totals.
+pub const TEMPORALITY_TAG: &str = "__temporality__";
 
 impl AggKind {
     fn name(self) -> &'static str {
@@ -117,6 +127,8 @@ impl AggKind {
             AggKind::Last => "last",
             AggKind::TimeWeightedAvg => "time_weighted_avg",
             AggKind::M4 => "m4",
+            AggKind::Increase => "increase",
+            AggKind::Rate => "rate",
         }
     }
 }
@@ -141,7 +153,8 @@ macro_rules! agg_ctor {
 
 impl Agg {
     agg_ctor!(count => Count, sum => Sum, avg => Avg, min => Min, max => Max, first => First,
-        last => Last, time_weighted_avg => TimeWeightedAvg, m4 => M4);
+        last => Last, time_weighted_avg => TimeWeightedAvg, m4 => M4, increase => Increase,
+        rate => Rate);
 }
 
 /// How aggregated series are grouped.

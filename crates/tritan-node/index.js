@@ -115,7 +115,7 @@ class Agg {
 }
 
 const aggregates = {}
-for (const fn of ['count', 'sum', 'avg', 'min', 'max', 'first', 'last', 'm4']) {
+for (const fn of ['count', 'sum', 'avg', 'min', 'max', 'first', 'last', 'm4', 'increase', 'rate']) {
   aggregates[fn] = (field) => new Agg(fn, field)
 }
 aggregates.timeWeightedAvg = (field) => new Agg('time_weighted_avg', field)

@@ -4,7 +4,7 @@
 //! offset  size  field
 //!      0     4  magic "TRBK"
 //!      4     4  total_len       whole block, magic through CRC
-//!      8     2  version (1)
+//!      8     2  version (2; version 1 lacks the summaries' `increase` and still reads)
 //!     10     2  n_cols
 //!     12     4  n_rows          ≥ 1, ≤ MAX_BLOCK_ROWS
 //!     16     8  series_id
@@ -35,8 +35,9 @@ use tritan_codec::{VECTOR_SIZE, alp, int};
 
 /// Block magic number.
 pub const MAGIC: [u8; 4] = *b"TRBK";
-/// Current block format version.
-pub const VERSION: u16 = 1;
+/// Current block format version: 2 adds `increase` to numeric summaries. Version 1 blocks
+/// still read, with an unknown (NaN) increase.
+pub const VERSION: u16 = 2;
 /// Fixed header length in bytes.
 pub const HEADER_LEN: usize = 44;
 /// Upper bound on rows per block (bounds memory when decoding untrusted input).
@@ -147,6 +148,8 @@ pub struct Block {
 /// Header and per-column metadata of an encoded block: everything except the data streams.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockMeta {
+    /// Format version the block was written in (new blocks: [`VERSION`]).
+    pub version: u16,
     /// Series (device) identifier.
     pub series_id: u64,
     /// Number of rows.
@@ -185,7 +188,7 @@ impl BlockMeta {
             + self
                 .columns
                 .iter()
-                .map(|c| 12 + summary::encoded_len(c.column_type))
+                .map(|c| 12 + summary::encoded_len(c.column_type, self.version))
                 .sum::<usize>()
     }
 
@@ -198,7 +201,7 @@ impl BlockMeta {
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&self.total_len.to_le_bytes());
-        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&self.version.to_le_bytes());
         out.extend_from_slice(&(self.columns.len() as u16).to_le_bytes());
         out.extend_from_slice(&self.n_rows.to_le_bytes());
         out.extend_from_slice(&self.series_id.to_le_bytes());
@@ -211,7 +214,7 @@ impl BlockMeta {
             out.push(if c.has_validity { FLAG_VALIDITY } else { 0 });
             out.extend_from_slice(&c.summary.count.to_le_bytes());
             out.extend_from_slice(&c.data_len.to_le_bytes());
-            c.summary.encode(out);
+            c.summary.encode(out, self.version);
         }
     }
 
@@ -223,7 +226,8 @@ impl BlockMeta {
             return Err(FormatError::Corrupt("block: bad magic"));
         }
         let total_len = c.u32()?;
-        if c.u16()? != VERSION {
+        let version = c.u16()?;
+        if !(1..=VERSION).contains(&version) {
             return Err(FormatError::Corrupt("block: unsupported version"));
         }
         let n_cols = c.u16()?;
@@ -252,7 +256,7 @@ impl BlockMeta {
             if flags & FLAG_VALIDITY == 0 && count != n_rows {
                 return Err(FormatError::Corrupt("block: dense column count != n_rows"));
             }
-            let summary = Summary::decode(&mut c, column_type, count)?;
+            let summary = Summary::decode(&mut c, column_type, count, version)?;
             columns.push(ColumnMeta {
                 field_id,
                 column_type,
@@ -262,6 +266,7 @@ impl BlockMeta {
             });
         }
         let meta = BlockMeta {
+            version,
             series_id,
             n_rows,
             t_min,
@@ -514,6 +519,7 @@ impl Block {
             });
         }
         let mut meta = BlockMeta {
+            version: VERSION,
             series_id: self.series_id,
             n_rows: n as u32,
             t_min: self.timestamps[0],

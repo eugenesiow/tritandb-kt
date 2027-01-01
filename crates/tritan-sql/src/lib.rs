@@ -15,7 +15,7 @@
 //! item: *  |  time  |  field  |  tag  |  agg(field) [AS name]
 //!       |  time_bucket(INTERVAL '1 hour', time) [AS name]       (also date_bin)
 //!       |  sma(field, INTERVAL '5 minutes')  |  ema(field, INTERVAL '5 minutes')
-//! agg:  count sum avg (mean) min max first last time_weighted_avg m4
+//! agg:  count sum avg (mean) min max first last time_weighted_avg m4 increase rate
 //! pred: time (= | < | <= | > | >=) t  |  time BETWEEN t AND t
 //!       |  tag = 'v'  |  tag (!= | <>) 'v'  |  tag [NOT] IN ('v', ...)
 //! t:    integer (database units) | 'RFC 3339' | now() ; each optionally ± INTERVAL '...'
@@ -809,6 +809,8 @@ impl P<'_> {
             "last" => AggKind::Last,
             "time_weighted_avg" => AggKind::TimeWeightedAvg,
             "m4" => AggKind::M4,
+            "increase" => AggKind::Increase,
+            "rate" => AggKind::Rate,
             _ => return None,
         })
     }

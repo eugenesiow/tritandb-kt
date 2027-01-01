@@ -251,8 +251,19 @@ fn summaries_match_brute_force() {
                         t_min,
                         t_max,
                         integral,
+                        increase,
                     },
                 ) => {
+                    // Brute force: restarts from zero, pairs with a NaN skipped.
+                    let binc: f64 = v
+                        .windows(2)
+                        .filter(|w| !w[0].is_nan() && !w[1].is_nan())
+                        .map(|w| if w[1] >= w[0] { w[1] - w[0] } else { w[1] })
+                        .sum();
+                    assert!(
+                        increase == binc || (increase.is_nan() && binc.is_nan()),
+                        "increase {increase} != {binc}"
+                    );
                     let ok: Vec<(usize, f64)> = v
                         .iter()
                         .copied()
@@ -755,4 +766,69 @@ fn sharded_cache_keeps_budget_and_hits() {
     }
     cache.invalidate_file(7);
     assert_eq!((cache.stats().entries, cache.stats().used), (0, 0));
+}
+
+/// Rewrites a block in the version 1 layout (summaries without `increase`).
+fn to_version_1(bytes: &[u8]) -> Vec<u8> {
+    let meta = block::BlockMeta::decode(bytes).unwrap();
+    let body = &bytes[meta.encoded_len()..bytes.len() - 4];
+    let mut old = meta.clone();
+    old.version = 1;
+    old.total_len = (old.encoded_len() + body.len() + 4) as u32;
+    let mut out = Vec::new();
+    old.encode(&mut out);
+    out.extend_from_slice(body);
+    let crc = tritan_format::crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+#[test]
+fn version_1_blocks_still_read() {
+    let b = Block {
+        series_id: 7,
+        timestamps: vec![1, 2, 3, 4],
+        columns: vec![
+            Column {
+                field_id: 0,
+                values: Values::F64(vec![1.0, 3.0, 2.0, 5.0]),
+                validity: None,
+            },
+            Column {
+                field_id: 1,
+                values: Values::I64(vec![10, 20, 5, 6]),
+                validity: None,
+            },
+            Column {
+                field_id: 2,
+                values: Values::Bool(vec![true, false, true, true]),
+                validity: None,
+            },
+        ],
+    };
+    let mut v2 = Vec::new();
+    let meta = b.encode(&mut v2).unwrap();
+    assert_eq!(meta.version, block::VERSION);
+    let inc = |s: &Stats| match *s {
+        Stats::F64 { increase, .. } | Stats::I64 { increase, .. } => increase,
+        _ => 0.0,
+    };
+    // 1 → 3 (+2), → 2 (restart: +2), → 5 (+3); 10 → 20 (+10), → 5 (+5), → 6 (+1).
+    assert_eq!(inc(&meta.columns[0].summary.stats), 7.0);
+    assert_eq!(inc(&meta.columns[1].summary.stats), 16.0);
+    let v1 = to_version_1(&v2);
+    assert_eq!(v1.len(), v2.len() - 16, "8 bytes less per numeric column");
+    let old = block::BlockMeta::decode(&v1).unwrap();
+    assert_eq!(old.version, 1);
+    assert!(inc(&old.columns[0].summary.stats).is_nan());
+    assert!(inc(&old.columns[1].summary.stats).is_nan());
+    assert_eq!(Block::decode(&v1).unwrap(), Block::decode(&v2).unwrap());
+    // Its meta re-encodes in its own layout, as a segment index stores it.
+    let mut again = Vec::new();
+    old.encode(&mut again);
+    assert_eq!(again, v1[..old.encoded_len()]);
+    // Versions past the current one are refused.
+    let mut v3 = v2.clone();
+    v3[8..10].copy_from_slice(&(block::VERSION + 1).to_le_bytes());
+    assert!(block::BlockMeta::decode(&v3).is_err());
 }

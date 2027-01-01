@@ -14,6 +14,11 @@
 //!   values, in value × timestamp units. Time-weighted average = `integral / (t_last − t_first)`.
 //!   The step after the block's last value is not included; it is completed at query time from
 //!   the next block's `t_first`.
+//! - `increase` (block version 2 and later): the reset-adjusted increase of a counter,
+//!   `Σ step(vᵢ₋₁, vᵢ)` over pairs of consecutive values that are both non-NaN (a NaN, such as
+//!   a Prometheus stale marker, breaks the chain), where `step(a, b)` is `b − a` if
+//!   `b ≥ a` and `b` otherwise (the counter restarted from zero). NaN when unknown: summaries
+//!   of version 1 blocks.
 //! - Integers: `sum` is exact (`i128`).
 //! - Booleans: `trues`, `first`, `last`.
 
@@ -55,6 +60,8 @@ pub enum Stats {
         t_max: i64,
         /// LOCF integral of non-NaN values.
         integral: f64,
+        /// Reset-adjusted increase (NaN if unknown).
+        increase: f64,
     },
     /// Integer column.
     I64 {
@@ -74,6 +81,8 @@ pub enum Stats {
         t_max: i64,
         /// LOCF integral.
         integral: f64,
+        /// Reset-adjusted increase (NaN if unknown).
+        increase: f64,
     },
     /// Boolean column.
     Bool {
@@ -88,14 +97,20 @@ pub enum Stats {
     Str,
 }
 
-/// Encoded summary size in bytes for a column type.
-pub(crate) fn encoded_len(ty: ColumnType) -> usize {
+/// Encoded summary size in bytes for a column type, in a block of format `version`.
+pub(crate) fn encoded_len(ty: ColumnType, version: u16) -> usize {
+    let increase = if version >= 2 { 8 } else { 0 };
     16 + match ty {
-        ColumnType::F64 => 4 + 8 * 8,
-        ColumnType::I64 => 16 + 8 * 7,
+        ColumnType::F64 => 4 + 8 * 8 + increase,
+        ColumnType::I64 => 16 + 8 * 7 + increase,
         ColumnType::Bool => 4 + 2,
         ColumnType::Str => 0,
     }
+}
+
+/// A counter's increase from `a` to the next value `b`: a fall is a restart from zero.
+fn step(a: f64, b: f64) -> f64 {
+    if b >= a { b - a } else { b }
 }
 
 impl Summary {
@@ -210,6 +225,7 @@ impl Summary {
                     t_min,
                     t_max,
                     integral,
+                    increase,
                     ..
                 },
                 Stats::F64 {
@@ -217,13 +233,21 @@ impl Summary {
                     sum: s2,
                     min: mn2,
                     max: mx2,
+                    first: f2,
                     last: l2,
                     t_min: tmn2,
                     t_max: tmx2,
                     integral: i2,
-                    ..
+                    increase: inc2,
                 },
             ) => {
+                // Appended: the step across the boundary counts (not from or to a NaN).
+                // Combined (other series): increases add.
+                let across = match gap {
+                    Some(_) if !last.is_nan() && !f2.is_nan() => step(*last, f2),
+                    _ => 0.0,
+                };
+                *increase += across + inc2;
                 if let Some(gap) = gap {
                     // As in `compute`: a NaN holds for its step but adds nothing.
                     let step = if last.is_nan() { 0.0 } else { *last * gap };
@@ -248,19 +272,26 @@ impl Summary {
                     t_min,
                     t_max,
                     integral,
+                    increase,
                     ..
                 },
                 Stats::I64 {
                     sum: s2,
                     min: mn2,
                     max: mx2,
+                    first: f2,
                     last: l2,
                     t_min: tmn2,
                     t_max: tmx2,
                     integral: i2,
-                    ..
+                    increase: inc2,
                 },
             ) => {
+                let across = match gap {
+                    Some(_) => step(*last as f64, f2 as f64),
+                    None => 0.0,
+                };
+                *increase += across + inc2;
                 if let Some(gap) = gap {
                     *integral += *last as f64 * gap + i2;
                 }
@@ -302,11 +333,17 @@ impl Summary {
                 // -0.0 is the additive identity: a sum of only -0.0 values stays -0.0.
                 let (mut nans, mut sum, mut integral) = (0u32, -0.0f64, 0.0f64);
                 let (mut min, mut max, mut t_min, mut t_max) = (f64::NAN, f64::NAN, 0, 0);
+                // The increase's steps are selected, not branched on, to keep this loop fast.
+                let (mut increase, mut prev, mut have) = (0.0f64, 0.0f64, false);
                 for (i, &x) in v.iter().enumerate() {
                     if x.is_nan() {
                         nans += 1;
+                        have = false;
                         continue;
                     }
+                    let s = if x >= prev { x - prev } else { x };
+                    increase += if have { s } else { 0.0 };
+                    (prev, have) = (x, true);
                     sum += x;
                     if min.is_nan() || x < min {
                         (min, t_min) = (x, ts[i]);
@@ -330,12 +367,17 @@ impl Summary {
                     t_min,
                     t_max,
                     integral,
+                    increase,
                 }
             }
             Values::I64(v) => {
                 let (mut sum, mut integral) = (0i128, 0.0f64);
+                let mut increase = 0.0f64;
                 let (mut min, mut max, mut t_min, mut t_max) = (i64::MAX, i64::MIN, 0, 0);
                 for (i, &x) in v.iter().enumerate() {
+                    if i > 0 {
+                        increase += step(v[i - 1] as f64, x as f64);
+                    }
                     sum += i128::from(x);
                     if i == 0 || x < min {
                         (min, t_min) = (x, ts[i]);
@@ -361,6 +403,7 @@ impl Summary {
                     t_min,
                     t_max,
                     integral,
+                    increase,
                 }
             }
             Values::Bool(v) => Stats::Bool {
@@ -378,7 +421,7 @@ impl Summary {
         }
     }
 
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>, version: u16) {
         out.extend_from_slice(&self.t_first.to_le_bytes());
         out.extend_from_slice(&self.t_last.to_le_bytes());
         match self.stats {
@@ -392,6 +435,7 @@ impl Summary {
                 t_min,
                 t_max,
                 integral,
+                increase,
             } => {
                 out.extend_from_slice(&nans.to_le_bytes());
                 for x in [sum, min, max, first, last] {
@@ -400,6 +444,9 @@ impl Summary {
                 out.extend_from_slice(&t_min.to_le_bytes());
                 out.extend_from_slice(&t_max.to_le_bytes());
                 out.extend_from_slice(&integral.to_bits().to_le_bytes());
+                if version >= 2 {
+                    out.extend_from_slice(&increase.to_bits().to_le_bytes());
+                }
             }
             Stats::I64 {
                 sum,
@@ -410,12 +457,16 @@ impl Summary {
                 t_min,
                 t_max,
                 integral,
+                increase,
             } => {
                 out.extend_from_slice(&sum.to_le_bytes());
                 for x in [min, max, first, last, t_min, t_max] {
                     out.extend_from_slice(&x.to_le_bytes());
                 }
                 out.extend_from_slice(&integral.to_bits().to_le_bytes());
+                if version >= 2 {
+                    out.extend_from_slice(&increase.to_bits().to_le_bytes());
+                }
             }
             Stats::Bool { trues, first, last } => {
                 out.extend_from_slice(&trues.to_le_bytes());
@@ -425,7 +476,12 @@ impl Summary {
         }
     }
 
-    pub(crate) fn decode(c: &mut Cursor<'_>, ty: ColumnType, count: u32) -> Result<Summary> {
+    pub(crate) fn decode(
+        c: &mut Cursor<'_>,
+        ty: ColumnType,
+        count: u32,
+        version: u16,
+    ) -> Result<Summary> {
         let (t_first, t_last) = (c.i64()?, c.i64()?);
         let stats = match ty {
             ColumnType::F64 => {
@@ -433,6 +489,7 @@ impl Summary {
                 let (sum, min, max, first, last) =
                     (c.f64()?, c.f64()?, c.f64()?, c.f64()?, c.f64()?);
                 let (t_min, t_max, integral) = (c.i64()?, c.i64()?, c.f64()?);
+                let increase = if version >= 2 { c.f64()? } else { f64::NAN };
                 if nans > count {
                     return Err(crate::FormatError::Corrupt("summary: nans > count"));
                 }
@@ -446,12 +503,14 @@ impl Summary {
                     t_min,
                     t_max,
                     integral,
+                    increase,
                 }
             }
             ColumnType::I64 => {
                 let sum = c.i128()?;
                 let (min, max, first, last) = (c.i64()?, c.i64()?, c.i64()?, c.i64()?);
                 let (t_min, t_max, integral) = (c.i64()?, c.i64()?, c.f64()?);
+                let increase = if version >= 2 { c.f64()? } else { f64::NAN };
                 Stats::I64 {
                     sum,
                     min,
@@ -461,6 +520,7 @@ impl Summary {
                     t_min,
                     t_max,
                     integral,
+                    increase,
                 }
             }
             ColumnType::Bool => {

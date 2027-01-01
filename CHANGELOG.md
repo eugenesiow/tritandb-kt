@@ -27,8 +27,24 @@ release; breaking changes are listed under each release.
   Summaries read as `<name>{quantile="..."}`.
 - Exponential histograms are refused and counted in the response's partial success, not
   dropped silently. Native histograms are planned.
+- Checked end to end with an OpenTelemetry Collector (`bench/otel/run.sh`): host metrics sent
+  as cumulative and as delta copies give the same counter increases.
 - Per point, OTLP ingest is as fast as line protocol with one value per line (3.3M values/s
   against 2.7M on a laptop, 100 hosts × 10 gauges).
+
+### Counters in SQL
+
+- New aggregates `increase(field)` and `rate(field)` in SQL, the query builder
+  (`Agg::increase`, `Agg::rate`) and the Python and Node packages. Each series' increase counts a
+  fall in value as a restart from zero, and the step from one bucket to the next counts in the
+  later bucket, so hourly increases add up to the day's. OTLP delta series are summed instead.
+  `rate` divides by the bucket width, or by the query's time range without buckets.
+- Both come from block summaries like `sum` and `avg`: hour-aligned `increase` over settled data
+  reads no blocks.
+- **Block format 2.** Numeric block summaries gain the reset-adjusted increase (8 bytes per
+  field per block; writes are 2–3% slower). Databases written by earlier versions open as
+  before. Their blocks answer `increase` and `rate` by decoding, and every other query as
+  before. A test opens a database written by 0.2.5.
 
 ## 0.2.5 (2026-12-31)
 

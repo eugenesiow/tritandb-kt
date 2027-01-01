@@ -29,6 +29,8 @@ impl PyAgg {
             AggKind::Last => "last",
             AggKind::TimeWeightedAvg => "time_weighted_avg",
             AggKind::M4 => "m4",
+            AggKind::Increase => "increase",
+            AggKind::Rate => "rate",
         };
         format!("tritan.{name}({:?})", self.agg.field)
     }
@@ -61,6 +63,8 @@ agg_fns! {
     last => last: "Latest value.",
     time_weighted_avg => time_weighted_avg: "Mean weighted by how long each value held.",
     m4 => m4: "First, last, min and max per bucket (M4 downsampling for charts).",
+    increase => increase: "A counter's increase: restarts count from zero; deltas are summed.",
+    rate => rate: "A counter's increase per second of the bucket or time range.",
 }
 
 /// Tag filters from a dict: a value means `=`, a list or tuple of values means `IN` (or, with

@@ -34,10 +34,12 @@ from ._native import (
     connect,
     count,
     first,
+    increase,
     last,
     m4,
     max,
     min,
+    rate,
     sum,
     time_weighted_avg,
 )
@@ -46,6 +48,6 @@ __all__ = [
     "Agg", "CorruptError", "DatabaseError", "DataError", "Db", "Error", "IntegrityError",
     "InterfaceError", "InternalError", "InvalidError", "IoError", "LockedError",
     "NotSupportedError", "OperationalError", "PoisonedError", "ProgrammingError", "Query",
-    "Result", "SqlError", "Warning", "Writer", "avg", "connect", "count", "first", "last", "m4",
-    "max", "min", "sum", "time_weighted_avg",
+    "Result", "SqlError", "Warning", "Writer", "avg", "connect", "count", "first", "increase",
+    "last", "m4", "max", "min", "rate", "sum", "time_weighted_avg",
 ]

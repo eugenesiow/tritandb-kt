@@ -129,6 +129,10 @@ export function first(field: string): Agg
 export function last(field: string): Agg
 export function m4(field: string): Agg
 export function timeWeightedAvg(field: string): Agg
+/** A counter's increase: restarts count from zero; OTLP delta series are summed. */
+export function increase(field: string): Agg
+/** A counter's increase per second of the bucket or time range. */
+export function rate(field: string): Agg
 
 export class Query {
   constructor(table: string)
@@ -181,5 +185,7 @@ declare const tritan: {
   last: typeof last
   m4: typeof m4
   timeWeightedAvg: typeof timeWeightedAvg
+  increase: typeof increase
+  rate: typeof rate
 }
 export default tritan

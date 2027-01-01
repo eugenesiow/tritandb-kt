@@ -194,6 +194,23 @@ fn delta_and_cumulative_counters_agree() {
         b"",
     );
     assert!(r.text().contains(&T0.to_string()), "{}", r.text());
+    // SQL increase: the cumulative copy differences its totals (600 − 10, no baseline before
+    // the first point); the delta copy sums its points (60 × 10).
+    let r = ts.req(
+        "GET",
+        &format!(
+            "/api/v1/sql?format=csv&q={}",
+            enc("SELECT job, increase(value) FROM http_server_requests_total GROUP BY job")
+        ),
+        &[],
+        b"",
+    );
+    assert_eq!(
+        r.text(),
+        "job,increase(value)\r\nshop/a,590.0\r\nshop/b,600.0\r\n",
+        "{}",
+        r.text()
+    );
 }
 
 #[test]

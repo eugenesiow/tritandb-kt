@@ -193,6 +193,8 @@ fn random_query(rng: &mut Rng, stamps: &[i64]) -> Query {
         AggKind::Last,
         AggKind::TimeWeightedAvg,
         AggKind::M4,
+        AggKind::Increase,
+        AggKind::Rate,
     ];
     let group_by = match rng.below(4) {
         0 => GroupBy::Tags(vec!["rack".into()]),
@@ -201,9 +203,12 @@ fn random_query(rng: &mut Rng, stamps: &[i64]) -> Query {
     };
     let mut aggs = Vec::new();
     for _ in 0..1 + rng.below(4) {
-        let kind = kinds[rng.below(kinds.len() as u64) as usize];
+        let mut kind = kinds[rng.below(kinds.len() as u64) as usize];
         if kind == AggKind::TimeWeightedAvg && group_by != GroupBy::Series {
             continue;
+        }
+        if kind == AggKind::Rate && !bounded {
+            kind = AggKind::Increase; // rate without buckets needs a bounded range
         }
         let field = match kind {
             AggKind::Count => FIELDS[rng.below(4) as usize].0,
@@ -370,6 +375,7 @@ fn naive(kind: AggKind, ty: ColumnType, pts: &Points) -> Vec<Cell> {
     let sum: f64 = real.iter().map(|p| numeric(&p.2).unwrap()).sum();
     let as_ty = |x: Option<&&(i64, u64, Value)>| x.map(|p| p.2.clone());
     match kind {
+        AggKind::Increase | AggKind::Rate => unreachable!("per series, in the oracle"),
         AggKind::Count => vec![exact(&Some(Value::I64(pts.len() as i64)))],
         AggKind::Sum => match ty {
             ColumnType::F64 => vec![approx((!real.is_empty()).then_some(sum))],
@@ -439,7 +445,7 @@ fn names_of(a: &Agg) -> Vec<String> {
 fn is_approx(a: &Agg) -> Vec<bool> {
     let (_, ty) = field(&a.field);
     match a.kind {
-        AggKind::Avg | AggKind::TimeWeightedAvg => vec![true],
+        AggKind::Avg | AggKind::TimeWeightedAvg | AggKind::Increase | AggKind::Rate => vec![true],
         AggKind::Sum => vec![ty == ColumnType::F64],
         AggKind::M4 => vec![false; 8],
         _ => vec![false],
@@ -511,6 +517,9 @@ fn oracle(db: &SimDb, q: &Query) -> Vec<Expected> {
             let bucket_of = |t: i64| w.map_or(q.t0, |w| t.div_euclid(w) * w);
             // group key -> (series, tags, bucket -> field -> points)
             let mut groups: BTreeMap<Vec<String>, OracleGroup> = BTreeMap::new();
+            // group key -> bucket -> per field: the counter increase, series by series: each pair
+            // of consecutive non-NaN values adds its step to the later value's bucket.
+            let mut incs: BTreeMap<Vec<String>, BTreeMap<i64, Vec<f64>>> = BTreeMap::new();
             for (s, r) in &rows {
                 let t = tags(*s);
                 let (key, series, gtags) = match group_by {
@@ -530,6 +539,23 @@ fn oracle(db: &SimDb, q: &Query) -> Vec<Expected> {
                         (vals, None, gt)
                     }
                 };
+                let inc = incs.entry(key.clone()).or_default();
+                let mut prev: Vec<Option<f64>> = vec![None; 4];
+                for row in r {
+                    for (f, v) in row.values.iter().enumerate() {
+                        let Some(x) = v.as_ref().and_then(numeric) else {
+                            continue;
+                        };
+                        if let Some(a) = prev[f]
+                            && !a.is_nan()
+                            && !x.is_nan()
+                        {
+                            let step = if x >= a { x - a } else { x };
+                            inc.entry(bucket_of(row.ts)).or_insert_with(|| vec![0.0; 4])[f] += step;
+                        }
+                        prev[f] = Some(x);
+                    }
+                }
                 let g = groups
                     .entry(key)
                     .or_insert_with(|| (series, gtags, BTreeMap::new()));
@@ -545,7 +571,7 @@ fn oracle(db: &SimDb, q: &Query) -> Vec<Expected> {
                 }
             }
             let mut out = Vec::new();
-            for (_, (series, gtags, mut buckets)) in groups {
+            for (key, (series, gtags, mut buckets)) in groups {
                 for pf in buckets.values_mut() {
                     for p in pf.iter_mut() {
                         p.sort_by_key(|p| (p.0, p.1));
@@ -571,6 +597,24 @@ fn oracle(db: &SimDb, q: &Query) -> Vec<Expected> {
                     let mut agg_cols: Vec<Vec<Cell>> = vec![Vec::new(); n];
                     for b in &starts {
                         let cells = match buckets.get(b) {
+                            Some(pf) if matches!(a.kind, AggKind::Increase | AggKind::Rate) => {
+                                let real = pf[f]
+                                    .iter()
+                                    .any(|p| numeric(&p.2).is_some_and(|x| !x.is_nan()));
+                                let inc =
+                                    incs.get(&key).and_then(|m| m.get(b)).map_or(0.0, |v| v[f]);
+                                // Timestamps are in milliseconds.
+                                let span = match w {
+                                    Some(w) => w as f64 / 1000.0,
+                                    None => (q.t1 as f64 - q.t0 as f64 + 1.0) / 1000.0,
+                                };
+                                let v = if a.kind == AggKind::Rate {
+                                    inc / span
+                                } else {
+                                    inc
+                                };
+                                vec![approx(real.then_some(v))]
+                            }
                             Some(pf) => naive(a.kind, ty, &pf[f]),
                             None => vec![Cell::Null; n],
                         };
@@ -708,7 +752,7 @@ fn columns_are_f64(a: &Agg) -> Vec<bool> {
     let f = ty == ColumnType::F64;
     match a.kind {
         AggKind::Count => vec![false],
-        AggKind::Avg | AggKind::TimeWeightedAvg => vec![true],
+        AggKind::Avg | AggKind::TimeWeightedAvg | AggKind::Increase | AggKind::Rate => vec![true],
         AggKind::M4 => vec![f, f, f, f, false, false, false, false],
         _ => vec![f],
     }
@@ -743,6 +787,8 @@ fn aligned_aggregates_read_no_block() {
             Agg::max("i"),
             Agg::count("f"),
             Agg::time_weighted_avg("f"),
+            Agg::increase("i"),
+            Agg::rate("f"),
         ],
     );
     let before = io.stats().ops;
@@ -760,6 +806,20 @@ fn aligned_aggregates_read_no_block() {
     assert_eq!(
         out[0].column("avg(f)").unwrap().get(0),
         Some(Value::F64(299.5))
+    );
+    // A counter rising 1/s: 599 in the first bucket, then 600 each (the step into the bucket
+    // counts).
+    assert_eq!(
+        out[0].column("increase(i)").unwrap().get(0),
+        Some(Value::F64(599.0))
+    );
+    assert_eq!(
+        out[0].column("increase(i)").unwrap().get(1),
+        Some(Value::F64(600.0))
+    );
+    assert_eq!(
+        out[0].column("rate(f)").unwrap().get(2),
+        Some(Value::F64(1.0))
     );
 }
 

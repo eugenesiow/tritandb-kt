@@ -78,6 +78,8 @@ fn agg(j: &Json) -> Result<Agg> {
         "last" => Agg::last(field),
         "time_weighted_avg" => Agg::time_weighted_avg(field),
         "m4" => Agg::m4(field),
+        "increase" => Agg::increase(field),
+        "rate" => Agg::rate(field),
         other => return Err(invalid(format!("unknown aggregate {other:?}"))),
     })
 }

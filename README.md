@@ -26,7 +26,7 @@ The design, code and tests are written largely by AI, directed and reviewed by a
 ## At a glance
 
 - **Small on disk.** Modern float and integer compression (ALP, FastLanes bit-packing, Chimp), columnar blocks, and per-block summaries.
-- **Fast to answer.** Aggregates over whole blocks (count, sum, avg, min, max, first, last, time-weighted average, M4 downsampling) come from stored summaries without reading the data: hour-aligned rollups of settled data do no disk reads at all.
+- **Fast to answer.** Aggregates over whole blocks (count, sum, avg, min, max, first, last, time-weighted average, M4 downsampling, counter increase and rate) come from stored summaries without reading the data: hour-aligned rollups of settled data do no disk reads at all.
 - **Light.** No async runtime in the core, one writer thread, one runtime dependency in the core crates (for checksums), and a server binary under 15 MB.
 - **Speaks your tools' language.** InfluxDB line protocol (v1/v2/v3 write APIs), OpenTelemetry metrics (OTLP over HTTP), Prometheus remote write and read, the Prometheus query API with PromQL, InfluxQL, and SQL with JSON, CSV or Arrow output. Grafana works with its built-in Prometheus data source.
 - **Handles real-world data.** Late and out-of-order points are accepted. Rewriting a timestamp merges field by field (the last non-null value wins).
