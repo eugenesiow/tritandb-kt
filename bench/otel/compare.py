@@ -24,3 +24,17 @@ for expr in sys.argv[1:]:
                 if k == 0 and len(by) <= 6:
                     print(f"  {dict(key)}: cum {a:.4g} delta {b:.4g}")
     print(f"{expr}: {n} pairs, worst relative difference {worst:.3%}")
+
+# SQL histogram aggregates per minute over the native (exponential) histogram: both copies come
+# from the same points, so they must agree exactly.
+sql = ("SELECT time_bucket(INTERVAL '1 minute', time) AS m, job, histogram_count(value) AS c, "
+       "histogram_sum(value) AS s, histogram_quantile(0.9, value) AS p90 "
+       "FROM otelcol_processor_batch_batch_send_size GROUP BY m, job")
+rows = json.load(urllib.request.urlopen(base + "sql?" + urllib.parse.urlencode({"q": sql})))
+by = {}
+for r in rows:
+    by.setdefault(r["m"], {})[r["job"]] = (r["c"], r["s"], r["p90"])
+pairs = [v for v in by.values() if len(v) == 2]
+differ = [m for m, v in by.items() if len(v) == 2 and v["host-cum"] != v["host-delta"]]
+print(f"SQL histogram_count/sum/quantile per minute: {len(pairs)} minutes, {len(differ)} differ"
+      + (f" ({sorted(differ)[:5]})" if differ else ""))

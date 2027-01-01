@@ -228,3 +228,4 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2027-01-01] build | Native histograms, stage 4: remaining functions
 - PromQL `histogram_stddev`/`stdvar`, `irate`, `avg`, scalar `*`/`/`, and `+`/`-` between histogram series. SQL/builder/binding aggregates `histogram_count`/`sum`/`avg`/`quantile(q, f)`/`fraction(lo, hi, f)`, delta- and reset-aware. Query-time histogram math moved to `tritan-format` so both share it. Mutation checks of the reset rules fail the new test. [[otlp-metrics-design]] §7.
+- Collector check with exponential histograms (the Collector's own telemetry through a view): SQL per-minute histogram aggregates identical between delta and cumulative copies over 38 minutes; PromQL within extrapolation. [[otlp-metrics-design]] §7.

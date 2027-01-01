@@ -2,7 +2,8 @@
 # End-to-end OTLP check: one OpenTelemetry Collector sends host metrics and its own metrics to
 # a local tritan-server twice, as cumulative (protobuf, job host-cum) and as deltas through the
 # cumulativetodelta processor (JSON, job host-delta). Then compare.py checks that rate,
-# increase and histogram_quantile agree between the two copies.
+# increase and histogram_quantile agree between the two copies, over classic and native
+# (exponential) histograms, and that SQL's histogram aggregates agree exactly.
 #
 #   OTELCOL=/path/to/otelcol-contrib SECONDS_TO_RUN=300 bench/otel/run.sh
 #
@@ -27,5 +28,7 @@ python3 -I "$here/compare.py" \
   'rate(otelcol_receiver_accepted_metric_points_total[30s])' \
   'increase(system_paging_operations_total[1m])' \
   'rate(system_network_io_bytes_total[1m])' \
-  'histogram_quantile(0.9, sum by (job, le) (rate(otelcol_processor_internal_duration_bucket[1m])))'
+  'histogram_quantile(0.9, sum by (job, le) (rate(otelcol_processor_internal_duration_bucket[1m])))' \
+  'histogram_quantile(0.9, sum by (job) (rate(otelcol_processor_batch_batch_send_size[1m])))' \
+  'histogram_count(increase(otelcol_processor_batch_batch_send_size[1m]))'
 echo "logs in $work"

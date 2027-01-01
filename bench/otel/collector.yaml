@@ -1,4 +1,8 @@
 receivers:
+  # The Collector's own telemetry, pushed as exponential histograms (see service.telemetry).
+  otlp/self:
+    protocols:
+      http: {endpoint: 127.0.0.1:4318}
   hostmetrics:
     collection_interval: 5s
     scrapers:
@@ -37,16 +41,27 @@ service:
   telemetry:
     metrics:
       level: detailed
+      views:
+        # One histogram as base-2 exponential, so both copies carry native histograms; the
+        # others stay explicit for the classic histogram_quantile check.
+        - selector: {instrument_name: otelcol_processor_batch_batch_send_size}
+          stream:
+            aggregation:
+              base2_exponential_bucket_histogram: {max_size: 160, max_scale: 20}
       readers:
         - pull:
             exporter:
               prometheus: {host: 127.0.0.1, port: 8888}
+        - periodic:
+            interval: 5000
+            exporter:
+              otlp: {protocol: http/protobuf, endpoint: "http://127.0.0.1:4318"}
   pipelines:
     metrics/cum:
-      receivers: [hostmetrics, prometheus/self]
+      receivers: [hostmetrics, prometheus/self, otlp/self]
       processors: [resource/cum, batch]
       exporters: [otlphttp]
     metrics/delta:
-      receivers: [hostmetrics, prometheus/self]
+      receivers: [hostmetrics, prometheus/self, otlp/self]
       processors: [resource/delta, cumulativetodelta, batch]
       exporters: [otlphttp/json]
