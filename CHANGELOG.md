@@ -45,6 +45,14 @@ release; breaking changes are listed under each release.
 - SQL, HTTP and the Python and Node packages return a histogram as a JSON object (`count`,
   `sum`, `min`, `max`, `scale`, `zero_threshold`, `zero_count`, `positive` and `negative` with
   `offset` and `counts`); a stale marker is null. `count(field)` works on histogram fields.
+- PromQL: `histogram_quantile`, `histogram_count`, `histogram_sum`, `histogram_avg` and
+  `histogram_fraction` over native histograms, their `rate` and `increase` (delta streams
+  summed, cumulative ones extrapolated as Prometheus does, resets by a fall in count or a new
+  start time) and `sum` with any grouping. Quantiles and fractions interpolate exponentially
+  within a bucket, as Prometheus 3 does; histograms at different scales merge exactly.
+  `histogram_quantile` answers classic `le` buckets and native histograms side by side. Queries
+  that return histograms (`sum(rate(x[5m]))`) answer in Prometheus' `histogram`/`histograms`
+  form, which Grafana's heatmaps read. SQL functions over histograms come later.
 
 ### Counters in SQL
 

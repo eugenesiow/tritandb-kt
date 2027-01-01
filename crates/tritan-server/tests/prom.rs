@@ -705,4 +705,18 @@ fn native_histograms_over_remote_write() {
     );
     let m = ts.req("GET", "/metrics", &[], b"").text();
     assert!(m.contains("tritan_ingest_rejected_points_total 1"), "{m}");
+    // Bucket boundaries as Prometheus has them: schema 1, index 3 ends at 2^(3/2 + 1/2) = 4.
+    let v = instant(
+        &ts,
+        r#"histogram_quantile(1, rpc_seconds{job="v1"})"#,
+        T0 + 50_000,
+    );
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].1, 4.0);
+    let v = instant(
+        &ts,
+        r#"histogram_count(rpc_seconds{job="v2"})"#,
+        T0 + 50_000,
+    );
+    assert_eq!(v[0].1, 5.0);
 }

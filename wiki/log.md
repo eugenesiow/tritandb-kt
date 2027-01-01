@@ -222,3 +222,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2027-01-01] build | Native histograms, stage 2: ingest
 - OTLP exponential histograms and Prometheus native histograms (remote write 1.0 and 2.0) are stored as histogram values; field numbers checked against Prometheus' `prompb` protos. Histograms that cannot be stored exactly (custom buckets, fractional float counts) are skipped and counted, not fatal. [[otlp-metrics-design]] §7.
+
+## [2027-01-01] build | Native histograms, stage 3: PromQL
+- `histogram_quantile`, `histogram_count`, `histogram_sum`, `histogram_avg` and `histogram_fraction` over native histograms, with `rate`/`increase` (delta and cumulative, exact resets) and `sum` by group; histogram results in Prometheus' JSON form. Delta, cumulative and restarted copies agree exactly. SQL functions over histograms are next. [[otlp-metrics-design]] §7.

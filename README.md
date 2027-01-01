@@ -142,7 +142,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 | v0.1 | Embedded library: codecs, block format, storage engine, query engine | Done |
 | v0.2 | Server: InfluxDB, Prometheus, SQL and Arrow interfaces; benchmarks | Done |
 | v0.2.x | Python and Node packages | Done: Python (0.2.1), Node (0.2.2) |
-| v0.3 | OTLP ingest, native histograms, rollups, Parquet export, object-storage tiering, MQTT | In progress: OTLP ingest built |
+| v0.3 | OTLP ingest, native histograms, rollups, Parquet export, object-storage tiering, MQTT | In progress: OTLP ingest and native histograms built |
 | Later | PostgreSQL wire protocol, Flight SQL, SPARQL over the paper's semantic layer, forecasting | On demand |
 
 The full plan, with each milestone's gate and results, is in [`wiki/synthesis/rebuild-plan.md`](wiki/synthesis/rebuild-plan.md).

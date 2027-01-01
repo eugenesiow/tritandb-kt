@@ -854,3 +854,126 @@ fn exponential_histograms_are_stored_natively() {
     );
     assert_eq!(r.text(), "count(value)\r\n3\r\n");
 }
+
+#[test]
+fn promql_reads_native_histograms() {
+    let ts = TestServer::new();
+    // Every 10 s, 4 observations: one in (1, 2], two in (2, 4], one in (4, 8], summing to 10.
+    let point = |start: i64, t: i64, n: u64| Exp {
+        p: Point {
+            attrs: Vec::new(),
+            start: ns(start),
+            time: ns(t),
+            flags: 0,
+        },
+        count: 4 * n,
+        sum: Some(10.0 * n as f64),
+        scale: 0,
+        positive: tritan::Buckets {
+            offset: 0,
+            counts: vec![n, 2 * n, n],
+        },
+        ..Exp::default()
+    };
+    let metric = |temporality, p| Metric {
+        name: "rpc.duration".into(),
+        unit: "s".into(),
+        data: Data::Exponential {
+            points: vec![p],
+            temporality,
+        },
+    };
+    let restart = T0 + 275_000;
+    for i in 1..=30i64 {
+        let t = T0 + i * 10_000;
+        let n = i as u64;
+        // "c" restarts before point 28, with a new start time.
+        let c = if i >= 28 {
+            point(restart, t, n - 27)
+        } else {
+            point(T0, t, n)
+        };
+        let (rejected, _) = write(
+            &ts,
+            &[
+                resource("a", vec![metric(2, point(T0, t, n))]),
+                resource("b", vec![metric(1, point(t - 10_000, t, 1))]),
+                resource("c", vec![metric(2, c)]),
+            ],
+        );
+        assert_eq!(rejected, 0);
+    }
+    let t = T0 + 300_000;
+    let by_job = |q: &str| -> Vec<(String, f64)> {
+        instant(&ts, q, t)
+            .iter()
+            .map(|(m, v)| (label(m, "job").unwrap_or_default(), *v))
+            .collect()
+    };
+    let each = |q: &str, want: f64| {
+        let got = by_job(q);
+        assert_eq!(got.len(), 3, "{q}: {got:?}");
+        for (job, v) in got {
+            assert!(close(v, want), "{q}: {job} = {v}, want {want}");
+        }
+    };
+    // Window (t − 60 s, t]: six points. Delta: 6 × 4 = 24. Cumulative: 20 sampled over 50 s,
+    // extrapolated to 60 s = 24 (for "c", across its restart).
+    let x = "rpc_duration_seconds";
+    each(&format!("histogram_count(increase({x}[1m]))"), 24.0);
+    each(&format!("histogram_count(rate({x}[1m]))"), 0.4);
+    each(&format!("histogram_sum(increase({x}[1m]))"), 60.0);
+    each(&format!("histogram_avg(increase({x}[1m]))"), 2.5);
+    // The median is halfway through (2, 4] in log space: 2^1.5.
+    each(
+        &format!("histogram_quantile(0.5, sum by (job) (rate({x}[1m])))"),
+        2f64.powf(1.5),
+    );
+    each(&format!("histogram_fraction(0, 2, rate({x}[1m]))"), 0.25);
+    let all = by_job(&format!("histogram_count(sum(increase({x}[1m])))"));
+    assert_eq!(all.len(), 1);
+    assert!(close(all[0].1, 72.0), "{all:?}");
+    // Instant: the newest histogram as stored.
+    let got = by_job(&format!("histogram_count({x})"));
+    assert_eq!(
+        got,
+        [
+            ("shop/a".into(), 120.0),
+            ("shop/b".into(), 4.0),
+            ("shop/c".into(), 12.0)
+        ]
+    );
+    // Functions of classic histograms still work beside these; floats give nothing.
+    assert!(by_job(&format!("histogram_count(rate({x}_count[1m]))")).is_empty());
+    // Histogram results, as Prometheus' API shows them.
+    let q = format!(r#"sum(increase({x}{{job="shop/b"}}[1m]))"#);
+    let r = ts.req(
+        "GET",
+        &format!("/api/v1/query?query={}&time={}", enc(&q), t as f64 / 1000.0),
+        &[],
+        b"",
+    );
+    assert_eq!(
+        r.text(),
+        r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"histogram":[1767225900,{"count":"24","sum":"60","buckets":[[0,"1","2","6"],[0,"2","4","12"],[0,"4","8","6"]]}]}]}}"#
+    );
+    let r = ts.req(
+        "GET",
+        &format!(
+            "/api/v1/query_range?query={}&start={}&end={}&step=60",
+            enc(&format!("rate({x}[1m])")),
+            (T0 + 240_000) as f64 / 1000.0,
+            t as f64 / 1000.0
+        ),
+        &[],
+        b"",
+    );
+    let text = r.text();
+    assert_eq!(
+        text.matches(r#""histograms":[[1767225840,{"count":"0.4""#)
+            .count(),
+        3,
+        "{text}"
+    );
+    assert!(!text.contains("__name__"), "rate drops the name: {text}");
+}

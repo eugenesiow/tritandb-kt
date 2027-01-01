@@ -10,10 +10,11 @@
 //! samples in `(t - r, t]`; `rate`/`increase`/`delta` extrapolate as Prometheus does;
 //! arithmetic drops the metric name, filtering comparisons keep it.
 
+use super::hist::FHist;
 use super::parse::{AggOp, BinOp, Expr, Grouping, MatchOp, Matcher, Matching, Selector};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tritan::{Array, ColumnType, Db, Query, TagFilter, Values};
+use tritan::{Array, ColumnType, Db, Histogram, Query, TagFilter, Values};
 
 /// Labels, sorted by name.
 pub type Labels = Vec<(String, String)>;
@@ -52,6 +53,9 @@ pub struct Samples {
     pub vs: Vec<f64>,
     /// OTLP reset times (database units, 0 if unknown), one per time, when asked for.
     pub start: Option<Vec<i64>>,
+    /// Native histograms, one per time, when histograms were selected (`vs` then holds their
+    /// observation counts, or the stale marker).
+    pub hs: Option<Vec<Histogram>>,
 }
 
 impl Samples {
@@ -185,17 +189,19 @@ impl Ctx<'_> {
         to: i64,
         g: &(dyn Fn(Labels, Samples) -> Option<U> + Sync),
     ) -> Result<Vec<U>, String> {
-        self.select_map_with(sel, from, to, false, g)
+        self.select_map_with(sel, from, to, false, false, g)
     }
 
     /// As [`select_map`](Self::select_map); with `with_start`, samples also carry the OTLP
-    /// reset times of their table's `start_time` field, where it has one.
+    /// reset times of their table's `start_time` field, where it has one. With `hist`, only
+    /// native histogram metrics are read (into [`Samples::hs`]); without, only numeric ones.
     fn select_map_with<U: Send>(
         &self,
         sel: &Selector,
         from: i64,
         to: i64,
         with_start: bool,
+        hist: bool,
         g: &(dyn Fn(Labels, Samples) -> Option<U> + Sync),
     ) -> Result<Vec<U>, String> {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -308,7 +314,11 @@ impl Ctx<'_> {
                     let start = starts
                         .as_ref()
                         .map(|s| starts_of(s, col.validity.as_deref()));
-                    let mut samples = samples_of(&ts, col);
+                    let mut samples = if hist {
+                        hist_samples_of(&ts, col)
+                    } else {
+                        samples_of(&ts, col)
+                    };
                     if samples.vs.len() == start.as_ref().map_or(samples.vs.len(), Vec::len) {
                         samples.start = start;
                     }
@@ -405,25 +415,151 @@ impl Ctx<'_> {
         let (start, step, steps, offset) = (self.start, self.step, self.steps, sel.offset_ms);
         let range = *range;
         let with_start = cumulative.is_some();
-        let series = self.select_map_with(sel, from, to, with_start, &|labels, mut samples| {
-            let counter = cumulative.filter(|_| !is_delta(&labels));
-            if samples.vs.iter().any(|&v| is_stale(v)) {
-                let keep: Vec<bool> = samples.vs.iter().map(|&v| !is_stale(v)).collect();
-                let pick = |x: &[i64]| -> Vec<i64> {
-                    x.iter()
-                        .zip(&keep)
-                        .filter(|&(_, &k)| k)
-                        .map(|(&t, _)| t)
-                        .collect()
-                };
-                samples = Samples {
-                    ts: Arc::new(pick(&samples.ts)),
-                    start: samples.start.as_deref().map(pick),
-                    vs: samples.vs.into_iter().filter(|&v| !is_stale(v)).collect(),
-                };
+        let series =
+            self.select_map_with(sel, from, to, with_start, false, &|labels, mut samples| {
+                let counter = cumulative.filter(|_| !is_delta(&labels));
+                if samples.vs.iter().any(|&v| is_stale(v)) {
+                    let keep: Vec<bool> = samples.vs.iter().map(|&v| !is_stale(v)).collect();
+                    let pick = |x: &[i64]| -> Vec<i64> {
+                        x.iter()
+                            .zip(&keep)
+                            .filter(|&(_, &k)| k)
+                            .map(|(&t, _)| t)
+                            .collect()
+                    };
+                    samples = Samples {
+                        ts: Arc::new(pick(&samples.ts)),
+                        start: samples.start.as_deref().map(pick),
+                        vs: samples.vs.into_iter().filter(|&v| !is_stale(v)).collect(),
+                        hs: None,
+                    };
+                }
+                let (ts, vs) = (&samples.ts[..], &samples.vs[..]);
+                let st = samples.start.as_deref().unwrap_or(&[]);
+                let mut values = Vec::with_capacity(steps);
+                let (mut lo, mut hi) = (0, 0);
+                for i in 0..steps {
+                    let t = start + step * i as i64 - offset;
+                    while hi < ts.len() && ts[hi] <= t {
+                        hi += 1;
+                    }
+                    while lo < hi && ts[lo] <= t - range {
+                        lo += 1;
+                    }
+                    values.push(match counter {
+                        _ if lo >= hi => None,
+                        Some(c) => c(
+                            &ts[lo..hi],
+                            &vs[lo..hi],
+                            st.get(lo..hi).unwrap_or(&[]),
+                            t - range,
+                            t,
+                        ),
+                        None => f(&ts[lo..hi], &vs[lo..hi], t - range, t),
+                    });
+                }
+                values.iter().any(Option::is_some).then_some(Series {
+                    labels,
+                    values,
+                    drop_name: !keep_name,
+                })
+            })?;
+        Ok(Val::Vector(series))
+    }
+
+    /// Whether a selector matches a native histogram metric.
+    fn selects_histograms(&self, sel: &Selector) -> Result<bool, String> {
+        for m in resolve(self.db, &sel.matchers)? {
+            if let Some(def) = self.db.table(&m.table).map_err(|e| e.to_string())?
+                && def.fields.get(m.field).map(|f| f.column_type) == Some(ColumnType::Histogram)
+            {
+                return Ok(true);
             }
-            let (ts, vs) = (&samples.ts[..], &samples.vs[..]);
-            let st = samples.start.as_deref().unwrap_or(&[]);
+        }
+        Ok(false)
+    }
+
+    /// Evaluates a native histogram expression: a selector of histogram metrics, `rate` or
+    /// `increase` of one, or `sum` (with any grouping) of those. `None` if `e` is not one.
+    pub fn hist_expr(&self, e: &Expr) -> Result<Option<Vec<HSeries>>, String> {
+        Ok(match e {
+            Expr::Vector(sel) if self.selects_histograms(sel)? => Some(self.hist_instant(sel)?),
+            Expr::Call(name, args) if matches!(name.as_str(), "rate" | "increase") => {
+                match args.as_slice() {
+                    [Expr::Range(sel, range)] if self.selects_histograms(sel)? => {
+                        let mut v = self.hist_range(sel, *range, name == "rate")?;
+                        for s in &mut v {
+                            s.labels.retain(|(k, _)| k != "__name__");
+                        }
+                        Some(v)
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Agg {
+                op: AggOp::Sum,
+                param: None,
+                expr,
+                grouping,
+            } => self
+                .hist_expr(expr)?
+                .map(|v| hist_sum(v, grouping, self.steps)),
+            _ => None,
+        })
+    }
+
+    /// An instant selector of histogram metrics.
+    fn hist_instant(&self, sel: &Selector) -> Result<Vec<HSeries>, String> {
+        let from = self.start - sel.offset_ms - self.lookback + 1;
+        let to = self.t(self.steps - 1) - sel.offset_ms;
+        let (start, step, steps, offset, lookback) = (
+            self.start,
+            self.step,
+            self.steps,
+            sel.offset_ms,
+            self.lookback,
+        );
+        self.select_map_with(sel, from, to, false, true, &|labels, samples| {
+            let hs = samples.hs.as_ref()?;
+            let mut values = Vec::with_capacity(steps);
+            let mut hi = 0;
+            for i in 0..steps {
+                let t = start + step * i as i64 - offset;
+                while hi < samples.len() && samples.ts[hi] <= t {
+                    hi += 1;
+                }
+                values.push(match hi.checked_sub(1) {
+                    Some(k) if samples.ts[k] > t - lookback && !hs[k].is_stale() => {
+                        Some(FHist::of(&hs[k]))
+                    }
+                    _ => None,
+                });
+            }
+            values
+                .iter()
+                .any(Option::is_some)
+                .then_some(HSeries { labels, values })
+        })
+    }
+
+    /// `rate` or `increase` of a histogram range selector: cumulative series extrapolate as
+    /// Prometheus does (a fall in count, or a new OTLP reset time, is a reset); delta series
+    /// add their points.
+    fn hist_range(&self, sel: &Selector, range: i64, rate: bool) -> Result<Vec<HSeries>, String> {
+        let from = self.start - sel.offset_ms - range + 1;
+        let to = self.t(self.steps - 1) - sel.offset_ms;
+        let (start, step, steps, offset) = (self.start, self.step, self.steps, sel.offset_ms);
+        self.select_map_with(sel, from, to, true, true, &|labels, samples| {
+            let all = samples.hs.as_ref()?;
+            let keep: Vec<usize> = (0..all.len()).filter(|&i| !all[i].is_stale()).collect();
+            let ts: Vec<i64> = keep.iter().map(|&i| samples.ts[i]).collect();
+            let hs: Vec<&Histogram> = keep.iter().map(|&i| &all[i]).collect();
+            let counts: Vec<f64> = hs.iter().map(|h| h.count as f64).collect();
+            let st: Vec<i64> = match &samples.start {
+                Some(s) => keep.iter().map(|&i| s[i]).collect(),
+                None => Vec::new(),
+            };
+            let delta = is_delta(&labels);
             let mut values = Vec::with_capacity(steps);
             let (mut lo, mut hi) = (0, 0);
             for i in 0..steps {
@@ -434,25 +570,39 @@ impl Ctx<'_> {
                 while lo < hi && ts[lo] <= t - range {
                     lo += 1;
                 }
-                values.push(match counter {
-                    _ if lo >= hi => None,
-                    Some(c) => c(
-                        &ts[lo..hi],
-                        &vs[lo..hi],
-                        st.get(lo..hi).unwrap_or(&[]),
-                        t - range,
-                        t,
-                    ),
-                    None => f(&ts[lo..hi], &vs[lo..hi], t - range, t),
+                values.push(if lo >= hi {
+                    None
+                } else if delta {
+                    let mut sum = FHist::empty();
+                    for h in &hs[lo..hi] {
+                        sum.add(&FHist::of(h), 1.0);
+                    }
+                    if rate {
+                        sum.mul(1000.0 / range as f64);
+                    }
+                    Some(sum)
+                } else if hi - lo < 2 {
+                    None
+                } else {
+                    // Last − first, plus the value before each reset.
+                    let mut raw = FHist::of(hs[hi - 1]);
+                    raw.add(&FHist::of(hs[lo]), -1.0);
+                    let (c, s) = (&counts[lo..hi], st.get(lo..hi).unwrap_or(&[]));
+                    for k in 1..c.len() {
+                        if is_reset(c, s, k) {
+                            raw.add(&FHist::of(hs[lo + k - 1]), 1.0);
+                        }
+                    }
+                    let f = extrapolation(&ts[lo..hi], c[0], raw.count, t - range, t, true, rate);
+                    raw.mul(f);
+                    Some(raw)
                 });
             }
-            values.iter().any(Option::is_some).then_some(Series {
-                labels,
-                values,
-                drop_name: !keep_name,
-            })
-        })?;
-        Ok(Val::Vector(series))
+            values
+                .iter()
+                .any(Option::is_some)
+                .then_some(HSeries { labels, values })
+        })
     }
 
     fn scalar_arg(&self, args: &[Expr], i: usize, f: &str) -> Result<Vec<f64>, String> {
@@ -687,8 +837,36 @@ impl Ctx<'_> {
             "histogram_quantile" => {
                 n_args(2)?;
                 let q = self.scalar_arg(args, 0, name)?;
+                // Classic (`le`) buckets and native histograms, side by side.
                 let v = self.vector_arg(args, 1, name)?;
-                Ok(Val::Vector(histogram_quantile(&q, v, self.steps)))
+                let mut out = histogram_quantile(&q, v, self.steps);
+                if let Some(h) = self.hist_expr(&args[1])? {
+                    out.extend(hist_map(h, |x, i| x.quantile(q[i])));
+                }
+                Ok(Val::Vector(out))
+            }
+            "histogram_count" | "histogram_sum" | "histogram_avg" => {
+                n_args(1)?;
+                let f = |x: &FHist, _: usize| match name {
+                    "histogram_count" => x.count,
+                    "histogram_sum" => x.sum,
+                    _ => x.sum / x.count,
+                };
+                Ok(Val::Vector(
+                    self.hist_expr(&args[0])?
+                        .map(|h| hist_map(h, f))
+                        .unwrap_or_default(),
+                ))
+            }
+            "histogram_fraction" => {
+                n_args(3)?;
+                let lo = self.scalar_arg(args, 0, name)?;
+                let hi = self.scalar_arg(args, 1, name)?;
+                Ok(Val::Vector(
+                    self.hist_expr(&args[2])?
+                        .map(|h| hist_map(h, |x, i| x.fraction(lo[i], hi[i])))
+                        .unwrap_or_default(),
+                ))
             }
             _ => Err(format!("unknown or unsupported function {name}")),
         }
@@ -711,21 +889,7 @@ impl Ctx<'_> {
             },
             None => None,
         };
-        let group_of = |l: &Labels| -> Labels {
-            match grouping {
-                Grouping::None => Vec::new(),
-                Grouping::By(keys) => l
-                    .iter()
-                    .filter(|(k, _)| keys.contains(k))
-                    .cloned()
-                    .collect(),
-                Grouping::Without(keys) => l
-                    .iter()
-                    .filter(|(k, _)| k != "__name__" && !keys.contains(k))
-                    .cloned()
-                    .collect(),
-            }
-        };
+        let group_of = |l: &Labels| group_key(l, grouping);
         let mut groups: BTreeMap<Labels, Vec<usize>> = BTreeMap::new();
         for (i, s) in input.iter().enumerate() {
             groups.entry(group_of(&s.labels)).or_default().push(i);
@@ -903,11 +1067,13 @@ fn samples_of(ts: &Arc<Vec<i64>>, col: Array) -> Samples {
             ts: Arc::new(Vec::new()),
             vs,
             start: None,
+            hs: None,
         },
         None => Samples {
             ts: Arc::clone(ts),
             vs,
             start: None,
+            hs: None,
         },
         Some(valid) => {
             let (t, v) = ts
@@ -921,8 +1087,48 @@ fn samples_of(ts: &Arc<Vec<i64>>, col: Array) -> Samples {
                 ts: Arc::new(t),
                 vs: v,
                 start: None,
+                hs: None,
             }
         }
+    }
+}
+
+/// A histogram column's non-null values as samples: `hs` holds the histograms, `vs` their
+/// counts (the stale marker for a stale one). Other columns give no samples.
+fn hist_samples_of(ts: &Arc<Vec<i64>>, col: Array) -> Samples {
+    let Values::Histogram(v) = col.values else {
+        return Samples {
+            ts: Arc::new(Vec::new()),
+            vs: Vec::new(),
+            start: None,
+            hs: None,
+        };
+    };
+    let (t, hs): (Vec<i64>, Vec<Histogram>) = match &col.validity {
+        None => (ts.to_vec(), v),
+        Some(valid) => ts
+            .iter()
+            .zip(v)
+            .zip(valid)
+            .filter(|&(_, &k)| k)
+            .map(|((&t, h), _)| (t, h))
+            .unzip(),
+    };
+    let vs = hs
+        .iter()
+        .map(|h| {
+            if h.is_stale() {
+                f64::from_bits(STALE_NAN)
+            } else {
+                h.count as f64
+            }
+        })
+        .collect();
+    Samples {
+        ts: Arc::new(t),
+        vs,
+        start: None,
+        hs: Some(hs),
     }
 }
 
@@ -1206,8 +1412,7 @@ fn extrapolated(
     if n < 2 {
         return None;
     }
-    let (first, last) = ((ts[0], vs[0]), (ts[n - 1], vs[n - 1]));
-    let mut result = last.1 - first.1;
+    let mut result = vs[n - 1] - vs[0];
     if counter {
         for i in 1..n {
             if is_reset(vs, starts, i) {
@@ -1215,6 +1420,22 @@ fn extrapolated(
             }
         }
     }
+    Some(result * extrapolation(ts, vs[0], result, range_start, range_end, counter, rate))
+}
+
+/// Prometheus' extrapolation factor for a window's raw change `result` (first value `first_v`):
+/// the sampled interval stretched towards the window's ends, per second for a rate.
+fn extrapolation(
+    ts: &[i64],
+    first_v: f64,
+    result: f64,
+    range_start: i64,
+    range_end: i64,
+    counter: bool,
+    rate: bool,
+) -> f64 {
+    let n = ts.len();
+    let (first, last) = ((ts[0], first_v), (ts[n - 1], 0.0));
     let secs = |ms: i64| ms as f64 / 1000.0;
     let mut to_start = secs(first.0 - range_start);
     let to_end = secs(range_end - last.0);
@@ -1242,7 +1463,7 @@ fn extrapolated(
     if rate {
         factor /= secs(range_end - range_start);
     }
-    Some(result * factor)
+    factor
 }
 
 /// Whether a counter reset between samples `i - 1` and `i`: its value fell, or its OTLP reset
@@ -1260,6 +1481,70 @@ fn is_delta(labels: &Labels) -> bool {
     labels
         .iter()
         .any(|(k, v)| k == crate::otlp::TEMPORALITY_TAG && v == "delta")
+}
+
+/// A native histogram series: labels and a histogram per step.
+#[derive(Debug, Clone)]
+pub struct HSeries {
+    /// Labels.
+    pub labels: Labels,
+    /// Histogram per step.
+    pub values: Vec<Option<FHist>>,
+}
+
+/// The labels an aggregation groups by.
+fn group_key(l: &Labels, grouping: &Grouping) -> Labels {
+    match grouping {
+        Grouping::None => Vec::new(),
+        Grouping::By(keys) => l
+            .iter()
+            .filter(|(k, _)| keys.contains(k))
+            .cloned()
+            .collect(),
+        Grouping::Without(keys) => l
+            .iter()
+            .filter(|(k, _)| k != "__name__" && !keys.contains(k))
+            .cloned()
+            .collect(),
+    }
+}
+
+/// `sum` of histogram series by group, step by step.
+fn hist_sum(v: Vec<HSeries>, grouping: &Grouping, steps: usize) -> Vec<HSeries> {
+    let mut groups: BTreeMap<Labels, Vec<Option<FHist>>> = BTreeMap::new();
+    for s in v {
+        let acc = groups
+            .entry(group_key(&s.labels, grouping))
+            .or_insert_with(|| vec![None; steps]);
+        for (a, x) in acc.iter_mut().zip(s.values) {
+            if let Some(x) = x {
+                match a {
+                    Some(a) => a.add(&x, 1.0),
+                    None => *a = Some(x),
+                }
+            }
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(labels, values)| HSeries { labels, values })
+        .collect()
+}
+
+/// A float per step from each histogram series; the metric name is dropped.
+fn hist_map(v: Vec<HSeries>, f: impl Fn(&FHist, usize) -> f64) -> Vec<Series> {
+    v.into_iter()
+        .map(|s| Series {
+            labels: s.labels,
+            values: s
+                .values
+                .iter()
+                .enumerate()
+                .map(|(i, x)| x.as_ref().map(|x| f(x, i)))
+                .collect(),
+            drop_name: true,
+        })
+        .collect()
 }
 
 /// irate / idelta from the last two samples.

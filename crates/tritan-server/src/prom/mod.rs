@@ -12,6 +12,7 @@
 //!   answers, for clients such as Grafana that probe them.
 
 pub mod eval;
+pub mod hist;
 pub mod parse;
 pub mod remote;
 
@@ -375,6 +376,14 @@ fn query(req: &Request, st: &State, range: bool, cancel: &dyn Fn() -> bool) -> R
         lookback,
         cancel,
     };
+    // Native histogram results, in Prometheus' `histogram`/`histograms` form.
+    let hists = match ctx.hist_expr(&expr) {
+        Ok(h) => h.unwrap_or_default(),
+        Err(e) => {
+            st.metrics.inc(&st.metrics.query_errors);
+            return error(422, "execution", &e);
+        }
+    };
     let val = match ctx.eval(&expr).and_then(|v| match v {
         Val::Vector(v) => eval::finish(v).map(Val::Vector),
         v => Ok(v),
@@ -412,9 +421,19 @@ fn query(req: &Request, st: &State, range: bool, cancel: &dyn Fn() -> bool) -> R
                     })
                 })
                 .collect();
+            let items = items.into_iter().chain(hists.iter().filter_map(|h| {
+                h.values[0].as_ref().map(|x| {
+                    format!(
+                        r#"{{"metric":{},"histogram":[{},{}]}}"#,
+                        labels_json(&h.labels),
+                        fmt_time(start),
+                        x.to_json(fmt_value)
+                    )
+                })
+            }));
             format!(
                 r#"{{"resultType":"vector","result":[{}]}}"#,
-                items.join(",")
+                items.collect::<Vec<_>>().join(",")
             )
         }
         (Val::Scalar(v), true) => {
@@ -458,11 +477,30 @@ fn query(req: &Request, st: &State, range: bool, cancel: &dyn Fn() -> bool) -> R
             let mut data =
                 String::with_capacity(48 + items.iter().map(|s| s.len() + 1).sum::<usize>());
             data.push_str(r#"{"resultType":"matrix","result":["#);
-            for (i, s) in items.iter().enumerate() {
+            let hist_items = hists
+                .iter()
+                .filter(|h| h.values.iter().any(Option::is_some))
+                .map(|h| {
+                    let pts: Vec<String> = h
+                        .values
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, x)| {
+                            x.as_ref()
+                                .map(|x| format!("[{},{}]", fmt_time(t(i)), x.to_json(fmt_value)))
+                        })
+                        .collect();
+                    format!(
+                        r#"{{"metric":{},"histograms":[{}]}}"#,
+                        labels_json(&h.labels),
+                        pts.join(",")
+                    )
+                });
+            for (i, s) in items.into_iter().chain(hist_items).enumerate() {
                 if i > 0 {
                     data.push(',');
                 }
-                data.push_str(s);
+                data.push_str(&s);
             }
             data.push_str("]}");
             data
