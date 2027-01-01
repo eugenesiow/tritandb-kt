@@ -109,6 +109,9 @@ impl Default for Histogram {
 }
 
 impl Histogram {
+    /// Most buckets one side may span ([`MAX_BUCKETS`]).
+    pub const MAX_BUCKETS: usize = MAX_BUCKETS;
+
     /// True if this is a Prometheus staleness marker.
     pub fn is_stale(&self) -> bool {
         self.sum.to_bits() == STALE_NAN

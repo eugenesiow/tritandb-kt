@@ -234,7 +234,7 @@ fn column(
                 |&Run { b, lo, hi }| {
                     let a = batches[b].columns.get(*index);
                     (lo..hi).map(move |r| match a?.get(r) {
-                        Some(tritan::Value::Histogram(h)) => Some(tritan_sql::histogram_json(&h)),
+                        Some(tritan::Value::Histogram(h)) => tritan_sql::histogram_json(&h),
                         _ => None,
                     })
                 },

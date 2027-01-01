@@ -219,3 +219,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2027-01-01] build | Native histograms, stage 1: a histogram column type
 - Option A, chosen on measurements: wide rows store every row densely, so throughput fell from 465k to 95k points/s as a table widened from 40 to 320 fields. The new `Histogram` column (block format 2, WAL tag 6) takes 40 B/row for a 40-bucket cumulative stream, against 91 for wide float rows. Bucket counts are differences from the previous row's, so a scale change needs no new block. Summaries are fixed-size (totals, reset-adjusted increases, ends, extremes). [[otlp-metrics-design]] §7.
+
+## [2027-01-01] build | Native histograms, stage 2: ingest
+- OTLP exponential histograms and Prometheus native histograms (remote write 1.0 and 2.0) are stored as histogram values; field numbers checked against Prometheus' `prompb` protos. Histograms that cannot be stored exactly (custom buckets, fractional float counts) are skipped and counted, not fatal. [[otlp-metrics-design]] §7.

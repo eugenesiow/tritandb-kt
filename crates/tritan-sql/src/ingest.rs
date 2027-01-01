@@ -87,6 +87,7 @@ fn lp_type(v: &FieldValue) -> ColumnType {
         FieldValue::I64(_) | FieldValue::U64(_) => ColumnType::I64,
         FieldValue::Bool(_) => ColumnType::Bool,
         FieldValue::Str(_) => ColumnType::Str,
+        FieldValue::Histogram(_) => ColumnType::Histogram,
     }
 }
 
@@ -150,6 +151,7 @@ pub fn write_lp(db: &tritan::Db, text: &[u8], from: i64, now_ns: i64) -> Result<
                 FieldValue::U64(x) => Value::I64(i64::try_from(*x).unwrap_or(i64::MAX)),
                 FieldValue::Bool(x) => Value::Bool(*x),
                 FieldValue::Str(x) => Value::Str(x.clone()),
+                FieldValue::Histogram(h) => Value::Histogram(h.clone()),
             });
         }
         let ts = match p.ts {

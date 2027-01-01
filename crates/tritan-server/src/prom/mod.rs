@@ -175,6 +175,7 @@ fn remote_write(req: &Request, st: &State) -> Response {
     };
     let ps = st.precision.per_second();
     let mut points = Points::new();
+    let (mut samples, mut histograms, mut skipped) = (0usize, 0usize, 0u64);
     for s in series {
         let mut name = None;
         let mut tags = Vec::with_capacity(s.labels.len());
@@ -199,16 +200,49 @@ fn remote_write(req: &Request, st: &State) -> Response {
                 ts,
                 [("value", FieldValue::F64(v))],
             );
+            samples += 1;
+        }
+        for h in s.histograms {
+            let Some(ts) = crate::convert_ts(h.ts, 1000, ps) else {
+                return Response::text(400, "timestamp out of range\n");
+            };
+            // Histograms that cannot be stored exactly are skipped, not fatal: failing the
+            // request would make the sender drop its good samples too.
+            let Ok(v) = h.value else {
+                skipped += 1;
+                continue;
+            };
+            let mut fields = vec![("value", FieldValue::Histogram(Box::new(v)))];
+            if h.start != 0
+                && let Some(s) = crate::convert_ts(h.start, 1000, ps)
+            {
+                fields.push(("start_time", FieldValue::I64(s)));
+            }
+            points.push(
+                &table,
+                tags.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                ts,
+                fields,
+            );
+            histograms += 1;
         }
     }
-    let n = points.len();
+    if skipped > 0 {
+        st.metrics.add(&st.metrics.ingest_rejected_points, skipped);
+    }
     match st.ingest.write(points) {
         Ok(()) => {
             let r = Response::empty(204);
             if v2 {
-                r.with("X-Prometheus-Remote-Write-Samples-Written", n.to_string())
-                    .with("X-Prometheus-Remote-Write-Histograms-Written", "0")
-                    .with("X-Prometheus-Remote-Write-Exemplars-Written", "0")
+                r.with(
+                    "X-Prometheus-Remote-Write-Samples-Written",
+                    samples.to_string(),
+                )
+                .with(
+                    "X-Prometheus-Remote-Write-Histograms-Written",
+                    histograms.to_string(),
+                )
+                .with("X-Prometheus-Remote-Write-Exemplars-Written", "0")
             } else {
                 r
             }
@@ -268,6 +302,7 @@ fn remote_read(req: &Request, st: &State, cancel: &dyn Fn() -> bool) -> Response
                     .map(|(labels, samples)| remote::Series {
                         labels,
                         samples: samples.pairs(),
+                        histograms: Vec::new(),
                     })
                     .collect::<Vec<_>>(),
             ),

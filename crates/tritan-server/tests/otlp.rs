@@ -9,8 +9,8 @@ use common::TestServer;
 use tritan_server::Config;
 use tritan_server::json::{self, Json};
 use tritan_server::otlp::{
-    Data, Hist, Metric, Number, OtlpConfig, Point, Resource, Summ, Translation, decode_response_pb,
-    encode_pb,
+    Data, Exp, Hist, Metric, Number, OtlpConfig, Point, Resource, Summ, Translation,
+    decode_response_pb, encode_pb,
 };
 
 const T0: i64 = 1_767_225_600_000; // 2026-01-01T00:00:00Z, ms
@@ -406,7 +406,14 @@ fn summaries_gauges_and_refused_points() {
             Metric {
                 name: "latency.exp".into(),
                 unit: "s".into(),
-                data: Data::Exponential(2),
+                data: Data::Exponential {
+                    points: vec![Exp {
+                        p: p(&[]),
+                        scale: 21, // finer than OpenTelemetry allows
+                        ..Exp::default()
+                    }],
+                    temporality: 2,
+                },
             },
             Metric {
                 name: "bad".into(),
@@ -419,8 +426,8 @@ fn summaries_gauges_and_refused_points() {
         ],
     )];
     let (rejected, msg) = write(&ts, &rs);
-    assert_eq!(rejected, 3);
-    assert!(msg.contains("exponential histograms"), "{msg}");
+    assert_eq!(rejected, 2);
+    assert!(msg.contains("latency.exp: histogram scale 21"), "{msg}");
     assert!(msg.contains("no valid time"), "{msg}");
     let v = instant(&ts, "rpc_latency_milliseconds", t);
     let got: Vec<(String, f64)> = v
@@ -731,4 +738,119 @@ fn start_time_marks_resets_values_hide() {
     assert_eq!(r.status, 204, "{}", r.text());
     let v = instant(&ts, "increase(plain_total[1m])", t);
     assert!(close(v[0].1, 108.0), "{v:?}");
+}
+
+fn exp_point(attrs_: &[(&str, &str)], start: i64, t: i64, scale: i32, counts: Vec<u64>) -> Exp {
+    let count = counts.iter().sum::<u64>() + 1;
+    Exp {
+        p: Point {
+            attrs: attrs(attrs_),
+            start: ns(start),
+            time: ns(t),
+            flags: 0,
+        },
+        count,
+        sum: Some(count as f64 * 0.25),
+        scale,
+        zero_count: 1,
+        zero_threshold: 0.0,
+        positive: tritan::Buckets { offset: -4, counts },
+        negative: tritan::Buckets::default(),
+        min: Some(0.0),
+        max: Some(2.0),
+    }
+}
+
+#[test]
+fn exponential_histograms_are_stored_natively() {
+    let ts = TestServer::new();
+    let metric = |temporality, points| Metric {
+        name: "http.server.request.duration".into(),
+        unit: "s".into(),
+        data: Data::Exponential {
+            points,
+            temporality,
+        },
+    };
+    for i in 1..=3i64 {
+        let t = T0 + i * 10_000;
+        let (rejected, msg) = write(
+            &ts,
+            &[
+                resource(
+                    "a",
+                    vec![metric(
+                        2,
+                        vec![exp_point(&[], T0, t, 3, vec![i as u64, 0, 2])],
+                    )],
+                ),
+                resource(
+                    "b",
+                    vec![metric(1, vec![exp_point(&[], t - 10_000, t, 3, vec![1])])],
+                ),
+            ],
+        );
+        assert_eq!((rejected, msg.as_str()), (0, ""));
+    }
+    // A stale point ends the cumulative stream.
+    let stale = Exp {
+        p: Point {
+            flags: 1,
+            ..exp_point(&[], T0, T0 + 40_000, 3, vec![]).p
+        },
+        ..Exp::default()
+    };
+    write(&ts, &[resource("a", vec![metric(2, vec![stale])])]);
+    let r = ts.req(
+        "GET",
+        &format!(
+            "/api/v1/sql?format=csv&q={}",
+            enc(
+                "SELECT job, value, start_time FROM http_server_request_duration_seconds \
+                 WHERE job = 'shop/a'"
+            )
+        ),
+        &[],
+        b"",
+    );
+    let text = r.text();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 5, "{text}");
+    assert_eq!(lines[0], "job,value,start_time");
+    assert_eq!(
+        lines[1],
+        format!(
+            "shop/a,\"{{\"\"count\"\":4,\"\"sum\"\":1.0,\"\"min\"\":0.0,\"\"max\"\":2.0,\"\"scale\"\":3,\"\"zero_threshold\"\":0.0,\"\"zero_count\"\":1,\"\"positive\"\":{{\"\"offset\"\":-4,\"\"counts\"\":[1,0,2]}},\"\"negative\"\":{{\"\"offset\"\":0,\"\"counts\"\":[]}}}}\",{T0}"
+        )
+    );
+    assert_eq!(
+        lines[4],
+        format!("shop/a,,{T0}"),
+        "a stale marker prints as null"
+    );
+    // Counts: the cumulative stream (3 points and a stale marker), the delta stream (3).
+    let r = ts.req(
+        "GET",
+        &format!(
+            "/api/v1/sql?format=csv&q={}",
+            enc("SELECT job, count(value) FROM http_server_request_duration_seconds GROUP BY job")
+        ),
+        &[],
+        b"",
+    );
+    assert_eq!(r.text(), "job,count(value)\r\nshop/a,4\r\nshop/b,3\r\n");
+    // The delta stream is its own series, tagged as such.
+    let r = ts.req(
+        "GET",
+        &format!(
+            "/api/v1/sql?format=csv&q={}",
+            enc(
+                "SELECT count(value) FROM http_server_request_duration_seconds \
+                 WHERE __temporality__ = 'delta'"
+            )
+        ),
+        &[],
+        b"",
+    );
+    assert_eq!(r.text(), "count(value)\r\n3\r\n");
 }

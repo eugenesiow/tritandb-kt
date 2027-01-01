@@ -25,12 +25,26 @@ release; breaking changes are listed under each release.
 - Explicit-bucket histograms are stored as one row per point, not one series per bucket. PromQL
   reads the buckets as `<name>_bucket{le="..."}`, so `histogram_quantile` works unchanged.
   Summaries read as `<name>{quantile="..."}`.
-- Exponential histograms are refused and counted in the response's partial success, not
-  dropped silently. Native histograms are planned.
+- Exponential histograms are stored as native histograms (see below).
 - Checked end to end with an OpenTelemetry Collector (`bench/otel/run.sh`): host metrics sent
   as cumulative and as delta copies give the same counter increases.
 - Per point, OTLP ingest is as fast as line protocol with one value per line (3.3M values/s
   against 2.7M on a laptop, 100 hosts × 10 gauges).
+
+### Native histograms
+
+- A new field type, `histogram`: one whole exponential histogram per value (scale, count, sum,
+  min, max, zero bucket, positive and negative buckets), exact, in OpenTelemetry's bucket layout.
+  Stored at about 40 bytes per histogram for a 40-bucket cumulative stream, less than half the
+  size of one float column per bucket.
+- OTLP exponential histograms and Prometheus native histograms (remote write 1.0 and 2.0,
+  integer and float) are stored this way; 2.0's start timestamp goes to `start_time`.
+  Custom-bucket histograms (schema −53) and float histograms with fractional counts cannot be
+  stored exactly: they are skipped, counted in `tritan_ingest_rejected_points_total`, and left
+  out of 2.0's `X-Prometheus-Remote-Write-Histograms-Written`.
+- SQL, HTTP and the Python and Node packages return a histogram as a JSON object (`count`,
+  `sum`, `min`, `max`, `scale`, `zero_threshold`, `zero_count`, `positive` and `negative` with
+  `offset` and `counts`); a stale marker is null. `count(field)` works on histogram fields.
 
 ### Counters in SQL
 

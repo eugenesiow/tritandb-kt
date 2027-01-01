@@ -25,6 +25,8 @@ pub struct Points {
     index: HashMap<Box<str>, u32>,
     /// String field values, not interned.
     strs: Vec<String>,
+    /// Histogram field values.
+    hists: Vec<tritan::Histogram>,
     rows: Vec<Row>,
     /// (key, value) name ids; a row's tags end at its `tags_end`.
     tags: Vec<(u32, u32)>,
@@ -40,7 +42,7 @@ struct Row {
     fields_end: u32,
 }
 
-/// A field value; strings index [`Points::strs`].
+/// A field value; strings index [`Points::strs`], histograms [`Points::hists`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Field {
     F64(f64),
@@ -48,6 +50,7 @@ enum Field {
     U64(u64),
     Bool(bool),
     Str(u32),
+    Hist(u32),
 }
 
 /// One point of a [`Points`], as ids into it.
@@ -111,6 +114,10 @@ impl Points {
                 FieldValue::Str(x) => {
                     self.strs.push(x);
                     Field::Str(u32::try_from(self.strs.len() - 1).unwrap_or(u32::MAX))
+                }
+                FieldValue::Histogram(h) => {
+                    self.hists.push(*h);
+                    Field::Hist(u32::try_from(self.hists.len() - 1).unwrap_or(u32::MAX))
                 }
             };
             self.fields.push((k, v));
@@ -320,6 +327,7 @@ fn column_type(v: &Field) -> ColumnType {
         Field::I64(_) | Field::U64(_) => ColumnType::I64,
         Field::Bool(_) => ColumnType::Bool,
         Field::Str(_) => ColumnType::Str,
+        Field::Hist(_) => ColumnType::Histogram,
     }
 }
 
@@ -432,6 +440,9 @@ fn stage(
                 Field::Str(x) => {
                     Value::Str(points.strs.get(x as usize).cloned().unwrap_or_default())
                 }
+                Field::Hist(x) => Value::Histogram(Box::new(
+                    points.hists.get(x as usize).cloned().unwrap_or_default(),
+                )),
             });
         }
         // Trailing nulls need not be sent.

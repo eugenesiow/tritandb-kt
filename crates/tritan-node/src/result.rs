@@ -391,7 +391,7 @@ impl NativeResult {
                             .flat_map(|&(b, lo, hi)| {
                                 (lo..hi).map(move |r| match col(b).get(r) {
                                     Some(tritan::Value::Histogram(h)) => {
-                                        Some(tritan_sql::histogram_json(&h))
+                                        tritan_sql::histogram_json(&h)
                                     }
                                     _ => None,
                                 })

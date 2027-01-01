@@ -25,6 +25,8 @@ pub enum FieldValue {
     Bool(bool),
     /// String.
     Str(String),
+    /// Histogram (never parsed from line protocol; OTLP and remote write make them).
+    Histogram(Box<tritan::Histogram>),
 }
 
 /// One parsed line. Names borrow from the body unless they held escapes.

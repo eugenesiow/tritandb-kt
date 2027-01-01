@@ -7,8 +7,8 @@ mod common;
 use common::TestServer;
 use tritan_server::json::{self, Json};
 use tritan_server::prom::remote::{
-    ReadQuery, Series, decode_read_response, encode_read_request, encode_v1, snappy_decode,
-    snappy_frame,
+    HistSample, ReadQuery, Series, decode_read_response, encode_histogram, encode_read_request,
+    encode_v1, snappy_decode, snappy_frame,
 };
 
 const T0: i64 = 1_767_225_600_000; // 2026-01-01T00:00:00Z, ms
@@ -59,6 +59,7 @@ fn load(ts: &TestServer) {
             samples: (0..=60)
                 .map(|i| (T0 + i * 10_000, per_s * (i * 10) as f64))
                 .collect(),
+            ..Series::default()
         });
     }
     series.push(Series {
@@ -66,6 +67,7 @@ fn load(ts: &TestServer) {
         samples: (0..=60)
             .map(|i| (T0 + i * 10_000, 20.0 + (i % 3) as f64))
             .collect(),
+        ..Series::default()
     });
     let r = remote_write(ts, &series);
     assert_eq!(r.status, 204, "{}", r.text());
@@ -159,6 +161,7 @@ fn remote_write_and_selectors() {
         &[Series {
             labels: labels(&[("job", "x")]),
             samples: vec![(T0, 1.0)],
+            ..Series::default()
         }],
     );
     assert_eq!(r.status, 400, "no __name__");
@@ -566,6 +569,7 @@ fn selectors_match_series_missing_a_label() {
         Series {
             labels: labels(&l),
             samples: vec![(T0, v)],
+            ..Series::default()
         }
     };
     let r = remote_write(&ts, &[s(Some("i1"), 1.0), s(Some("i2"), 2.0), s(None, 3.0)]);
@@ -577,4 +581,128 @@ fn selectors_match_series_missing_a_label() {
     assert_eq!(sum(r#"up{instance!="i2"}"#), 4.0);
     assert_eq!(sum(r#"up{instance=~"i.*"}"#), 3.0);
     assert_eq!(sum(r#"{__name__="up", job="j"}"#), 6.0);
+}
+
+fn varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn field_bytes(out: &mut Vec<u8>, field: u64, b: &[u8]) {
+    varint(out, field << 3 | 2);
+    varint(out, b.len() as u64);
+    out.extend_from_slice(b);
+}
+
+fn native(count: u64) -> tritan::Histogram {
+    tritan::Histogram {
+        scale: 1,
+        count,
+        sum: count as f64 * 0.5,
+        min: f64::NAN,
+        max: f64::NAN,
+        zero_threshold: 0.0,
+        zero_count: 0,
+        positive: tritan::Buckets {
+            offset: 2,
+            counts: vec![count - 1, 1],
+        },
+        negative: tritan::Buckets::default(),
+    }
+}
+
+fn sql_csv(ts: &TestServer, q: &str) -> String {
+    ts.req(
+        "GET",
+        &format!("/api/v1/sql?format=csv&q={}", enc(q)),
+        &[],
+        b"",
+    )
+    .text()
+}
+
+#[test]
+fn native_histograms_over_remote_write() {
+    let ts = TestServer::new();
+    // 1.0: histograms next to float samples.
+    let s = Series {
+        labels: labels(&[("__name__", "rpc_seconds"), ("job", "v1")]),
+        histograms: (1..=3)
+            .map(|i| HistSample {
+                ts: T0 + i * 15_000,
+                start: 0,
+                value: Ok(native(i as u64 * 10)),
+            })
+            .collect(),
+        ..Series::default()
+    };
+    let r = remote_write(&ts, &[s]);
+    assert_eq!(r.status, 204, "{}", r.text());
+    // 2.0: two histograms with a start time, and a custom-bucket one that is skipped.
+    let mut series = Vec::new();
+    let mut refs = Vec::new();
+    for r in [1, 2, 3, 4] {
+        varint(&mut refs, r);
+    }
+    field_bytes(&mut series, 1, &refs);
+    for i in 1..=2 {
+        field_bytes(
+            &mut series,
+            3,
+            &encode_histogram(T0 + i * 15_000, T0 - 1000, &native(5)),
+        );
+    }
+    let mut custom = Vec::new();
+    varint(&mut custom, 4 << 3);
+    varint(&mut custom, 105); // zigzag(-53)
+    varint(&mut custom, 15 << 3);
+    varint(&mut custom, (T0 + 45_000) as u64);
+    field_bytes(&mut series, 3, &custom);
+    let mut req = Vec::new();
+    for sym in ["", "__name__", "rpc_seconds", "job", "v2"] {
+        field_bytes(&mut req, 4, sym.as_bytes());
+    }
+    field_bytes(&mut req, 5, &series);
+    let r = ts.req(
+        "POST",
+        "/api/v1/write",
+        &[
+            ("Content-Encoding", "snappy"),
+            (
+                "Content-Type",
+                "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+            ),
+        ],
+        &snappy_frame(&req),
+    );
+    assert_eq!(r.status, 204, "{}", r.text());
+    assert_eq!(
+        r.header("x-prometheus-remote-write-histograms-written"),
+        Some("2")
+    );
+    assert_eq!(
+        r.header("x-prometheus-remote-write-samples-written"),
+        Some("0")
+    );
+    assert_eq!(
+        sql_csv(
+            &ts,
+            "SELECT job, count(value), max(start_time) FROM rpc_seconds GROUP BY job"
+        ),
+        format!(
+            "job,count(value),max(start_time)\r\nv1,3,\r\nv2,2,{}\r\n",
+            T0 - 1000
+        )
+    );
+    // Prometheus' bucket index 3 is stored as 2.
+    let text = sql_csv(&ts, "SELECT value FROM rpc_seconds WHERE job = 'v1'");
+    assert!(
+        text.contains(r#"""positive"":{""offset"":2,""counts"":[9,1]}"#),
+        "{text}"
+    );
+    let m = ts.req("GET", "/metrics", &[], b"").text();
+    assert!(m.contains("tritan_ingest_rejected_points_total 1"), "{m}");
 }

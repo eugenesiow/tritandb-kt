@@ -17,7 +17,8 @@
 //!   cumulative count per bucket in `le_<bound>` (`le_+Inf` is the count), which PromQL reads
 //!   as `<name>_bucket{le="<bound>"}`. Summaries store `count`, `sum` and `quantile_<q>`, read
 //!   as `<name>{quantile="<q>"}`.
-//! - Exponential histograms are refused, visibly: the response's partial success counts them.
+//! - Exponential histograms are native histograms: one `value` field of the histogram type
+//!   per point (plus `start_time`), in the OpenTelemetry bucket layout.
 //! - Resources: `service.namespace`/`service.name` become the `job` tag and
 //!   `service.instance.id` the `instance` tag; other resource attributes go to one
 //!   `target_info` row per resource (value 1), unless listed in [`OtlpConfig::promote`].
@@ -95,8 +96,13 @@ pub enum Data {
         /// Temporality.
         temporality: u64,
     },
-    /// Exponential histogram: only its number of points (refused).
-    Exponential(usize),
+    /// Exponential histogram.
+    Exponential {
+        /// Points.
+        points: Vec<Exp>,
+        /// Temporality.
+        temporality: u64,
+    },
     /// Summary.
     Summary(Vec<Summ>),
     /// No data.
@@ -142,6 +148,31 @@ pub struct Hist {
     pub buckets: Vec<u64>,
     /// Upper bounds, ascending.
     pub bounds: Vec<f64>,
+}
+
+/// An exponential histogram point.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Exp {
+    /// Common fields.
+    pub p: Point,
+    /// Count.
+    pub count: u64,
+    /// Sum.
+    pub sum: Option<f64>,
+    /// Scale (as sent; checked on conversion).
+    pub scale: i32,
+    /// Zero bucket count.
+    pub zero_count: u64,
+    /// Zero bucket width.
+    pub zero_threshold: f64,
+    /// Positive buckets.
+    pub positive: tritan::Buckets,
+    /// Negative buckets.
+    pub negative: tritan::Buckets,
+    /// Minimum.
+    pub min: Option<f64>,
+    /// Maximum.
+    pub max: Option<f64>,
 }
 
 /// A summary point.
@@ -301,6 +332,71 @@ fn pb_hist(b: &[u8]) -> Result<Hist, String> {
     Ok(h)
 }
 
+fn zigzag32(x: u64) -> Result<i32, String> {
+    i32::try_from((x >> 1) as i64 ^ -((x & 1) as i64)).map_err(|_| "sint32 out of range".into())
+}
+
+/// Packed varints.
+fn packed_varints(mut b: &[u8], out: &mut Vec<u64>) -> Result<(), String> {
+    while !b.is_empty() {
+        let mut v = 0u64;
+        let mut shift = 0;
+        loop {
+            let (&byte, rest) = b.split_first().ok_or("truncated varint")?;
+            b = rest;
+            if shift == 63 && byte > 1 {
+                return Err("varint too long".into());
+            }
+            v |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift > 63 {
+                return Err("varint too long".into());
+            }
+        }
+        out.push(v);
+    }
+    Ok(())
+}
+
+fn pb_buckets(b: &[u8]) -> Result<tritan::Buckets, String> {
+    let mut out = tritan::Buckets::default();
+    for f in fields(b) {
+        match f? {
+            (1, Field::Varint(x)) => out.offset = zigzag32(x)?,
+            (2, Field::Bytes(x)) => packed_varints(x, &mut out.counts)?,
+            (2, Field::Varint(x)) => out.counts.push(x),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn pb_exp(b: &[u8]) -> Result<Exp, String> {
+    let mut e = Exp::default();
+    for f in fields(b) {
+        match f? {
+            (1, Field::Bytes(x)) => pb_attrs(x, &mut e.p.attrs)?,
+            (2, Field::Fixed64(x)) => e.p.start = x,
+            (3, Field::Fixed64(x)) => e.p.time = x,
+            (4, Field::Fixed64(x)) => e.count = x,
+            (5, Field::Fixed64(x)) => e.sum = Some(f64_of(x)),
+            (6, Field::Varint(x)) => e.scale = zigzag32(x)?,
+            (7, Field::Fixed64(x)) => e.zero_count = x,
+            (8, Field::Bytes(x)) => e.positive = pb_buckets(x)?,
+            (9, Field::Bytes(x)) => e.negative = pb_buckets(x)?,
+            (10, Field::Varint(x)) => e.p.flags = x as u32,
+            (12, Field::Fixed64(x)) => e.min = Some(f64_of(x)),
+            (13, Field::Fixed64(x)) => e.max = Some(f64_of(x)),
+            (14, Field::Fixed64(x)) => e.zero_threshold = f64_of(x),
+            _ => {}
+        }
+    }
+    Ok(e)
+}
+
 fn pb_summary(b: &[u8]) -> Result<Summ, String> {
     let mut s = Summ::default();
     for f in fields(b) {
@@ -358,7 +454,10 @@ fn pb_data(kind: u64, b: &[u8]) -> Result<Data, String> {
             points: raw.iter().map(|x| pb_hist(x)).collect::<Result<_, _>>()?,
             temporality,
         },
-        10 => Data::Exponential(raw.len()),
+        10 => Data::Exponential {
+            points: raw.iter().map(|x| pb_exp(x)).collect::<Result<_, _>>()?,
+            temporality,
+        },
         _ => Data::Summary(
             raw.iter()
                 .map(|x| pb_summary(x))
@@ -568,6 +667,34 @@ fn j_hist(v: &Json) -> Result<Hist, String> {
     })
 }
 
+fn j_buckets(v: Option<&Json>) -> Result<tritan::Buckets, String> {
+    let Some(v) = v else {
+        return Ok(tritan::Buckets::default());
+    };
+    Ok(tritan::Buckets {
+        offset: i32::try_from(j_i64(v.get("offset"))?).map_err(|_| "offset out of range")?,
+        counts: j_arr(v, "bucketCounts")
+            .iter()
+            .map(|x| j_u64(Some(x)))
+            .collect::<Result<_, _>>()?,
+    })
+}
+
+fn j_exp(v: &Json) -> Result<Exp, String> {
+    Ok(Exp {
+        p: j_point(v)?,
+        count: j_u64(v.get("count"))?,
+        sum: j_f64(v.get("sum"))?,
+        scale: i32::try_from(j_i64(v.get("scale"))?).map_err(|_| "scale out of range")?,
+        zero_count: j_u64(v.get("zeroCount"))?,
+        zero_threshold: j_f64(v.get("zeroThreshold"))?.unwrap_or(0.0),
+        positive: j_buckets(v.get("positive"))?,
+        negative: j_buckets(v.get("negative"))?,
+        min: j_f64(v.get("min"))?,
+        max: j_f64(v.get("max"))?,
+    })
+}
+
 fn j_summary(v: &Json) -> Result<Summ, String> {
     let mut quantiles = Vec::new();
     for q in j_arr(v, "quantileValues") {
@@ -612,7 +739,13 @@ fn j_metric(m: &Json) -> Result<Metric, String> {
             temporality: temporality(d)?,
         }
     } else if let Some(d) = m.get("exponentialHistogram") {
-        Data::Exponential(j_arr(d, "dataPoints").len())
+        Data::Exponential {
+            points: j_arr(d, "dataPoints")
+                .iter()
+                .map(j_exp)
+                .collect::<Result<_, _>>()?,
+            temporality: temporality(d)?,
+        }
     } else if let Some(d) = m.get("summary") {
         Data::Summary(
             j_arr(d, "dataPoints")
@@ -983,7 +1116,7 @@ fn convert_metric(
         (match d {
             Data::Gauge(p) | Data::Sum { points: p, .. } => p.len(),
             Data::Histogram { points, .. } => points.len(),
-            Data::Exponential(n) => *n,
+            Data::Exponential { points, .. } => points.len(),
             Data::Summary(p) => p.len(),
             Data::Empty => 0,
         }) as u64
@@ -995,11 +1128,9 @@ fn convert_metric(
     let mut note = |t: i64| *latest = Some(latest.map_or(t, |l| l.max(t)));
     match m.data {
         Data::Empty => {}
-        Data::Exponential(n) => out.reject(
-            n as u64,
-            "exponential histograms are not supported yet; use explicit buckets",
-        ),
-        Data::Sum { temporality, .. } | Data::Histogram { temporality, .. }
+        Data::Sum { temporality, .. }
+        | Data::Histogram { temporality, .. }
+        | Data::Exponential { temporality, .. }
             if temporality != 1 && temporality != 2 =>
         {
             let n = count(&m.data);
@@ -1103,6 +1234,50 @@ fn convert_metric(
                     tags.iter().map(|(k, v)| (k.as_str(), v.as_str())),
                     t,
                     fields.iter().map(|(k, v)| (k.as_str(), v.clone())),
+                );
+            }
+        }
+        Data::Exponential {
+            points,
+            temporality,
+        } => {
+            let name = name_for(Kind::Other);
+            let delta = temporality == 1;
+            for e in points {
+                let Some(t) = ts(e.p.time) else {
+                    out.reject(1, "a point has no valid time");
+                    continue;
+                };
+                let h = if e.p.flags & 1 != 0 {
+                    tritan::Histogram::stale()
+                } else {
+                    tritan::Histogram {
+                        scale: i8::try_from(e.scale).unwrap_or(i8::MAX),
+                        count: e.count,
+                        sum: e.sum.unwrap_or(f64::NAN),
+                        min: e.min.unwrap_or(f64::NAN),
+                        max: e.max.unwrap_or(f64::NAN),
+                        zero_threshold: e.zero_threshold,
+                        zero_count: e.zero_count,
+                        positive: e.positive,
+                        negative: e.negative,
+                    }
+                };
+                if let Err(why) = h.validate() {
+                    out.reject(1, format!("{}: {why}", m.name));
+                    continue;
+                }
+                note(t);
+                let mut fields = vec![("value", FieldValue::Histogram(Box::new(h)))];
+                if let Some(s) = start(e.p.start) {
+                    fields.push(("start_time", FieldValue::I64(s)));
+                }
+                let tags = tags_of(&e.p.attrs, base, label, delta);
+                out.points.push(
+                    &name,
+                    tags.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                    t,
+                    fields,
                 );
             }
         }
@@ -1311,8 +1486,7 @@ fn enc_point(out: &mut Vec<u8>, attrs_field: u64, flags_field: u64, p: &Point) {
     }
 }
 
-/// Encodes a protobuf `ExportMetricsServiceRequest` (string attributes only; exponential
-/// histograms as empty points).
+/// Encodes a protobuf `ExportMetricsServiceRequest` (string attributes only).
 pub fn encode_pb(resources: &[Resource]) -> Vec<u8> {
     let mut out = Vec::new();
     for r in resources {
@@ -1393,11 +1567,45 @@ pub fn encode_pb(resources: &[Resource]) -> Vec<u8> {
                     pb_varint(&mut d, *temporality);
                     (9, d)
                 }
-                Data::Exponential(n) => {
+                Data::Exponential {
+                    points,
+                    temporality,
+                } => {
                     let mut d = Vec::new();
-                    for _ in 0..*n {
-                        pb_bytes(&mut d, 1, &[]);
+                    let side = |b: &tritan::Buckets| {
+                        let mut out = Vec::new();
+                        pb_varint(&mut out, 1 << 3);
+                        pb_varint(&mut out, ((b.offset << 1) ^ (b.offset >> 31)) as u32 as u64);
+                        let mut packed = Vec::new();
+                        for &c in &b.counts {
+                            pb_varint(&mut packed, c);
+                        }
+                        pb_bytes(&mut out, 2, &packed);
+                        out
+                    };
+                    for e in points {
+                        let mut b = Vec::new();
+                        enc_point(&mut b, 1, 10, &e.p);
+                        enc_fixed(&mut b, 4, e.count);
+                        if let Some(s) = e.sum {
+                            enc_fixed(&mut b, 5, s.to_bits());
+                        }
+                        pb_varint(&mut b, 6 << 3);
+                        pb_varint(&mut b, ((e.scale << 1) ^ (e.scale >> 31)) as u32 as u64);
+                        enc_fixed(&mut b, 7, e.zero_count);
+                        pb_bytes(&mut b, 8, &side(&e.positive));
+                        pb_bytes(&mut b, 9, &side(&e.negative));
+                        if let Some(x) = e.min {
+                            enc_fixed(&mut b, 12, x.to_bits());
+                        }
+                        if let Some(x) = e.max {
+                            enc_fixed(&mut b, 13, x.to_bits());
+                        }
+                        enc_fixed(&mut b, 14, e.zero_threshold.to_bits());
+                        pb_bytes(&mut d, 1, &b);
                     }
+                    pb_varint(&mut d, 2 << 3);
+                    pb_varint(&mut d, *temporality);
                     (10, d)
                 }
                 Data::Summary(ps) => {
@@ -1558,7 +1766,27 @@ mod tests {
                 Metric {
                     name: "latency.exp".into(),
                     unit: "s".into(),
-                    data: Data::Exponential(2),
+                    data: Data::Exponential {
+                        points: vec![Exp {
+                            p: point(&[("route", "/a")], 1_000_000_000, 2_000_000_000),
+                            count: 9,
+                            sum: Some(4.5),
+                            scale: -2,
+                            zero_count: 1,
+                            zero_threshold: 1e-9,
+                            positive: tritan::Buckets {
+                                offset: -3,
+                                counts: vec![2, 0, 300],
+                            },
+                            negative: tritan::Buckets {
+                                offset: 1,
+                                counts: vec![1],
+                            },
+                            min: Some(-2.0),
+                            max: None,
+                        }],
+                        temporality: 1,
+                    },
                 },
             ],
         }]
@@ -1592,7 +1820,12 @@ mod tests {
              {"quantile":0.99,"value":20}]}]}},
             {"name":"temp","unit":"Cel","gauge":{"dataPoints":[{"attributes":[{"key":"room",
              "value":{"stringValue":"a"}}],"timeUnixNano":"3000000000","asDouble":21.5}]}},
-            {"name":"latency.exp","unit":"s","exponentialHistogram":{"dataPoints":[{},{}]}}
+            {"name":"latency.exp","unit":"s","exponentialHistogram":{"aggregationTemporality":1,
+             "dataPoints":[{"attributes":[{"key":"route","value":{"stringValue":"/a"}}],
+             "startTimeUnixNano":"1000000000","timeUnixNano":"2000000000","count":"9",
+             "sum":4.5,"scale":-2,"zeroCount":"1","zeroThreshold":1e-9,
+             "positive":{"offset":-3,"bucketCounts":["2",0,"300"]},
+             "negative":{"offset":1,"bucketCounts":[1]},"min":-2}]}}
           ]}]}]}"#;
         assert_eq!(decode_json(doc.as_bytes()).unwrap(), sample());
         assert!(decode_json(b"{").is_err());

@@ -111,7 +111,10 @@ fn json_cell(out: &mut String, c: Cell, per_second: i64) {
         }
         Cell::V(Value::Bool(x)) => out.push_str(if x { "true" } else { "false" }),
         Cell::V(Value::Str(s)) => out.push_str(&json_str(&s)),
-        Cell::V(Value::Histogram(h)) => out.push_str(&tritan_sql::histogram_json(&h)),
+        Cell::V(Value::Histogram(h)) => match tritan_sql::histogram_json(&h) {
+            Some(j) => out.push_str(&j),
+            None => out.push_str("null"),
+        },
     }
 }
 
@@ -138,7 +141,11 @@ fn csv_cell(out: &mut String, c: Cell, per_second: i64) {
         }
         Cell::V(Value::Bool(x)) => out.push_str(if x { "true" } else { "false" }),
         Cell::V(Value::Str(s)) => csv_field(out, &s),
-        Cell::V(Value::Histogram(h)) => csv_field(out, &tritan_sql::histogram_json(&h)),
+        Cell::V(Value::Histogram(h)) => {
+            if let Some(j) = tritan_sql::histogram_json(&h) {
+                csv_field(out, &j);
+            }
+        }
     }
 }
 
@@ -317,8 +324,9 @@ fn push_arrow(col: &mut ArrowColumn, c: Cell) {
             v.push(true);
         }
         (ArrowColumn::Str(d, v), Cell::V(Value::Histogram(h))) => {
-            d.push(tritan_sql::histogram_json(&h));
-            v.push(true);
+            let j = tritan_sql::histogram_json(&h);
+            v.push(j.is_some());
+            d.push(j.unwrap_or_default());
         }
         (ArrowColumn::I64(d, v), _) => {
             d.push(0);

@@ -931,8 +931,12 @@ pub fn split_statements(q: &str) -> Vec<&str> {
 
 /// A histogram as a JSON object: `{"count", "sum", "min", "max", "scale", "zero_threshold",
 /// "zero_count", "positive": {"offset", "counts"}, "negative": {…}}`, unknown numbers as null.
-/// Buckets follow the OpenTelemetry layout (see `tritan_format::histogram`).
-pub fn histogram_json(h: &tritan::Histogram) -> String {
+/// Buckets follow the OpenTelemetry layout (see `tritan_format::histogram`). `None` for a
+/// staleness marker, which prints as null, as a stale float does.
+pub fn histogram_json(h: &tritan::Histogram) -> Option<String> {
+    if h.is_stale() {
+        return None;
+    }
     let num = |x: f64| {
         if x.is_finite() {
             format!("{x:?}")
@@ -948,7 +952,7 @@ pub fn histogram_json(h: &tritan::Histogram) -> String {
             counts.join(",")
         )
     };
-    format!(
+    Some(format!(
         r#"{{"count":{},"sum":{},"min":{},"max":{},"scale":{},"zero_threshold":{},"zero_count":{},"positive":{},"negative":{}}}"#,
         h.count,
         num(h.sum),
@@ -959,7 +963,7 @@ pub fn histogram_json(h: &tritan::Histogram) -> String {
         h.zero_count,
         side(&h.positive),
         side(&h.negative)
-    )
+    ))
 }
 
 /// The rows to output, as (batch, row) in output order, after ORDER BY, OFFSET and LIMIT.
@@ -1680,9 +1684,10 @@ mod tests {
             ..tritan::Histogram::default()
         };
         assert_eq!(
-            histogram_json(&h),
+            histogram_json(&h).unwrap(),
             r#"{"count":7,"sum":2.5,"min":null,"max":4.0,"scale":-1,"zero_threshold":0.0,"zero_count":1,"positive":{"offset":-2,"counts":[2,4]},"negative":{"offset":0,"counts":[]}}"#
         );
+        assert_eq!(histogram_json(&tritan::Histogram::stale()), None);
     }
 
     #[test]

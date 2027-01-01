@@ -1,14 +1,225 @@
 //! Prometheus remote write: snappy block decompression and the protobuf messages of remote
 //! write 1.0 (`prometheus.WriteRequest`) and 2.0 (`io.prometheus.write.v2.Request`).
-//! Histograms, exemplars and metadata are skipped.
+//! Native histograms become [`tritan::Histogram`] values (bucket indexes shifted by one to
+//! the OpenTelemetry layout); custom-bucket histograms (schema −53) and float histograms
+//! with fractional counts cannot be stored exactly and are reported as such. Exemplars and
+//! metadata are skipped.
 
-/// One series: labels (with `__name__`) and samples (milliseconds, value).
-#[derive(Debug, Clone, PartialEq)]
+use tritan::{Buckets, Histogram};
+
+/// One series: labels (with `__name__`), samples (milliseconds, value) and histograms.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Series {
     /// Labels.
     pub labels: Vec<(String, String)>,
     /// Samples: (timestamp ms, value).
     pub samples: Vec<(i64, f64)>,
+    /// Native histograms.
+    pub histograms: Vec<HistSample>,
+}
+
+/// One native histogram sample.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistSample {
+    /// Timestamp, ms.
+    pub ts: i64,
+    /// Start (created) timestamp, ms; 0 if unknown (remote write 2.0 only).
+    pub start: i64,
+    /// The histogram, or why it cannot be stored.
+    pub value: Result<Histogram, String>,
+}
+
+/// Custom-bucket schema (remote write 2.0).
+const SCHEMA_CUSTOM: i64 = -53;
+
+fn zigzag(x: u64) -> i64 {
+    (x >> 1) as i64 ^ -((x & 1) as i64)
+}
+
+fn packed(b: &[u8], out: &mut Vec<u64>) -> Result<(), String> {
+    let mut i = 0;
+    while i < b.len() {
+        let (v, j) = varint(b, i).ok_or("protobuf: bad packed varint")?;
+        out.push(v);
+        i = j;
+    }
+    Ok(())
+}
+
+/// One side's spans (offset, length), deltas or float counts, as dense buckets in the
+/// OpenTelemetry layout.
+fn side(spans: &[(i64, u64)], deltas: &[i64], floats: &[f64]) -> Result<Buckets, String> {
+    let Some(&(first, _)) = spans.first() else {
+        return Ok(Buckets::default());
+    };
+    // Width first, so a hostile gap cannot allocate.
+    let (mut width, mut n) = (0i64, 0u64);
+    for (k, &(off, len)) in spans.iter().enumerate() {
+        if k > 0 {
+            width = width.saturating_add(off.max(0));
+            if off < 0 {
+                return Err("histogram spans overlap".into());
+            }
+        }
+        width = width.saturating_add(i64::try_from(len).unwrap_or(i64::MAX));
+        n = n.saturating_add(len);
+    }
+    if width > Histogram::MAX_BUCKETS as i64 {
+        return Err(format!("histogram spans {width} buckets"));
+    }
+    let given = if floats.is_empty() {
+        deltas.len()
+    } else {
+        floats.len()
+    };
+    if given as u64 != n {
+        return Err("histogram bucket counts do not match their spans".into());
+    }
+    let mut counts = vec![0u64; width as usize];
+    let (mut pos, mut k, mut acc) = (0usize, 0usize, 0i64);
+    for (s, &(off, len)) in spans.iter().enumerate() {
+        if s > 0 {
+            pos += off as usize;
+        }
+        for _ in 0..len {
+            counts[pos] = if floats.is_empty() {
+                acc = acc
+                    .checked_add(deltas[k])
+                    .ok_or("histogram count overflows")?;
+                u64::try_from(acc).map_err(|_| "negative histogram bucket count")?
+            } else {
+                whole(floats[k])?
+            };
+            pos += 1;
+            k += 1;
+        }
+    }
+    let offset = first
+        .checked_sub(1)
+        .and_then(|o| i32::try_from(o).ok())
+        .ok_or("histogram bucket offset out of range")?;
+    Ok(Buckets { offset, counts })
+}
+
+/// A float count that is a whole number.
+fn whole(x: f64) -> Result<u64, String> {
+    if x >= 0.0 && x.fract() == 0.0 && x < 1.8e19 {
+        Ok(x as u64)
+    } else {
+        Err("float histograms with fractional counts are not supported".into())
+    }
+}
+
+/// Decodes a `Histogram` message (the same in remote write 1.0 and 2.0).
+fn histogram(b: &[u8]) -> Result<HistSample, String> {
+    let (mut count, mut zero_count) = (Ok(0u64), Ok(0u64));
+    let (mut sum, mut schema, mut zero_threshold) = (0.0, 0i64, 0.0);
+    let (mut ts, mut start) = (0i64, 0i64);
+    let mut custom = false;
+    let mut spans = [Vec::new(), Vec::new()]; // negative, positive
+    let mut deltas = [Vec::new(), Vec::new()];
+    let mut floats: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+    for f in fields(b) {
+        match f? {
+            (1, Field::Varint(x)) => count = Ok(x),
+            (2, Field::Fixed64(x)) => count = whole(f64::from_bits(x)),
+            (3, Field::Fixed64(x)) => sum = f64::from_bits(x),
+            (4, Field::Varint(x)) => schema = zigzag(x),
+            (5, Field::Fixed64(x)) => zero_threshold = f64::from_bits(x),
+            (6, Field::Varint(x)) => zero_count = Ok(x),
+            (7, Field::Fixed64(x)) => zero_count = whole(f64::from_bits(x)),
+            (k @ (8 | 11), Field::Bytes(x)) => {
+                let (mut off, mut len) = (0i64, 0u64);
+                for f in fields(x) {
+                    match f? {
+                        (1, Field::Varint(v)) => off = zigzag(v),
+                        (2, Field::Varint(v)) => len = v,
+                        _ => {}
+                    }
+                }
+                spans[usize::from(k == 11)].push((off, len));
+            }
+            (k @ (9 | 12), Field::Bytes(x)) => {
+                let mut v = Vec::new();
+                packed(x, &mut v)?;
+                deltas[usize::from(k == 12)].extend(v.into_iter().map(zigzag));
+            }
+            (k @ (9 | 12), Field::Varint(x)) => deltas[usize::from(k == 12)].push(zigzag(x)),
+            (k @ (10 | 13), Field::Bytes(x)) => {
+                let (chunks, _) = x.as_chunks::<8>();
+                floats[usize::from(k == 13)].extend(
+                    chunks
+                        .iter()
+                        .map(|c| f64::from_bits(u64::from_le_bytes(*c))),
+                );
+            }
+            (k @ (10 | 13), Field::Fixed64(x)) => {
+                floats[usize::from(k == 13)].push(f64::from_bits(x))
+            }
+            (15, Field::Varint(x)) => ts = x as i64,
+            (16, _) => custom = true,
+            (17, Field::Varint(x)) => start = x as i64,
+            _ => {}
+        }
+    }
+    let value = (|| {
+        if schema == SCHEMA_CUSTOM || custom {
+            return Err("custom-bucket histograms are not supported".to_owned());
+        }
+        let scale = i8::try_from(schema).map_err(|_| format!("histogram schema {schema}"))?;
+        let h = Histogram {
+            scale,
+            count: count?,
+            sum,
+            min: f64::NAN,
+            max: f64::NAN,
+            zero_threshold,
+            zero_count: zero_count?,
+            negative: side(&spans[0], &deltas[0], &floats[0])?,
+            positive: side(&spans[1], &deltas[1], &floats[1])?,
+        };
+        h.validate()?;
+        Ok(h)
+    })();
+    Ok(HistSample { ts, start, value })
+}
+
+/// Encodes a histogram as a remote write `Histogram` (integer counts, one span a side).
+pub fn encode_histogram(ts: i64, start: i64, h: &Histogram) -> Vec<u8> {
+    let zz = |x: i64| ((x << 1) ^ (x >> 63)) as u64;
+    let mut out = Vec::new();
+    let put = |out: &mut Vec<u8>, field: u64, v: u64| {
+        pb_varint(out, field << 3);
+        pb_varint(out, v);
+    };
+    put(&mut out, 1, h.count);
+    out.push(3 << 3 | 1);
+    out.extend_from_slice(&h.sum.to_bits().to_le_bytes());
+    put(&mut out, 4, zz(i64::from(h.scale)));
+    out.push(5 << 3 | 1);
+    out.extend_from_slice(&h.zero_threshold.to_bits().to_le_bytes());
+    put(&mut out, 6, h.zero_count);
+    for (b, span_field, delta_field) in [(&h.negative, 8, 9), (&h.positive, 11, 12)] {
+        if b.counts.is_empty() {
+            continue;
+        }
+        let mut span = Vec::new();
+        put(&mut span, 1, zz(i64::from(b.offset) + 1));
+        put(&mut span, 2, b.counts.len() as u64);
+        pb_bytes(&mut out, span_field, &span);
+        let mut deltas = Vec::new();
+        let mut prev = 0i64;
+        for &c in &b.counts {
+            pb_varint(&mut deltas, zz(c as i64 - prev));
+            prev = c as i64;
+        }
+        pb_bytes(&mut out, delta_field, &deltas);
+    }
+    put(&mut out, 15, ts as u64);
+    if start != 0 {
+        put(&mut out, 17, start as u64);
+    }
+    out
 }
 
 /// Decompresses a snappy block (no framing), refusing output past `limit`.
@@ -188,10 +399,7 @@ pub fn decode_v1(b: &[u8]) -> Result<Vec<Series>, String> {
     let mut out = Vec::new();
     for f in fields(b) {
         if let (1, Field::Bytes(ts)) = f? {
-            let mut s = Series {
-                labels: Vec::new(),
-                samples: Vec::new(),
-            };
+            let mut s = Series::default();
             for f in fields(ts) {
                 match f? {
                     (1, Field::Bytes(l)) => {
@@ -206,6 +414,7 @@ pub fn decode_v1(b: &[u8]) -> Result<Vec<Series>, String> {
                         s.labels.push((k, v));
                     }
                     (2, Field::Bytes(x)) => s.samples.push(sample(x)?),
+                    (4, Field::Bytes(x)) => s.histograms.push(histogram(x)?),
                     _ => {}
                 }
             }
@@ -236,10 +445,7 @@ pub fn decode_v2(b: &[u8]) -> Result<Vec<Series>, String> {
     let mut out = Vec::new();
     for ts in raw {
         let mut refs = Vec::new();
-        let mut s = Series {
-            labels: Vec::new(),
-            samples: Vec::new(),
-        };
+        let mut s = Series::default();
         for f in fields(ts) {
             match f? {
                 (1, Field::Bytes(packed)) => {
@@ -252,6 +458,7 @@ pub fn decode_v2(b: &[u8]) -> Result<Vec<Series>, String> {
                 }
                 (1, Field::Varint(v)) => refs.push(v),
                 (2, Field::Bytes(x)) => s.samples.push(sample(x)?),
+                (3, Field::Bytes(x)) => s.histograms.push(histogram(x)?),
                 _ => {}
             }
         }
@@ -404,6 +611,11 @@ fn encode_series(out: &mut Vec<u8>, field: u64, s: &Series) {
     for &(t, v) in &s.samples {
         pb_bytes(&mut ts, 2, &pb_sample(t, v));
     }
+    for h in &s.histograms {
+        if let Ok(v) = &h.value {
+            pb_bytes(&mut ts, 4, &encode_histogram(h.ts, h.start, v));
+        }
+    }
     pb_bytes(out, field, &ts);
 }
 
@@ -458,7 +670,7 @@ pub fn decode_read_response(b: &[u8]) -> Result<Vec<Vec<Series>>, String> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
 
     #[test]
@@ -489,6 +701,7 @@ mod tests {
         let s = vec![Series {
             labels: vec![("__name__".into(), "up".into()), ("job".into(), "x".into())],
             samples: vec![(1000, 1.0), (-5, f64::from_bits(0x7ff0_0000_0000_0002))],
+            histograms: Vec::new(),
         }];
         let got = decode_v1(&encode_v1(&s)).unwrap();
         assert_eq!(got[0].labels, s[0].labels);
@@ -519,5 +732,114 @@ mod tests {
         pb_bytes(&mut bad, 5, &ts);
         assert!(decode_v2(&bad).is_err());
         assert!(decode_v1(&[0x0a, 0x05, 1]).is_err());
+    }
+
+    /// A `Histogram` message from raw parts: spans (offset, length) and deltas per side.
+    fn raw_hist(
+        schema: i64,
+        pos: &[(i64, u64)],
+        deltas: &[i64],
+        floats: Option<&[f64]>,
+    ) -> Vec<u8> {
+        let zz = |x: i64| ((x << 1) ^ (x >> 63)) as u64;
+        let mut out = Vec::new();
+        pb_varint(&mut out, 1 << 3);
+        pb_varint(&mut out, 9);
+        pb_varint(&mut out, 4 << 3);
+        pb_varint(&mut out, zz(schema));
+        for &(o, l) in pos {
+            let mut span = Vec::new();
+            pb_varint(&mut span, 1 << 3);
+            pb_varint(&mut span, zz(o));
+            pb_varint(&mut span, 2 << 3);
+            pb_varint(&mut span, l);
+            pb_bytes(&mut out, 11, &span);
+        }
+        match floats {
+            Some(f) => {
+                let b: Vec<u8> = f.iter().flat_map(|x| x.to_bits().to_le_bytes()).collect();
+                pb_bytes(&mut out, 13, &b);
+            }
+            None => {
+                let mut b = Vec::new();
+                for &d in deltas {
+                    pb_varint(&mut b, zz(d));
+                }
+                pb_bytes(&mut out, 12, &b);
+            }
+        }
+        pb_varint(&mut out, 15 << 3);
+        pb_varint(&mut out, 5000);
+        out
+    }
+
+    #[test]
+    fn native_histograms_decode() {
+        let h = Histogram {
+            scale: 3,
+            count: 12,
+            sum: 7.5,
+            min: f64::NAN,
+            max: f64::NAN,
+            zero_threshold: 1e-128,
+            zero_count: 2,
+            positive: Buckets {
+                offset: -4,
+                counts: vec![3, 0, 5],
+            },
+            negative: Buckets {
+                offset: 2,
+                counts: vec![2],
+            },
+        };
+        let s = vec![Series {
+            labels: vec![("__name__".into(), "lat".into())],
+            samples: Vec::new(),
+            histograms: vec![HistSample {
+                ts: 1000,
+                start: 0,
+                value: Ok(h.clone()),
+            }],
+        }];
+        let got = decode_v1(&encode_v1(&s)).unwrap();
+        let Ok(g) = &got[0].histograms[0].value else {
+            panic!("{got:?}")
+        };
+        assert_eq!(
+            (g.count, g.zero_count, &g.positive, &g.negative),
+            (12, 2, &h.positive, &h.negative)
+        );
+        assert_eq!(
+            (g.sum, g.zero_threshold, got[0].histograms[0].ts),
+            (7.5, 1e-128, 1000)
+        );
+        // Prometheus index 1 is our 0; a gap of 3 between spans fills with zeros.
+        let one = |b: &[u8]| histogram(b).unwrap().value;
+        let v = one(&raw_hist(0, &[(-2, 2), (3, 1)], &[1, 1, -1], None)).unwrap();
+        assert_eq!(
+            v.positive,
+            Buckets {
+                offset: -3,
+                counts: vec![1, 2, 0, 0, 0, 1]
+            }
+        );
+        let v = one(&raw_hist(-4, &[(1, 2)], &[], Some(&[4.0, 5.0]))).unwrap();
+        assert_eq!((v.scale, v.positive.counts.clone()), (-4, vec![4, 5]));
+        let refused = |b: &[u8], why: &str| {
+            let e = one(b).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        };
+        refused(
+            &raw_hist(0, &[(1, 2)], &[], Some(&[0.5, 1.0])),
+            "fractional",
+        );
+        refused(&raw_hist(-53, &[(0, 1)], &[1], None), "custom-bucket");
+        refused(
+            &raw_hist(0, &[(0, 1), (i64::from(i32::MAX), 1)], &[1, 0], None),
+            "spans",
+        );
+        refused(&raw_hist(0, &[(0, 2)], &[1, -2], None), "negative");
+        refused(&raw_hist(0, &[(0, 3)], &[1], None), "do not match");
+        refused(&raw_hist(30, &[], &[], None), "scale");
     }
 }
