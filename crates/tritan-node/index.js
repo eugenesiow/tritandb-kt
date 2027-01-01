@@ -453,7 +453,12 @@ function column(name, values, want, isTime, perSecond) {
   }
   const label = JSON.stringify(name)
   const n = values.length
-  const first = values.find((v) => v !== null && v !== undefined)
+  let first = values.find((v) => v !== null && v !== undefined)
+  if (!isTime && first !== null && typeof first === 'object' && !(first instanceof Date)) {
+    // Histograms cross as their JSON, like a histogram column's values read back.
+    values = values.map((v) => (v === null || v === undefined || typeof v === 'string' ? v : JSON.stringify(v)))
+    first = values.find((v) => v !== null && v !== undefined)
+  }
   if (isTime) {
     if (values.some((v) => v === null || v === undefined)) {
       throw new TritanError(`time column ${label} has nulls`, 'TRITAN_INVALID')

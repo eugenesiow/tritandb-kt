@@ -299,7 +299,9 @@ pub type Tags = Vec<(String, String)>;
 type SeriesKey = (String, Vec<(String, String)>);
 
 /// One column of values for [`Writer::append_columns`], borrowed (no copy until the batch).
+/// New value types may add variants.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum ColumnSlice<'a> {
     /// Floats.
     F64(&'a [f64]),
@@ -309,6 +311,8 @@ pub enum ColumnSlice<'a> {
     Bool(&'a [bool]),
     /// Strings.
     Str(&'a [&'a str]),
+    /// Native histograms (validated when the batch is written).
+    Histogram(&'a [Histogram]),
 }
 
 impl ColumnSlice<'_> {
@@ -318,6 +322,7 @@ impl ColumnSlice<'_> {
             ColumnSlice::I64(v) => v.len(),
             ColumnSlice::Bool(v) => v.len(),
             ColumnSlice::Str(v) => v.len(),
+            ColumnSlice::Histogram(v) => v.len(),
         }
     }
 
@@ -327,6 +332,7 @@ impl ColumnSlice<'_> {
             ColumnSlice::I64(_) => ColumnType::I64,
             ColumnSlice::Bool(_) => ColumnType::Bool,
             ColumnSlice::Str(_) => ColumnType::Str,
+            ColumnSlice::Histogram(_) => ColumnType::Histogram,
         }
     }
 
@@ -336,6 +342,7 @@ impl ColumnSlice<'_> {
             ColumnSlice::I64(v) => Value::I64(v[i]),
             ColumnSlice::Bool(v) => Value::Bool(v[i]),
             ColumnSlice::Str(v) => Value::Str(v[i].to_owned()),
+            ColumnSlice::Histogram(v) => Value::from(v[i].clone()),
         }
     }
 }

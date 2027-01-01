@@ -231,4 +231,4 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 - Collector check with exponential histograms (the Collector's own telemetry through a view): SQL per-minute histogram aggregates identical between delta and cumulative copies over 38 minutes; PromQL within extrapolation. [[otlp-metrics-design]] §7.
 
 ## [2027-01-01] build | 0.3.1: remote read histograms, histogram writes in the bindings
-- Remote read returns native histograms. Python and Node `Writer.append` take histogram values (dict/object or JSON text, as queries return them); shared parser in `tritan-sql`, which now holds the JSON reader. Columnar histogram writes deferred (public enum change). [[otlp-metrics-design]] §7.
+- Remote read returns native histograms. Python and Node `Writer.append` take histogram values (dict/object or JSON text, as queries return them); shared parser in `tritan-sql`, which now holds the JSON reader. Columnar and Arrow histogram writes too, via `ColumnSlice::Histogram` (now `#[non_exhaustive]`; an accepted API break). [[otlp-metrics-design]] §7.

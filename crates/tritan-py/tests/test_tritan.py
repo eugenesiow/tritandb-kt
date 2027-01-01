@@ -476,6 +476,25 @@ class Histograms(Base):
         sql = self.db.sql("SELECT histogram_count(lat) FROM rpc WHERE job = 'a'").fetchall()
         self.assertEqual(sql, [(9.0,)])
 
+    @unittest.skipUnless(HAVE_PYARROW, "needs pyarrow")
+    def test_arrow_writes_take_histogram_json(self):
+        import pyarrow as pa
+        self.db.create_table("rpc", {"lat": "histogram"})
+        text = [json.dumps(obs(i)).replace("NaN", "null") for i in range(1, 4)]
+        t = pa.table({"time": pa.array([T0_MS + i for i in range(3)], pa.int64()),
+                      "job": ["a"] * 3, "lat": [text[0], None, text[2]]})
+        self.assertEqual(self.db.write("rpc", t, tags=["job"]), 3)
+        r = self.db.query(tritan.Query("rpc").fields("lat"))
+        got = [row[-1] for row in r.fetchall()]
+        self.assertEqual([json.loads(g)["count"] if g else None for g in got], [3, None, 9])
+        # Arrow out, Arrow in: a query's result writes back into a histogram field.
+        self.db.create_table("copy", {"lat": "histogram"})
+        back = pa.table(self.db.query(tritan.Query("rpc").fields("lat")))
+        self.assertEqual(self.db.write("copy", back.drop_columns(["job"])), 3)
+        bad = pa.table({"time": pa.array([T0_MS], pa.int64()), "lat": ['{"count": 1}']})
+        with self.assertRaises(tritan.InvalidError):
+            self.db.write("rpc", bad)
+
     def test_bad_histograms_are_refused(self):
         self.db.create_table("rpc", {"lat": "histogram", "v": "f64"})
         w = self.db.writer()

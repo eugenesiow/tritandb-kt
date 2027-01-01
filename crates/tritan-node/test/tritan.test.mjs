@@ -273,6 +273,15 @@ describe('queries', () => {
     assert.equal(r['histogram_count(lat)'], 9)
     assert.ok(Math.abs(r['histogram_fraction(0, 1.4142135623730951, lat)'] - 1 / 3) < 1e-12)
     assert.ok(Math.abs(r['histogram_quantile(0.5, lat)'] - 2 ** 0.5625) < 1e-12)
+    // Columnar writes: objects or their JSON, with nulls.
+    await db.write('rpc', { time: [10, 11, 12], job: ['c', 'c', 'c'], lat: [obs(1), null, JSON.stringify(obs(3))] }, { tags: ['job'] })
+    const cols = (await db.query(Query.table('rpc').where({ job: 'c' }).fields('lat'))).getRows()
+    assert.deepEqual(cols.map((r) => r.lat && JSON.parse(r.lat).count), [3, null, 9])
+    // Arrow IPC out and back in.
+    await db.createTable('copy', { lat: 'histogram' })
+    const ipc = (await db.query(Query.table('rpc').where({ job: 'c' }).fields('lat'))).toArrowIPC()
+    assert.equal(await db.write('copy', ipc), 3)
+    await assert.rejects(db.write('rpc', { time: [13], lat: [{ count: 1 }] }), code('TRITAN_INVALID'))
     const w = db.writer()
     for (const bad of [{ scale: 2 }, { count: 1, scale: 99 }, { count: 1, scale: 2, x: 1 }, 'not json', 3.5]) {
       assert.throws(() => w.append('rpc', null, 0, { lat: bad }), code('TRITAN_INVALID'), JSON.stringify(bad))

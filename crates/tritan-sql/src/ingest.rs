@@ -3,7 +3,7 @@
 
 use crate::lp::{self, FieldValue};
 use std::collections::HashMap;
-use tritan::{ColumnType, Error, FieldDef, Result, Value};
+use tritan::{ColumnSlice, ColumnType, Error, FieldColumn, FieldDef, Histogram, Result, Value};
 
 /// A table's field names -> positions in its rows.
 pub type Positions = HashMap<String, usize>;
@@ -50,6 +50,8 @@ pub fn ensure_schema(
                 .map(|f| f.column_type)
                 .or_else(|| new.iter().find(|(n, _)| n == name).map(|&(_, t)| t));
             match known {
+                // Histograms arrive in columns as their JSON text (see `append_columns`).
+                Some(ColumnType::Histogram) if *ty == ColumnType::Str => {}
                 Some(t) if t != *ty => {
                     return Err(Error::Invalid(format!(
                         "field type conflict: {table:?}.{name:?} is {}, got {}",
@@ -69,6 +71,64 @@ pub fn ensure_schema(
         out.insert(table.clone(), positions(db, table)?);
     }
     Ok(out)
+}
+
+/// [`tritan::Writer::append_columns`], except that a string column for a histogram field may
+/// hold each histogram's JSON (as query results print it), which is parsed here.
+pub fn append_columns(
+    db: &tritan::Db,
+    w: &mut tritan::Writer,
+    table: &str,
+    tags: &[(&str, &[&str])],
+    ts: &[i64],
+    fields: &[FieldColumn<'_>],
+) -> Result<()> {
+    let def = db
+        .table(table)?
+        .ok_or_else(|| Error::Invalid(format!("no table {table:?}")))?;
+    let is_hist = |name: &str| {
+        def.fields
+            .iter()
+            .any(|f| f.name == name && f.column_type == ColumnType::Histogram)
+    };
+    // Parsed histogram columns, for the string columns that need them.
+    let mut parsed: Vec<Option<Vec<Histogram>>> = Vec::with_capacity(fields.len());
+    for c in fields {
+        parsed.push(match c.values {
+            ColumnSlice::Str(v) if is_hist(c.name) => Some(
+                v.iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        if c.validity
+                            .is_some_and(|ok| !ok.get(i).copied().unwrap_or(true))
+                        {
+                            return Ok(Histogram::default());
+                        }
+                        crate::histogram_from_json(s).map_err(|e| {
+                            Error::Invalid(format!("field {:?}, row {i}: {e}", c.name))
+                        })
+                    })
+                    .collect::<Result<_>>()?,
+            ),
+            _ => None,
+        });
+    }
+    if parsed.iter().all(Option::is_none) {
+        return w.append_columns(table, tags, ts, fields);
+    }
+    let cols: Vec<FieldColumn<'_>> = fields
+        .iter()
+        .zip(&parsed)
+        .map(|(c, p)| match p {
+            Some(h) => FieldColumn {
+                name: c.name,
+                values: ColumnSlice::Histogram(h),
+                validity: c.validity,
+            },
+            None => *c,
+        })
+        .collect();
+    w.append_columns(table, tags, ts, &cols)
 }
 
 /// Converts a timestamp from `from` units per second to `to` (both powers of ten), flooring.

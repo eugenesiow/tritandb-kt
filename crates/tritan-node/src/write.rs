@@ -287,7 +287,7 @@ fn append(
             validity: c.valid.as_deref(),
         })
         .collect();
-    w.append_columns(table, &tag_cols, ts, &field_cols)
+    tritan_sql::ingest::append_columns(&sh.db, w, table, &tag_cols, ts, &field_cols)
         .map_err(engine_err)?;
     u32::try_from(n).map_err(|_| invalid("too many rows for one write"))
 }

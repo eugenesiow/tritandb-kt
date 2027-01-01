@@ -11,10 +11,17 @@ release; breaking changes are listed under each release.
   give `Writer.append` a dict (Python) or object (Node) in the shape queries return
   (`count`, `scale`, and optionally `sum`, `min`, `max`, `zero_threshold`, `zero_count`,
   `positive` and `negative` with `offset` and `counts`), or that JSON as text, so values read
-  back can be written again. Invalid histograms are refused. Columnar and Arrow writes do not
-  take histograms yet.
+  back can be written again. Invalid histograms are refused.
+- Columnar and Arrow writes take histograms too: in Python's and Node's `db.write`, a string
+  column for a histogram field holds each histogram's JSON (Node also takes an array of
+  objects), so a query's Arrow result writes straight back. In Rust, `ColumnSlice::Histogram`.
 - `tritan_sql::histogram_from_json` reads that JSON; the JSON reader moved from `tritan-server`
   to `tritan-sql` (`tritan_server::json` still works).
+
+### Breaking changes
+
+- `tritan::ColumnSlice` gains a `Histogram` variant and is now `#[non_exhaustive]`: a `match`
+  on it needs a wildcard arm. Code that only builds `ColumnSlice` values is unaffected.
 
 ## 0.3.0 (2027-01-01)
 

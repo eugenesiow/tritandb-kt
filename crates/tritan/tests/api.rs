@@ -819,6 +819,46 @@ fn histogram_fields_read_back_and_count() {
     );
     let first = Query::table("rpc").aggregate([Agg::first("latency")]);
     assert!(matches!(db.query(&first), Err(Error::Invalid(_))));
+
+    // Columnar writes take histogram columns, with nulls.
+    let hs = [h(7), Histogram::default(), h(9)];
+    let mut w = db.writer();
+    w.append_columns(
+        "rpc",
+        &[("job", &["cols", "cols", "cols"])],
+        &[T0, T0 + 1, T0 + 2],
+        &[FieldColumn::new("latency", ColumnSlice::Histogram(&hs))
+            .with_validity(&[true, false, true])],
+    )
+    .unwrap();
+    w.commit().unwrap();
+    let out = db
+        .query(
+            &Query::table("rpc")
+                .filter_tag("job", "cols")
+                .fields(["latency"]),
+        )
+        .unwrap()
+        .collect();
+    let col = out[0].column("latency").unwrap();
+    assert_eq!(
+        (col.get(0), col.get(1), col.get(2)),
+        (Some(Value::from(h(7))), None, Some(Value::from(h(9))))
+    );
+    // Invalid histograms are refused at commit, as point writes are.
+    let bad = [Histogram {
+        scale: 99,
+        ..Histogram::default()
+    }];
+    let mut w = db.writer();
+    w.append_columns(
+        "rpc",
+        &[("job", &["cols"])],
+        &[T0 + 3],
+        &[FieldColumn::new("latency", ColumnSlice::Histogram(&bad))],
+    )
+    .unwrap();
+    assert!(matches!(w.commit(), Err(Error::Invalid(_))));
 }
 
 #[test]

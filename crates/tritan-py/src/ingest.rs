@@ -203,7 +203,7 @@ fn field_type(name: &str, t: &DataType) -> PyResult<ColumnType> {
         other => {
             return Err(InvalidError::new_err(format!(
                 "column {name:?}: type {other} is not supported (floats, integers, booleans \
-                 and strings are)"
+                 and strings are; histograms go as JSON strings)"
             )));
         }
     })
@@ -417,7 +417,7 @@ pub(crate) fn write_arrow(
                 .zip(&tag_cols)
                 .map(|(k, v)| (k.as_str(), v.as_slice()))
                 .collect();
-            w.append_columns(table, &tag_slices, &ts, &fields)
+            tritan_sql::ingest::append_columns(&sh.db, &mut w, table, &tag_slices, &ts, &fields)
                 .map_err(engine_err)?;
             rows += b.num_rows();
         }
