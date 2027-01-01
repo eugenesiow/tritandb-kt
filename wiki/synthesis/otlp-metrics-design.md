@@ -210,7 +210,8 @@ Built in `crates/tritan-server/src/otlp.rs`, with PromQL changes in `prom/eval.r
   - `value` is always f64, even for integer sums, so OTLP and remote-write data never conflict on the field's type.
   - Bucket bounds and quantiles live in **field names** (`le_0.5`, `quantile_0.99`), not table metadata: the catalog has no metadata, and schema-on-write adds fields when bounds change.
 - **Measured (laptop, 100 hosts × 10 gauges, 4 clients):** OTLP protobuf 3.2–3.4M values/s, 42 bytes/value on the wire. Line protocol with one value per line (the same series shape) 2.7–2.8M values/s, 89 bytes/value. Line protocol with 10 fields per line 15M values/s: that is the denser row model, not faster parsing. The gate "within 1.5× of line protocol per point" is met.
-- **Not yet:** exact cumulative resets from `start_time` (the value-decrease heuristic still applies); SQL `increase`/`rate`; the reset-adjusted counter summary; native (exponential) histograms, which are refused visibly; the gate's end-to-end OTel demo and the comparison with VictoriaMetrics.
+- **Exact resets (same day):** `rate`, `increase` and `irate` read `start_time` with the counter and count a changed start time as a reset, as well as a value decrease. A test restarts a counter that climbs past its old value between reports: the value rule alone undercounts it (108 against 228).
+- **Not yet:** SQL `increase`/`rate`; the reset-adjusted counter summary; native (exponential) histograms, which are refused visibly; the gate's end-to-end OTel demo and the comparison with VictoriaMetrics.
 
 ## Relevance to a lightweight TSDB
 - **Adopt:** store-as-is with temporality in the identity (Elasticsearch, GreptimeDB), exact resets from start time, OTLP over HTTP only, and Prometheus-compatible naming with `target_info`.

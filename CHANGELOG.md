@@ -20,7 +20,8 @@ release; breaking changes are listed under each release.
 - Both temporalities are stored as sent, with no conversion state. Delta sums and histograms
   carry `__temporality__="delta"`, and PromQL's `rate`, `increase` and `irate` sum their points,
   so a delta and a cumulative copy of a counter give the same answers. Each point also keeps
-  its reset time in `start_time`.
+  its reset time in `start_time`, and `rate`, `increase` and `irate` count a changed reset time
+  as a restart even when the value rose, which Prometheus' value-drop rule misses.
 - Explicit-bucket histograms are stored as one row per point, not one series per bucket. PromQL
   reads the buckets as `<name>_bucket{le="..."}`, so `histogram_quantile` works unchanged.
   Summaries read as `<name>{quantile="..."}`.

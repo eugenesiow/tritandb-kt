@@ -50,6 +50,8 @@ pub struct Samples {
     pub ts: Arc<Vec<i64>>,
     /// Values, one per time.
     pub vs: Vec<f64>,
+    /// OTLP reset times (database units, 0 if unknown), one per time, when asked for.
+    pub start: Option<Vec<i64>>,
 }
 
 impl Samples {
@@ -76,6 +78,10 @@ impl Samples {
 /// A function of a window's samples, its start (exclusive) and end (inclusive).
 /// A range function of a window's times and values, and the window's start and end.
 type WindowFn<'a> = dyn Fn(&[i64], &[f64], i64, i64) -> Option<f64> + Sync + 'a;
+
+/// A counter function of a window's times, values and reset times (empty if unknown), and the
+/// window's start and end.
+type CounterFn<'a> = dyn Fn(&[i64], &[f64], &[i64], i64, i64) -> Option<f64> + Sync + 'a;
 
 /// Prometheus' staleness marker.
 pub const STALE_NAN: u64 = 0x7ff0_0000_0000_0002;
@@ -179,6 +185,19 @@ impl Ctx<'_> {
         to: i64,
         g: &(dyn Fn(Labels, Samples) -> Option<U> + Sync),
     ) -> Result<Vec<U>, String> {
+        self.select_map_with(sel, from, to, false, g)
+    }
+
+    /// As [`select_map`](Self::select_map); with `with_start`, samples also carry the OTLP
+    /// reset times of their table's `start_time` field, where it has one.
+    fn select_map_with<U: Send>(
+        &self,
+        sel: &Selector,
+        from: i64,
+        to: i64,
+        with_start: bool,
+        g: &(dyn Fn(Labels, Samples) -> Option<U> + Sync),
+    ) -> Result<Vec<U>, String> {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         let mut out = Vec::new();
         let loaded = AtomicUsize::new(0);
@@ -241,9 +260,19 @@ impl Ctx<'_> {
             if ids.is_empty() {
                 continue;
             }
+            let start_field = with_start
+                && def
+                    .fields
+                    .iter()
+                    .any(|f| f.name == "start_time" && f.column_type == ColumnType::I64);
             let mut q = Query::table(&table)
                 .time(self.ms_to_units(from)..=self.ms_to_units(to))
-                .fields(metrics.iter().map(|m| def.fields[m.field].name.clone()));
+                .fields(
+                    metrics
+                        .iter()
+                        .map(|m| def.fields[m.field].name.clone())
+                        .chain(start_field.then(|| "start_time".to_owned())),
+                );
             for (i, m) in tag_matchers.iter().enumerate() {
                 if all_have[i]
                     && let Some(vs) = values.remove(m.label.as_str())
@@ -272,9 +301,17 @@ impl Ctx<'_> {
                 let ts: Arc<Vec<i64>> =
                     Arc::new(b.ts.iter().map(|&t| units_to_ms(t, per_second)).collect());
                 let tags = b.tags;
+                let mut columns = b.columns;
+                let starts = if start_field { columns.pop() } else { None };
                 let mut got = Vec::new();
-                for (m, col) in metrics.iter().zip(b.columns) {
-                    let samples = samples_of(&ts, col);
+                for (m, col) in metrics.iter().zip(columns) {
+                    let start = starts
+                        .as_ref()
+                        .map(|s| starts_of(s, col.validity.as_deref()));
+                    let mut samples = samples_of(&ts, col);
+                    if samples.vs.len() == start.as_ref().map_or(samples.vs.len(), Vec::len) {
+                        samples.start = start;
+                    }
                     if samples.is_empty() {
                         continue;
                     }
@@ -340,13 +377,24 @@ impl Ctx<'_> {
         self.over_range_by(e, f, None, keep_name)
     }
 
-    /// As [`over_range`](Self::over_range), with `delta` instead of `f` for OTLP delta series
-    /// (tagged `__temporality__="delta"`), whose points are increments rather than totals.
+    /// As [`over_range`](Self::over_range), for counters: `cumulative` gets each window's OTLP
+    /// reset times too, and `delta` serves OTLP delta series (tagged
+    /// `__temporality__="delta"`), whose points are increments rather than totals.
+    fn over_counter(
+        &self,
+        e: &Expr,
+        cumulative: &CounterFn<'_>,
+        delta: &WindowFn<'_>,
+    ) -> Result<Val, String> {
+        self.over_range_by(e, delta, Some(cumulative), false)
+    }
+
+    /// With `cumulative`, series that are not deltas use it, and `f` serves delta series.
     fn over_range_by(
         &self,
         e: &Expr,
         f: &WindowFn<'_>,
-        delta: Option<&WindowFn<'_>>,
+        cumulative: Option<&CounterFn<'_>>,
         keep_name: bool,
     ) -> Result<Val, String> {
         let Expr::Range(sel, range) = e else {
@@ -356,25 +404,26 @@ impl Ctx<'_> {
         let to = self.t(self.steps - 1) - sel.offset_ms;
         let (start, step, steps, offset) = (self.start, self.step, self.steps, sel.offset_ms);
         let range = *range;
-        let series = self.select_map(sel, from, to, &|labels, mut samples| {
-            let f = match delta {
-                Some(d) if is_delta(&labels) => d,
-                _ => f,
-            };
+        let with_start = cumulative.is_some();
+        let series = self.select_map_with(sel, from, to, with_start, &|labels, mut samples| {
+            let counter = cumulative.filter(|_| !is_delta(&labels));
             if samples.vs.iter().any(|&v| is_stale(v)) {
-                let (ts, vs) = samples
-                    .ts
-                    .iter()
-                    .zip(&samples.vs)
-                    .filter(|&(_, &v)| !is_stale(v))
-                    .map(|(&t, &v)| (t, v))
-                    .unzip();
+                let keep: Vec<bool> = samples.vs.iter().map(|&v| !is_stale(v)).collect();
+                let pick = |x: &[i64]| -> Vec<i64> {
+                    x.iter()
+                        .zip(&keep)
+                        .filter(|&(_, &k)| k)
+                        .map(|(&t, _)| t)
+                        .collect()
+                };
                 samples = Samples {
-                    ts: Arc::new(ts),
-                    vs,
+                    ts: Arc::new(pick(&samples.ts)),
+                    start: samples.start.as_deref().map(pick),
+                    vs: samples.vs.into_iter().filter(|&v| !is_stale(v)).collect(),
                 };
             }
             let (ts, vs) = (&samples.ts[..], &samples.vs[..]);
+            let st = samples.start.as_deref().unwrap_or(&[]);
             let mut values = Vec::with_capacity(steps);
             let (mut lo, mut hi) = (0, 0);
             for i in 0..steps {
@@ -385,10 +434,16 @@ impl Ctx<'_> {
                 while lo < hi && ts[lo] <= t - range {
                     lo += 1;
                 }
-                values.push(if lo < hi {
-                    f(&ts[lo..hi], &vs[lo..hi], t - range, t)
-                } else {
-                    None
+                values.push(match counter {
+                    _ if lo >= hi => None,
+                    Some(c) => c(
+                        &ts[lo..hi],
+                        &vs[lo..hi],
+                        st.get(lo..hi).unwrap_or(&[]),
+                        t - range,
+                        t,
+                    ),
+                    None => f(&ts[lo..hi], &vs[lo..hi], t - range, t),
                 });
             }
             values.iter().any(Option::is_some).then_some(Series {
@@ -427,26 +482,32 @@ impl Ctx<'_> {
             self.over_range(&args[0], f, keep)
         };
         // Counters that also read OTLP delta series: the increase is the sum of the points.
-        let counter_fn = |f: &WindowFn<'_>, delta: &WindowFn<'_>| {
+        let counter_fn = |f: &CounterFn<'_>, delta: &WindowFn<'_>| {
             n_args(1)?;
-            self.over_range_by(&args[0], f, Some(delta), false)
+            self.over_counter(&args[0], f, delta)
         };
         match name {
             "rate" => counter_fn(
-                &|t, v, a, b| extrapolated(t, v, a, b, true, true),
+                &|t, v, s, a, b| extrapolated(t, v, s, a, b, true, true),
                 &|_, v, a, b| Some(v.iter().sum::<f64>() / ((b - a) as f64 / 1000.0)),
             ),
             "increase" => counter_fn(
-                &|t, v, a, b| extrapolated(t, v, a, b, true, false),
+                &|t, v, s, a, b| extrapolated(t, v, s, a, b, true, false),
                 &|_, v, _, _| Some(v.iter().sum()),
             ),
-            "irate" => counter_fn(&|t, v, _, _| instant_delta(t, v, true), &|t, v, _, _| {
-                let n = v.len();
-                let dt = (t[n - 1] - t[n.checked_sub(2)?]) as f64 / 1000.0;
-                (dt > 0.0).then(|| v[n - 1] / dt)
-            }),
-            "delta" => range_fn(&|t, v, a, b| extrapolated(t, v, a, b, false, false), false),
-            "idelta" => range_fn(&|t, v, _, _| instant_delta(t, v, false), false),
+            "irate" => counter_fn(
+                &|t, v, s, _, _| instant_delta(t, v, s, true),
+                &|t, v, _, _| {
+                    let n = v.len();
+                    let dt = (t[n - 1] - t[n.checked_sub(2)?]) as f64 / 1000.0;
+                    (dt > 0.0).then(|| v[n - 1] / dt)
+                },
+            ),
+            "delta" => range_fn(
+                &|t, v, a, b| extrapolated(t, v, &[], a, b, false, false),
+                false,
+            ),
+            "idelta" => range_fn(&|t, v, _, _| instant_delta(t, v, &[], false), false),
             "changes" => range_fn(
                 &|_, v, _, _| {
                     Some(
@@ -841,10 +902,12 @@ fn samples_of(ts: &Arc<Vec<i64>>, col: Array) -> Samples {
         _ if vs.is_empty() => Samples {
             ts: Arc::new(Vec::new()),
             vs,
+            start: None,
         },
         None => Samples {
             ts: Arc::clone(ts),
             vs,
+            start: None,
         },
         Some(valid) => {
             let (t, v) = ts
@@ -857,9 +920,23 @@ fn samples_of(ts: &Arc<Vec<i64>>, col: Array) -> Samples {
             Samples {
                 ts: Arc::new(t),
                 vs: v,
+                start: None,
             }
         }
     }
+}
+
+/// A `start_time` column's values at the rows where `valid` (all rows if `None`) has a value;
+/// 0 where it has none.
+fn starts_of(col: &Array, valid: Option<&[bool]>) -> Vec<i64> {
+    let Values::I64(v) = &col.values else {
+        return Vec::new();
+    };
+    let has = |i: usize| col.validity.as_ref().is_none_or(|m| m[i]);
+    (0..v.len())
+        .filter(|&i| valid.is_none_or(|m| m[i]))
+        .map(|i| if has(i) { v[i] } else { 0 })
+        .collect()
 }
 
 /// Values a thread should have to itself, at least (as in the query engine).
@@ -1114,9 +1191,12 @@ fn quantile(q: f64, mut xs: Vec<f64>) -> f64 {
 }
 
 /// Prometheus' extrapolatedRate (rate, increase, delta) over `(range_start, range_end]`.
+/// For counters, a value below the one before is a reset; so is a change of OTLP reset time
+/// (`starts`, empty if unknown, 0 where unknown), even when the value rose.
 fn extrapolated(
     ts: &[i64],
     vs: &[f64],
+    starts: &[i64],
     range_start: i64,
     range_end: i64,
     counter: bool,
@@ -1129,9 +1209,9 @@ fn extrapolated(
     let (first, last) = ((ts[0], vs[0]), (ts[n - 1], vs[n - 1]));
     let mut result = last.1 - first.1;
     if counter {
-        for w in vs.windows(2) {
-            if w[1] < w[0] {
-                result += w[0];
+        for i in 1..n {
+            if is_reset(vs, starts, i) {
+                result += vs[i - 1];
             }
         }
     }
@@ -1165,6 +1245,16 @@ fn extrapolated(
     Some(result * factor)
 }
 
+/// Whether a counter reset between samples `i - 1` and `i`: its value fell, or its OTLP reset
+/// time changed (both known).
+fn is_reset(vs: &[f64], starts: &[i64], i: usize) -> bool {
+    vs[i] < vs[i - 1]
+        || matches!(
+            (starts.get(i - 1), starts.get(i)),
+            (Some(&a), Some(&b)) if a != 0 && b != 0 && a != b
+        )
+}
+
 /// True for an OTLP delta series.
 fn is_delta(labels: &Labels) -> bool {
     labels
@@ -1173,7 +1263,7 @@ fn is_delta(labels: &Labels) -> bool {
 }
 
 /// irate / idelta from the last two samples.
-fn instant_delta(ts: &[i64], vs: &[f64], rate: bool) -> Option<f64> {
+fn instant_delta(ts: &[i64], vs: &[f64], starts: &[i64], rate: bool) -> Option<f64> {
     let n = vs.len();
     if n < 2 {
         return None;
@@ -1182,7 +1272,11 @@ fn instant_delta(ts: &[i64], vs: &[f64], rate: bool) -> Option<f64> {
     if !rate {
         return Some(b.1 - a.1);
     }
-    let d = if b.1 < a.1 { b.1 } else { b.1 - a.1 };
+    let d = if is_reset(vs, starts, n - 1) {
+        b.1
+    } else {
+        b.1 - a.1
+    };
     let dt = (b.0 - a.0) as f64 / 1000.0;
     (dt > 0.0).then(|| d / dt)
 }
@@ -1543,17 +1637,20 @@ mod tests {
             .collect();
         // sampled 50 s, avg 10 s; to_start 5 s and to_end 5 s are under 11 s: extrapolate to 60 s.
         let (t, v) = cols(&s);
-        let inc = extrapolated(&t, &v, 0, 60_000, true, false).unwrap();
+        let inc = extrapolated(&t, &v, &[], 0, 60_000, true, false).unwrap();
         assert!((inc - 60.0).abs() < 1e-9, "{inc}");
-        let r = extrapolated(&t, &v, 0, 60_000, true, true).unwrap();
+        let r = extrapolated(&t, &v, &[], 0, 60_000, true, true).unwrap();
         assert!((r - 1.0).abs() < 1e-9, "{r}");
         // A reset: 0..50 then back to 5: increase counts the reset.
         let s = [(0, 40.0), (10_000, 50.0), (20_000, 5.0)];
         let (t, v) = cols(&s);
-        let inc = extrapolated(&t, &v, -5_000, 25_000, true, false).unwrap();
+        let inc = extrapolated(&t, &v, &[], -5_000, 25_000, true, false).unwrap();
         // raw 15 (10 + 5 after reset); interval 20 s + 5 + 5 = 30 s.
         assert!((inc - 15.0 * 30.0 / 20.0).abs() < 1e-9, "{inc}");
-        assert_eq!(instant_delta(&[0, 2_000], &[10.0, 4.0], true), Some(2.0));
+        assert_eq!(
+            instant_delta(&[0, 2_000], &[10.0, 4.0], &[], true),
+            Some(2.0)
+        );
     }
 
     #[test]

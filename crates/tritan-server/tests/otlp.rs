@@ -585,7 +585,10 @@ fn throughput_against_line_protocol() {
         .map(|r| {
             let rs: Vec<Resource> = (0..HOSTS)
                 .map(|h| Resource {
-                    attrs: attrs(&[("service.name", "node"), ("host.name", &format!("host_{h}"))]),
+                    attrs: attrs(&[
+                        ("service.name", "node"),
+                        ("host.name", &format!("host_{h}")),
+                    ]),
                     metrics: FIELDS
                         .iter()
                         .enumerate()
@@ -640,6 +643,75 @@ fn throughput_against_line_protocol() {
         );
     };
     run("line protocol", "/write?precision=ms", "text/plain", &lp);
-    run("line protocol, one value per line", "/write?precision=ms", "text/plain", &lp1);
-    run("OTLP protobuf", "/v1/metrics", "application/x-protobuf", &otlp);
+    run(
+        "line protocol, one value per line",
+        "/write?precision=ms",
+        "text/plain",
+        &lp1,
+    );
+    run(
+        "OTLP protobuf",
+        "/v1/metrics",
+        "application/x-protobuf",
+        &otlp,
+    );
+}
+
+/// A restart the value alone does not show: the counter was at 100, the process restarted
+/// and counted 150 before its next report. The new start time marks the reset.
+#[test]
+fn start_time_marks_resets_values_hide() {
+    let ts = TestServer::new();
+    let point = |s: i64, v: f64, start: i64| Number {
+        p: Point {
+            attrs: Vec::new(),
+            start: ns(start),
+            time: ns(T0 + s * 1000),
+            flags: 0,
+        },
+        value: v,
+    };
+    let mut points: Vec<Number> = (1..=10)
+        .map(|i| point(i * 10, (i * 10) as f64, T0))
+        .collect();
+    points.push(point(110, 150.0, T0 + 100_000));
+    points.push(point(120, 160.0, T0 + 100_000));
+    let rs = vec![resource(
+        "a",
+        vec![Metric {
+            name: "jobs.done".into(),
+            unit: String::new(),
+            data: Data::Sum {
+                points,
+                temporality: 2,
+                monotonic: true,
+            },
+        }],
+    )];
+    write(&ts, &rs);
+    let t = T0 + 120_000;
+    // Window (60 s, 120 s]: 70, 80, 90, 100, then 150, 160 after the reset: 90 + 100 = 190,
+    // extrapolated over the 50 s sampled to the 60 s window: × 1.2.
+    let v = instant(&ts, "increase(jobs_done_total[1m])", t);
+    assert!(close(v[0].1, 228.0), "{v:?}");
+    let v = instant(&ts, "irate(jobs_done_total[1m])", t);
+    assert!(close(v[0].1, 1.0), "{v:?}");
+    let v = instant(&ts, "irate(jobs_done_total[1m])", T0 + 110_000);
+    assert!(close(v[0].1, 15.0), "{v:?}");
+    // Without a start time, the same values read as a plain rise (Prometheus' heuristic).
+    let r = ts.req(
+        "POST",
+        "/write?precision=ms",
+        &[],
+        (1..=12)
+            .map(|i| {
+                let v = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 150, 160][i - 1];
+                format!("plain_total value={v} {}\n", T0 + i as i64 * 10_000)
+            })
+            .collect::<String>()
+            .as_bytes(),
+    );
+    assert_eq!(r.status, 204, "{}", r.text());
+    let v = instant(&ts, "increase(plain_total[1m])", t);
+    assert!(close(v[0].1, 108.0), "{v:?}");
 }
