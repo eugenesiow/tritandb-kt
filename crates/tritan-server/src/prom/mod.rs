@@ -295,17 +295,42 @@ fn remote_read(req: &Request, st: &State, cancel: &dyn Fn() -> bool) -> Response
             lookback: 0,
             cancel,
         };
-        match ctx.select(&sel, q.start, q.end) {
-            Ok(series) => results.push(
-                series
+        // Float series, then native histogram series; each metric is one or the other.
+        let read = ctx.select(&sel, q.start, q.end).and_then(|floats| {
+            let hists = ctx.select_histograms(&sel, q.start, q.end)?;
+            Ok((floats, hists))
+        });
+        match read {
+            Ok((floats, hists)) => {
+                let mut series: Vec<remote::Series> = floats
                     .into_iter()
                     .map(|(labels, samples)| remote::Series {
                         labels,
                         samples: samples.pairs(),
                         histograms: Vec::new(),
                     })
-                    .collect::<Vec<_>>(),
-            ),
+                    .chain(hists.into_iter().map(|(labels, samples)| {
+                        let hs = samples.hs.unwrap_or_default();
+                        remote::Series {
+                            labels,
+                            samples: Vec::new(),
+                            histograms: samples
+                                .ts
+                                .iter()
+                                .zip(hs)
+                                .map(|(&ts, h)| remote::HistSample {
+                                    ts,
+                                    start: 0,
+                                    value: Ok(h),
+                                })
+                                .collect(),
+                        }
+                    }))
+                    .collect();
+                // Prometheus merges remote series in label order.
+                series.sort_by(|a, b| a.labels.cmp(&b.labels));
+                results.push(series);
+            }
             Err(e) => return Response::text(422, e + "\n"),
         }
     }

@@ -719,4 +719,53 @@ fn native_histograms_over_remote_write() {
         T0 + 50_000,
     );
     assert_eq!(v[0].1, 5.0);
+    // Remote read returns them as written, in Prometheus' bucket layout.
+    let q = ReadQuery {
+        start: T0,
+        end: T0 + 60_000,
+        matchers: vec![
+            (0, "__name__".into(), "rpc_seconds".into()),
+            (2, "job".into(), "v.*".into()),
+        ],
+    };
+    let r = ts.req(
+        "POST",
+        "/api/v1/read",
+        &[
+            ("Content-Encoding", "snappy"),
+            ("Content-Type", "application/x-protobuf"),
+        ],
+        &snappy_frame(&encode_read_request(&[q])),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let res = decode_read_response(&snappy_decode(&r.body, 1 << 20).unwrap()).unwrap();
+    let jobs: Vec<&str> = res[0]
+        .iter()
+        .map(|s| {
+            s.labels
+                .iter()
+                .find(|(k, _)| k == "job")
+                .unwrap()
+                .1
+                .as_str()
+        })
+        .collect();
+    assert_eq!(jobs, ["v1", "v2"]);
+    // (min and max are NaN, unknown in Prometheus' format, so compare as JSON.)
+    let got: Vec<(i64, Option<String>)> = res[0][0]
+        .histograms
+        .iter()
+        .map(|h| (h.ts, tritan_sql::histogram_json(h.value.as_ref().unwrap())))
+        .collect();
+    let want: Vec<(i64, Option<String>)> = (1..=3)
+        .map(|i| {
+            (
+                T0 + i * 15_000,
+                tritan_sql::histogram_json(&native(i as u64 * 10)),
+            )
+        })
+        .collect();
+    assert_eq!(got, want);
+    assert!(res[0][0].samples.is_empty());
+    assert_eq!(res[0][1].histograms.len(), 2);
 }

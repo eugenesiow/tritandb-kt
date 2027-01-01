@@ -179,6 +179,19 @@ impl Ctx<'_> {
         self.select_map(sel, from, to, &|labels, samples| Some((labels, samples)))
     }
 
+    /// The native histogram series of a selector with their histograms ([`Samples::hs`]) in
+    /// `[from, to]` (milliseconds, inclusive), time-ordered.
+    pub fn select_histograms(
+        &self,
+        sel: &Selector,
+        from: i64,
+        to: i64,
+    ) -> Result<Vec<(Labels, Samples)>, String> {
+        self.select_map_with(sel, from, to, false, true, &|labels, samples| {
+            Some((labels, samples))
+        })
+    }
+
     /// Applies `g` to each series of a selector (its labels and samples in `[from, to]`, in
     /// milliseconds) on the query's worker threads, as each is read, and returns what `g` keeps
     /// in series order.
