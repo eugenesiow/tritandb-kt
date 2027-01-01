@@ -22,6 +22,7 @@
 //!                 Bool → `tritan_codec::int` over 0/1 (packs at 1 bit/value, 0 if constant)
 //!                 Str  → dictionary (count u32, then len u32 + UTF-8 bytes each),
 //!                        then `int` vectors of codes
+//!                 Histogram → see `histogram` (version 2 and later)
 //!   end−4     4  CRC32C of every preceding byte
 //! ```
 //!
@@ -29,6 +30,7 @@
 //! stored; the validity bitmap marks which rows have a value. Columns can be decoded
 //! selectively ([`Block::decode_projected`]); unrequested columns are skipped without decoding.
 
+use crate::histogram::{self, Histogram};
 use crate::summary::{self, Summary};
 use crate::{Cursor, FormatError, Result, crc32c};
 use tritan_codec::{VECTOR_SIZE, alp, int};
@@ -42,6 +44,8 @@ pub const VERSION: u16 = 2;
 pub const HEADER_LEN: usize = 44;
 /// Upper bound on rows per block (bounds memory when decoding untrusted input).
 pub const MAX_BLOCK_ROWS: u32 = 1 << 20;
+/// Upper bound on the buckets of one histogram column in a block (bounds decoding memory).
+pub const MAX_BLOCK_BUCKETS: usize = 1 << 24;
 /// Upper bound on encoded block size.
 pub const MAX_BLOCK_LEN: u32 = 64 << 20;
 /// Smallest possible block: header, a one-vector timestamp stream and the CRC.
@@ -60,6 +64,8 @@ pub enum ColumnType {
     Bool = 3,
     /// UTF-8 string.
     Str = 4,
+    /// Exponential histogram (block version 2 and later).
+    Histogram = 5,
 }
 
 impl ColumnType {
@@ -69,6 +75,7 @@ impl ColumnType {
             2 => ColumnType::I64,
             3 => ColumnType::Bool,
             4 => ColumnType::Str,
+            5 => ColumnType::Histogram,
             _ => return Err(FormatError::Corrupt("block: unknown column type")),
         })
     }
@@ -85,6 +92,8 @@ pub enum Values {
     Bool(Vec<bool>),
     /// Strings.
     Str(Vec<String>),
+    /// Histograms.
+    Histogram(Vec<Histogram>),
 }
 
 impl Values {
@@ -95,6 +104,7 @@ impl Values {
             Values::I64(v) => v.len(),
             Values::Bool(v) => v.len(),
             Values::Str(v) => v.len(),
+            Values::Histogram(v) => v.len(),
         }
     }
 
@@ -110,6 +120,7 @@ impl Values {
             Values::I64(_) => ColumnType::I64,
             Values::Bool(_) => ColumnType::Bool,
             Values::Str(_) => ColumnType::Str,
+            Values::Histogram(_) => ColumnType::Histogram,
         }
     }
 
@@ -119,6 +130,7 @@ impl Values {
             Values::I64(v) => v.len() * 8,
             Values::Bool(v) => v.len(),
             Values::Str(v) => v.iter().map(|s| s.len() + 24).sum(),
+            Values::Histogram(v) => v.iter().map(Histogram::heap_size).sum(),
         }
     }
 }
@@ -346,6 +358,7 @@ fn encode_values(values: &Values, out: &mut Vec<u8>) {
             }
             encode_i64s(&codes, out);
         }
+        Values::Histogram(v) => histogram::encode_column(v, out),
     }
 }
 
@@ -392,6 +405,7 @@ fn decode_values(ty: ColumnType, data: &[u8], n: usize) -> Result<Values> {
                     .collect::<Result<_>>()?,
             )
         }
+        ColumnType::Histogram => Values::Histogram(histogram::decode_column(data, n)?),
     })
 }
 
@@ -467,6 +481,20 @@ impl Block {
                 Some(v) => v.iter().filter(|&&b| b).count(),
                 None => n,
             };
+            if let Values::Histogram(v) = &c.values {
+                let mut buckets = 0;
+                for h in v {
+                    h.validate()
+                        .map_err(|e| FormatError::Invalid(format!("field {}: {e}", c.field_id)))?;
+                    buckets += h.positive.counts.len() + h.negative.counts.len();
+                }
+                if buckets > MAX_BLOCK_BUCKETS {
+                    return Err(FormatError::Invalid(format!(
+                        "field {}: {buckets} histogram buckets, over {MAX_BLOCK_BUCKETS}",
+                        c.field_id
+                    )));
+                }
+            }
             if c.values.len() != expected {
                 return Err(FormatError::Invalid(format!(
                     "field {}: {} values for {expected} non-null rows",

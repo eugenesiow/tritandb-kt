@@ -321,6 +321,7 @@ fn run(db: &Db, plan: &sql::Plan) -> Result<Table, Failure> {
                         Some(Value::I64(x)) => Json::Int(x),
                         Some(Value::Bool(x)) => Json::Bool(x),
                         Some(Value::Str(x)) => Json::Str(x),
+                        Some(Value::Histogram(h)) => Json::Str(format!("{h:?}")),
                     },
                 })
                 .collect()

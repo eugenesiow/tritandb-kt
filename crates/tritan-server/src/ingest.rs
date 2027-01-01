@@ -329,6 +329,7 @@ fn type_name(t: ColumnType) -> &'static str {
         ColumnType::I64 => "integer",
         ColumnType::Bool => "boolean",
         ColumnType::Str => "string",
+        ColumnType::Histogram => "histogram",
     }
 }
 

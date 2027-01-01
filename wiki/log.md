@@ -216,3 +216,6 @@ Append-only. Format: `## [YYYY-MM-DD] <ingest|query|lint|synthesis> | <subject>`
 
 ## [2027-01-01] build | SQL increase/rate and block format 2
 - `increase(field)` and `rate(field)` in SQL, the query builder and both bindings; delta series are summed. Numeric block summaries gain the reset-adjusted increase (format 2; version 1 still reads, and counters decode it). Fused into the summary loop it costs 2–3% of write throughput, so every numeric field gets it. Tests: summary property tests, the differential oracle, a 0.2.5 fixture database, and mutation checks of each piece. [[rebuild-plan]] M5.
+
+## [2027-01-01] build | Native histograms, stage 1: a histogram column type
+- Option A, chosen on measurements: wide rows store every row densely, so throughput fell from 465k to 95k points/s as a table widened from 40 to 320 fields. The new `Histogram` column (block format 2, WAL tag 6) takes 40 B/row for a 40-bucket cumulative stream, against 91 for wide float rows. Bucket counts are differences from the previous row's, so a scale change needs no new block. Summaries are fixed-size (totals, reset-adjusted increases, ends, extremes). [[otlp-metrics-design]] §7.

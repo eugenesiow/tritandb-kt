@@ -33,8 +33,8 @@ pub use tritan_query::{
     TagFilter, Window, schema,
 };
 pub use tritan_storage::{
-    ColumnType, Compaction, CompactionMode, DbStats, Error, FieldDef, Options, Precision, Result,
-    Row, SeriesId, SyncMode, TableDef, Value, Values,
+    Buckets, ColumnType, Compaction, CompactionMode, DbStats, Error, FieldDef, Histogram, Options,
+    Precision, Result, Row, SeriesId, SyncMode, TableDef, Value, Values,
 };
 
 use std::collections::HashMap;

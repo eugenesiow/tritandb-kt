@@ -11,7 +11,7 @@ use tritan_format::index::{self, BlockIndex, IndexEntry};
 use tritan_format::io::StdIo;
 use tritan_format::manifest::{FileEntry, FileKind, Manifest};
 use tritan_format::segment::{self, SegmentReader, SegmentWriter};
-use tritan_format::{Block, Column, FormatError, Stats, Values, block};
+use tritan_format::{Block, Buckets, Column, FormatError, Histogram, Stats, Values, block};
 
 struct Rng(u64);
 impl Rng {
@@ -52,8 +52,84 @@ fn same_values(a: &Values, b: &Values) -> bool {
         (Values::F64(x), Values::F64(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits())
         }
+        (Values::Histogram(x), Values::Histogram(y)) => {
+            let bits = |h: &Histogram| {
+                (
+                    h.sum.to_bits(),
+                    h.min.to_bits(),
+                    h.max.to_bits(),
+                    h.zero_threshold.to_bits(),
+                )
+            };
+            x.len() == y.len()
+                && x.iter().zip(y).all(|(p, q)| {
+                    bits(p) == bits(q)
+                        && (p.scale, p.count, p.zero_count, &p.positive, &p.negative)
+                            == (q.scale, q.count, q.zero_count, &q.positive, &q.negative)
+                })
+        }
         _ => a == b,
     }
+}
+
+/// A stream of `k` histograms: mostly growing counts, with scale changes, resets, stale
+/// markers, empty sides and extreme values.
+fn random_histograms(rng: &mut Rng, k: usize) -> Vec<Histogram> {
+    let mut h = Histogram::default();
+    let mut out = Vec::with_capacity(k);
+    for _ in 0..k {
+        match rng.below(20) {
+            0 => {
+                out.push(Histogram::stale());
+                continue;
+            }
+            1 => h = Histogram::default(), // reset
+            2 => {
+                // Coarser: merge pairs.
+                if h.scale > tritan_format::histogram::MIN_SCALE {
+                    h.scale -= 1;
+                    h.positive = h.positive.downscale(1);
+                    h.negative = h.negative.downscale(1);
+                }
+            }
+            3 => h.scale = (rng.below(31) as i8) - 10,
+            _ => {}
+        }
+        let grow = |b: &mut Buckets, rng: &mut Rng| {
+            if b.counts.is_empty() {
+                b.offset = rng.below(200) as i32 - 100;
+                b.counts = vec![0; rng.below(12) as usize];
+            }
+            for c in &mut b.counts {
+                *c += rng.below(5);
+            }
+        };
+        grow(&mut h.positive, rng);
+        if rng.below(3) == 0 {
+            grow(&mut h.negative, rng);
+        }
+        h.zero_count += rng.below(3);
+        h.zero_threshold = [0.0, 1e-128, 0.001][rng.below(3) as usize];
+        h.count = h.zero_count
+            + h.positive.counts.iter().sum::<u64>()
+            + h.negative.counts.iter().sum::<u64>();
+        h.sum = match rng.below(30) {
+            0 => f64::NAN,
+            1 => f64::INFINITY,
+            _ => h.count as f64 * 1.5,
+        };
+        (h.min, h.max) = if rng.below(4) == 0 {
+            (f64::NAN, f64::NAN)
+        } else {
+            (-3.25, 1e9)
+        };
+        let mut x = h.clone();
+        if rng.below(40) == 0 {
+            x.count = u64::MAX; // not a real sum of buckets, but must survive
+        }
+        out.push(x);
+    }
+    out
 }
 
 fn assert_same_block(a: &Block, b: &Block) {
@@ -153,6 +229,13 @@ fn random_block(rng: &mut Rng, series_id: u64, t0: i64, n: usize) -> Block {
                 .map(|_| words[rng.below(5) as usize].to_owned())
                 .collect(),
         ),
+    });
+    let v = validity(rng, n, 15);
+    let k = v.as_ref().map_or(n, |v| v.iter().filter(|&&b| b).count());
+    columns.push(Column {
+        field_id: 40,
+        validity: v,
+        values: Values::Histogram(random_histograms(rng, k)),
     });
     Block {
         series_id,
@@ -319,6 +402,47 @@ fn summaries_match_brute_force() {
                     assert_eq!(trues as usize, v.iter().filter(|&&b| b).count());
                 }
                 (Values::Str(_), Stats::Str) => {}
+                (Values::Histogram(v), Stats::Histogram(h)) => {
+                    let live: Vec<&Histogram> = v.iter().filter(|h| !h.is_stale()).collect();
+                    assert_eq!(h.stale as usize, v.len() - live.len());
+                    let same =
+                        |a: f64, b: f64| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+                    let csum: f64 = live.iter().map(|h| h.count as f64).sum();
+                    let ssum: f64 = live.iter().map(|h| h.sum).sum();
+                    assert!(same(h.count_sum, csum) && same(h.sum_sum, ssum));
+                    // Brute force: consecutive non-stale pairs, a fall in count restarts.
+                    let (mut cinc, mut sinc) = (0.0, 0.0);
+                    for w in v.windows(2) {
+                        if w[0].is_stale() || w[1].is_stale() {
+                            continue;
+                        }
+                        if w[1].count < w[0].count {
+                            (cinc, sinc) = (cinc + w[1].count as f64, sinc + w[1].sum);
+                        } else {
+                            cinc += (w[1].count - w[0].count) as f64;
+                            sinc += w[1].sum - w[0].sum;
+                        }
+                    }
+                    assert!(same(h.count_increase, cinc), "{} {cinc}", h.count_increase);
+                    assert!(same(h.sum_increase, sinc), "{} {sinc}", h.sum_increase);
+                    let lo = live
+                        .iter()
+                        .map(|h| h.min)
+                        .filter(|x| !x.is_nan())
+                        .reduce(f64::min);
+                    let hi = live
+                        .iter()
+                        .map(|h| h.max)
+                        .filter(|x| !x.is_nan())
+                        .reduce(f64::max);
+                    assert!(same(h.min, lo.unwrap_or(f64::NAN)));
+                    assert!(same(h.max, hi.unwrap_or(f64::NAN)));
+                    if let (Some(f), Some(l)) = (v.first(), v.last()) {
+                        assert_eq!((h.first_count, h.last_count), (f.count, l.count));
+                        assert_eq!(h.first_sum.to_bits(), f.sum.to_bits());
+                        assert_eq!(h.last_sum.to_bits(), l.sum.to_bits());
+                    }
+                }
                 other => panic!("summary type mismatch: {other:?}"),
             }
         }
@@ -831,4 +955,86 @@ fn version_1_blocks_still_read() {
     let mut v3 = v2.clone();
     v3[8..10].copy_from_slice(&(block::VERSION + 1).to_le_bytes());
     assert!(block::BlockMeta::decode(&v3).is_err());
+}
+
+/// Bytes per row of a cumulative histogram stream (40 live buckets, ~100 observations a
+/// step): the histogram column against the same data as one float column per bucket.
+#[test]
+#[ignore = "measurement: cargo test -p tritan-format --release -- --ignored --nocapture"]
+fn histogram_column_size() {
+    let mut rng = Rng(3);
+    let n = 720;
+    let mut h = Histogram {
+        scale: 3,
+        positive: Buckets {
+            offset: 20,
+            counts: vec![0; 40],
+        },
+        ..Histogram::default()
+    };
+    let mut rows = Vec::new();
+    for _ in 0..n {
+        for _ in 0..100 {
+            // Roughly log-normal: most observations in the middle buckets.
+            let k = ((rng.below(20) + rng.below(21)) as usize).min(39);
+            h.positive.counts[k] += 1;
+        }
+        h.count = h.positive.counts.iter().sum();
+        h.sum += 100.0 * 0.237;
+        rows.push(h.clone());
+    }
+    let ts: Vec<i64> = (0..n as i64)
+        .map(|i| 1_800_000_000_000 + i * 15_000)
+        .collect();
+    let hist = Block {
+        series_id: 1,
+        timestamps: ts.clone(),
+        columns: vec![Column {
+            field_id: 0,
+            validity: None,
+            values: Values::Histogram(rows.clone()),
+        }],
+    };
+    let mut wide = Block {
+        series_id: 1,
+        timestamps: ts.clone(),
+        columns: Vec::new(),
+    };
+    // Wide rows: count, sum and cumulative le_ buckets, as floats.
+    let mut cols: Vec<Vec<f64>> = vec![Vec::new(); 42];
+    for r in &rows {
+        cols[0].push(r.count as f64);
+        cols[1].push(r.sum);
+        let mut acc = 0;
+        for (k, &c) in r.positive.counts.iter().enumerate() {
+            acc += c;
+            cols[k + 2].push(acc as f64);
+        }
+    }
+    for (i, c) in cols.into_iter().enumerate() {
+        wide.columns.push(Column {
+            field_id: i as u16,
+            validity: None,
+            values: Values::F64(c),
+        });
+    }
+    let (a, b) = (encode(&hist).len(), encode(&wide).len());
+    println!(
+        "histogram column: {:.1} B/row; wide float rows: {:.1} B/row; raw counts: {} B/row",
+        a as f64 / n as f64,
+        b as f64 / n as f64,
+        42 * 8
+    );
+    let t = std::time::Instant::now();
+    for _ in 0..50 {
+        let _ = Block::decode(&encode(&hist)).unwrap();
+    }
+    let per = t.elapsed().as_secs_f64() / 50.0;
+    println!("histogram encode+decode: {:.0} rows/s", n as f64 / per);
+    let t = std::time::Instant::now();
+    for _ in 0..50 {
+        let _ = Block::decode(&encode(&wide)).unwrap();
+    }
+    let per = t.elapsed().as_secs_f64() / 50.0;
+    println!("wide encode+decode: {:.0} rows/s", n as f64 / per);
 }

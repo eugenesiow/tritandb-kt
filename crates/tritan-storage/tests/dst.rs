@@ -21,8 +21,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use tritan_sim::{Faults, Rng, SimClock, SimFile, SimIo};
 use tritan_storage::{
-    Batch, ColumnType, CompactedDay, Compaction, CompactionMode, CompactionPlan, Db, Error,
-    Options, SyncMode, Value,
+    Batch, Buckets, ColumnType, CompactedDay, Compaction, CompactionMode, CompactionPlan, Db,
+    Error, Histogram, Options, SyncMode, Value,
 };
 
 const DAY: i64 = 86_400_000;
@@ -83,6 +83,23 @@ fn key(p: &Point) -> Vec<u8> {
                 out.push(4);
                 out.extend_from_slice(&(s.len() as u32).to_be_bytes());
                 out.extend_from_slice(s.as_bytes());
+            }
+            Some(Value::Histogram(h)) => {
+                out.push(5);
+                out.push(h.scale as u8);
+                for x in [h.count, h.zero_count] {
+                    out.extend_from_slice(&x.to_be_bytes());
+                }
+                for x in [h.sum, h.min, h.max, h.zero_threshold] {
+                    out.extend_from_slice(&x.to_bits().to_be_bytes());
+                }
+                for b in [&h.positive, &h.negative] {
+                    out.extend_from_slice(&b.offset.to_be_bytes());
+                    out.extend_from_slice(&(b.counts.len() as u32).to_be_bytes());
+                    for c in &b.counts {
+                        out.extend_from_slice(&c.to_be_bytes());
+                    }
+                }
             }
         }
     }
@@ -203,11 +220,12 @@ struct Sim {
     refused: u64,
 }
 
-const TYPES: [ColumnType; 4] = [
+const TYPES: [ColumnType; 5] = [
     ColumnType::F64,
     ColumnType::I64,
     ColumnType::Bool,
     ColumnType::Str,
+    ColumnType::Histogram,
 ];
 
 impl Sim {
@@ -410,9 +428,40 @@ impl Sim {
                     ColumnType::I64 => Value::I64(self.rng.next_u64() as i64 >> self.rng.below(64)),
                     ColumnType::Bool => Value::Bool(self.rng.chance(0.5)),
                     ColumnType::Str => Value::Str(format!("s{}", self.rng.below(20))),
+                    ColumnType::Histogram => Value::from(self.histogram()),
                 })
             })
             .collect()
+    }
+
+    fn histogram(&mut self) -> Histogram {
+        if self.rng.chance(0.05) {
+            return Histogram::stale();
+        }
+        let side = |rng: &mut Rng| {
+            let offset = rng.below(40) as i32 - 20;
+            let n = rng.below(8);
+            let counts = (0..n)
+                .map(|_| {
+                    let bits = rng.below(40);
+                    rng.below(1 << bits)
+                })
+                .collect();
+            Buckets { offset, counts }
+        };
+        let (positive, negative) = (side(&mut self.rng), side(&mut self.rng));
+        let zero_count = self.rng.below(5);
+        Histogram {
+            scale: self.rng.below(31) as i8 - 10,
+            count: zero_count + positive.counts.iter().chain(&negative.counts).sum::<u64>(),
+            sum: (self.rng.below(2000) as f64 - 1000.0) / 10.0,
+            min: if self.rng.chance(0.5) { f64::NAN } else { -1.5 },
+            max: f64::from_bits(self.rng.next_u64()),
+            zero_threshold: 1e-9,
+            zero_count,
+            positive,
+            negative,
+        }
     }
 
     fn fields_of(&self, db: &SimDb, table: u32) -> Vec<ColumnType> {

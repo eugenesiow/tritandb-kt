@@ -929,6 +929,39 @@ pub fn split_statements(q: &str) -> Vec<&str> {
     out.into_iter().filter(|s| !s.trim().is_empty()).collect()
 }
 
+/// A histogram as a JSON object: `{"count", "sum", "min", "max", "scale", "zero_threshold",
+/// "zero_count", "positive": {"offset", "counts"}, "negative": {…}}`, unknown numbers as null.
+/// Buckets follow the OpenTelemetry layout (see `tritan_format::histogram`).
+pub fn histogram_json(h: &tritan::Histogram) -> String {
+    let num = |x: f64| {
+        if x.is_finite() {
+            format!("{x:?}")
+        } else {
+            "null".to_owned()
+        }
+    };
+    let side = |b: &tritan::Buckets| {
+        let counts: Vec<String> = b.counts.iter().map(u64::to_string).collect();
+        format!(
+            r#"{{"offset":{},"counts":[{}]}}"#,
+            b.offset,
+            counts.join(",")
+        )
+    };
+    format!(
+        r#"{{"count":{},"sum":{},"min":{},"max":{},"scale":{},"zero_threshold":{},"zero_count":{},"positive":{},"negative":{}}}"#,
+        h.count,
+        num(h.sum),
+        num(h.min),
+        num(h.max),
+        h.scale,
+        num(h.zero_threshold),
+        h.zero_count,
+        side(&h.positive),
+        side(&h.negative)
+    )
+}
+
 /// The rows to output, as (batch, row) in output order, after ORDER BY, OFFSET and LIMIT.
 pub fn row_order(plan: &Plan, batches: &[tritan::RecordBatch]) -> Vec<(usize, usize)> {
     let mut rows: Vec<(usize, usize)> = batches
@@ -1630,6 +1663,26 @@ mod tests {
 
     fn c(sql: &str) -> Result<Plan, String> {
         compile(sql, &Params::new(), &schema, 1000, 1_000_000)
+    }
+
+    #[test]
+    fn histograms_print_as_json_objects() {
+        let h = tritan::Histogram {
+            scale: -1,
+            count: 7,
+            sum: 2.5,
+            max: 4.0,
+            zero_count: 1,
+            positive: tritan::Buckets {
+                offset: -2,
+                counts: vec![2, 4],
+            },
+            ..tritan::Histogram::default()
+        };
+        assert_eq!(
+            histogram_json(&h),
+            r#"{"count":7,"sum":2.5,"min":null,"max":4.0,"scale":-1,"zero_threshold":0.0,"zero_count":1,"positive":{"offset":-2,"counts":[2,4]},"negative":{"offset":0,"counts":[]}}"#
+        );
     }
 
     #[test]

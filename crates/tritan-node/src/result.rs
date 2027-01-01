@@ -385,6 +385,20 @@ impl NativeResult {
                         }
                         out.str = Some(v);
                     }
+                    tritan::ColumnType::Histogram => {
+                        let v = runs
+                            .iter()
+                            .flat_map(|&(b, lo, hi)| {
+                                (lo..hi).map(move |r| match col(b).get(r) {
+                                    Some(tritan::Value::Histogram(h)) => {
+                                        Some(tritan_sql::histogram_json(&h))
+                                    }
+                                    _ => None,
+                                })
+                            })
+                            .collect();
+                        out.str = Some(v);
+                    }
                 }
             }
         }

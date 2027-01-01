@@ -34,7 +34,7 @@ pub use db::{CompactedDay, Compaction, CompactionPlan, Db, DbStats, Row, Sources
 pub use record::Batch;
 pub use tritan_format::ColumnType;
 pub use tritan_format::index::IndexEntry;
-pub use tritan_format::{Block, Column, Values};
+pub use tritan_format::{Block, Buckets, Column, Histogram, Values};
 
 use std::fmt;
 use std::time::Duration;
@@ -56,6 +56,14 @@ pub enum Value {
     Bool(bool),
     /// UTF-8 string.
     Str(String),
+    /// Exponential histogram.
+    Histogram(Box<Histogram>),
+}
+
+impl From<Histogram> for Value {
+    fn from(v: Histogram) -> Value {
+        Value::Histogram(Box::new(v))
+    }
 }
 
 impl From<f64> for Value {
@@ -96,6 +104,7 @@ impl Value {
             Value::I64(_) => ColumnType::I64,
             Value::Bool(_) => ColumnType::Bool,
             Value::Str(_) => ColumnType::Str,
+            Value::Histogram(_) => ColumnType::Histogram,
         }
     }
 }

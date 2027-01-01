@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, missing_docs)]
 
-use tritan_format::{ColumnType, Stats, Summary, Values};
+use tritan_format::{ColumnType, Histogram, Stats, Summary, Values};
 
 struct Rng(u64);
 
@@ -103,6 +103,37 @@ fn assert_same(got: &Summary, want: &Summary, ctx: &str) {
             );
             assert!(close(integral, i2), "{ctx}: {integral} {i2}");
         }
+        (Stats::Histogram(a), Stats::Histogram(b)) => {
+            let bits = |x: f64| if x.is_nan() { u64::MAX } else { x.to_bits() };
+            assert_eq!(
+                (
+                    a.stale,
+                    a.first_count,
+                    a.last_count,
+                    bits(a.min),
+                    bits(a.max)
+                ),
+                (
+                    b.stale,
+                    b.first_count,
+                    b.last_count,
+                    bits(b.min),
+                    bits(b.max)
+                ),
+                "{ctx}"
+            );
+            // Staleness survives exactly; other NaNs just stay NaN.
+            assert_eq!(a.first_sum.to_bits(), b.first_sum.to_bits(), "{ctx}");
+            assert_eq!(a.last_sum.to_bits(), b.last_sum.to_bits(), "{ctx}");
+            for (x, y) in [
+                (a.count_sum, b.count_sum),
+                (a.sum_sum, b.sum_sum),
+                (a.count_increase, b.count_increase),
+                (a.sum_increase, b.sum_increase),
+            ] {
+                assert!(close(x, y), "{ctx}: {x} {y}");
+            }
+        }
         (a, b) => assert_eq!(a, b, "{ctx}"),
     }
 }
@@ -128,6 +159,34 @@ fn random(rng: &mut Rng, ty: ColumnType, n: usize) -> (Vec<i64>, Values) {
         ColumnType::I64 => Values::I64((0..n).map(|_| rng.below(21) as i64 - 10).collect()),
         ColumnType::Bool => Values::Bool((0..n).map(|_| rng.below(2) == 0).collect()),
         ColumnType::Str => Values::Str((0..n).map(|i| format!("s{i}")).collect()),
+        ColumnType::Histogram => {
+            let mut count = 0u64;
+            Values::Histogram(
+                (0..n)
+                    .map(|_| match rng.below(8) {
+                        0 => Histogram::stale(),
+                        k => {
+                            count = if k == 1 {
+                                rng.below(3)
+                            } else {
+                                count + rng.below(4)
+                            };
+                            Histogram {
+                                count,
+                                sum: if k == 2 { f64::NAN } else { count as f64 * 0.5 },
+                                min: if k == 3 {
+                                    f64::NAN
+                                } else {
+                                    -(rng.below(5) as f64)
+                                },
+                                max: rng.below(9) as f64,
+                                ..Histogram::default()
+                            }
+                        }
+                    })
+                    .collect(),
+            )
+        }
     };
     (ts, values)
 }
@@ -138,21 +197,23 @@ fn slice(v: &Values, r: std::ops::Range<usize>) -> Values {
         Values::I64(x) => Values::I64(x[r].to_vec()),
         Values::Bool(x) => Values::Bool(x[r].to_vec()),
         Values::Str(x) => Values::Str(x[r].to_vec()),
+        Values::Histogram(x) => Values::Histogram(x[r].to_vec()),
     }
 }
 
-const TYPES: [ColumnType; 4] = [
+const TYPES: [ColumnType; 5] = [
     ColumnType::F64,
     ColumnType::I64,
     ColumnType::Bool,
     ColumnType::Str,
+    ColumnType::Histogram,
 ];
 
 #[test]
 fn append_equals_compute_over_the_whole() {
     let mut rng = Rng(1);
     for case in 0..3000 {
-        let ty = TYPES[case % 4];
+        let ty = TYPES[case % TYPES.len()];
         let n = rng.below(40) as usize;
         let (ts, values) = random(&mut rng, ty, n);
         let whole = Summary::compute(&ts, &values);

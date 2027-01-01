@@ -21,8 +21,16 @@
 //!   of version 1 blocks.
 //! - Integers: `sum` is exact (`i128`).
 //! - Booleans: `trues`, `first`, `last`.
+//! - Histograms: a staleness marker (see `histogram::STALE_NAN`) is counted in `count` and
+//!   `stale` and left out of everything else. `count_sum` and `sum_sum` add up the observation
+//!   counts and sums (the increase of a delta series); `count_increase` and `sum_increase` are
+//!   the reset-adjusted increases of a cumulative series, over consecutive pairs of non-stale
+//!   histograms, a fall in the observation count being a reset. `first` and `last` are the
+//!   first and last histograms' counts and sums (a stale one's sum is the marker); `min` and `max` the extremes of the
+//!   observations (NaN when unknown). An unknown (NaN) histogram sum makes the sum statistics
+//!   NaN.
 
-use crate::{ColumnType, Cursor, Result, Values};
+use crate::{ColumnType, Cursor, Histogram, Result, Values};
 
 /// Summary of one column in one block.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -95,6 +103,120 @@ pub enum Stats {
     },
     /// String column (count and timestamps only).
     Str,
+    /// Histogram column.
+    Histogram(HistStats),
+}
+
+/// Statistics of a histogram column.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HistStats {
+    /// Staleness markers (counted in `count`, excluded from the rest).
+    pub stale: u32,
+    /// Sum of the histograms' observation counts.
+    pub count_sum: f64,
+    /// Sum of the histograms' sums.
+    pub sum_sum: f64,
+    /// Reset-adjusted increase of the observation count.
+    pub count_increase: f64,
+    /// Increase of the sum (restarting from zero where the count resets).
+    pub sum_increase: f64,
+    /// Observation count of the first histogram (0 if none).
+    pub first_count: u64,
+    /// Sum of the first histogram (NaN if none).
+    pub first_sum: f64,
+    /// Observation count of the last histogram (0 if none).
+    pub last_count: u64,
+    /// Sum of the last histogram (NaN if none).
+    pub last_sum: f64,
+    /// Smallest observation (NaN if unknown).
+    pub min: f64,
+    /// Largest observation (NaN if unknown).
+    pub max: f64,
+}
+
+impl HistStats {
+    fn compute(v: &[Histogram]) -> HistStats {
+        let mut s = HistStats {
+            stale: 0,
+            count_sum: 0.0,
+            sum_sum: 0.0,
+            count_increase: 0.0,
+            sum_increase: 0.0,
+            first_count: 0,
+            first_sum: f64::NAN,
+            last_count: 0,
+            last_sum: f64::NAN,
+            min: f64::NAN,
+            max: f64::NAN,
+        };
+        if let (Some(f), Some(l)) = (v.first(), v.last()) {
+            (s.first_count, s.first_sum) = (f.count, f.sum);
+            (s.last_count, s.last_sum) = (l.count, l.sum);
+        }
+        let mut prev: Option<&Histogram> = None;
+        for h in v {
+            if h.is_stale() {
+                s.stale += 1;
+                prev = None;
+                continue;
+            }
+            s.count_sum += h.count as f64;
+            s.sum_sum += h.sum;
+            if let Some(p) = prev {
+                let (dc, ds) = hist_step(p.count, p.sum, h.count, h.sum);
+                s.count_increase += dc;
+                s.sum_increase += ds;
+            }
+            s.min = min_nan(s.min, h.min);
+            s.max = max_nan(s.max, h.max);
+            prev = Some(h);
+        }
+        s
+    }
+
+    /// Merges `next`'s statistics into `self`'s, `last` included. `appended`: `next`'s
+    /// histograms directly follow `self`'s in the same series, so the step between them counts.
+    fn merge(&mut self, next: &HistStats, appended: bool) {
+        if appended && !is_stale(self.last_sum) && !is_stale(next.first_sum) {
+            let (dc, ds) = hist_step(
+                self.last_count,
+                self.last_sum,
+                next.first_count,
+                next.first_sum,
+            );
+            self.count_increase += dc;
+            self.sum_increase += ds;
+        }
+        self.stale += next.stale;
+        self.count_sum += next.count_sum;
+        self.sum_sum += next.sum_sum;
+        self.count_increase += next.count_increase;
+        self.sum_increase += next.sum_increase;
+        self.min = min_nan(self.min, next.min);
+        self.max = max_nan(self.max, next.max);
+        (self.last_count, self.last_sum) = (next.last_count, next.last_sum);
+    }
+}
+
+fn is_stale(sum: f64) -> bool {
+    sum.to_bits() == crate::histogram::STALE_NAN
+}
+
+/// The increases of a cumulative histogram's count and sum from one histogram to the next.
+fn hist_step(c0: u64, s0: f64, c1: u64, s1: f64) -> (f64, f64) {
+    if c1 < c0 {
+        (c1 as f64, s1)
+    } else {
+        ((c1 - c0) as f64, s1 - s0)
+    }
+}
+
+fn min_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b < a { b } else { a }
+}
+
+fn max_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b > a { b } else { a }
 }
 
 /// Encoded summary size in bytes for a column type, in a block of format `version`.
@@ -105,6 +227,7 @@ pub(crate) fn encoded_len(ty: ColumnType, version: u16) -> usize {
         ColumnType::I64 => 16 + 8 * 7 + increase,
         ColumnType::Bool => 4 + 2,
         ColumnType::Str => 0,
+        ColumnType::Histogram => 4 + 8 * 10,
     }
 }
 
@@ -123,6 +246,7 @@ impl Summary {
                 ColumnType::I64 => Values::I64(Vec::new()),
                 ColumnType::Bool => Values::Bool(Vec::new()),
                 ColumnType::Str => Values::Str(Vec::new()),
+                ColumnType::Histogram => Values::Histogram(Vec::new()),
             },
         )
     }
@@ -179,7 +303,7 @@ impl Summary {
     fn drop_integral(&mut self) {
         match &mut self.stats {
             Stats::F64 { integral, .. } | Stats::I64 { integral, .. } => *integral = f64::NAN,
-            Stats::Bool { .. } | Stats::Str => {}
+            Stats::Bool { .. } | Stats::Str | Stats::Histogram(_) => {}
         }
     }
 
@@ -206,6 +330,10 @@ impl Summary {
                 Stats::Bool { last: l, .. },
             ) => {
                 (*first, *last) = (f, l);
+            }
+            (Stats::Histogram(h), Stats::Histogram(f), Stats::Histogram(l)) => {
+                (h.first_count, h.first_sum) = (f.first_count, f.first_sum);
+                (h.last_count, h.last_sum) = (l.last_count, l.last_sum);
             }
             _ => {}
         }
@@ -315,6 +443,7 @@ impl Summary {
                 *trues += t2;
                 *last = l2;
             }
+            (Stats::Histogram(h), Stats::Histogram(h2)) => h.merge(&h2, gap.is_some()),
             _ => {}
         }
     }
@@ -412,6 +541,7 @@ impl Summary {
                 last: v.last().copied().unwrap_or(false),
             },
             Values::Str(_) => Stats::Str,
+            Values::Histogram(v) => Stats::Histogram(HistStats::compute(v)),
         };
         Summary {
             count,
@@ -473,6 +603,23 @@ impl Summary {
                 out.extend_from_slice(&[u8::from(first), u8::from(last)]);
             }
             Stats::Str => {}
+            Stats::Histogram(h) => {
+                out.extend_from_slice(&h.stale.to_le_bytes());
+                out.extend_from_slice(&h.first_count.to_le_bytes());
+                out.extend_from_slice(&h.last_count.to_le_bytes());
+                for x in [
+                    h.count_sum,
+                    h.sum_sum,
+                    h.count_increase,
+                    h.sum_increase,
+                    h.first_sum,
+                    h.last_sum,
+                    h.min,
+                    h.max,
+                ] {
+                    out.extend_from_slice(&x.to_bits().to_le_bytes());
+                }
+            }
         }
     }
 
@@ -538,6 +685,26 @@ impl Summary {
                 }
             }
             ColumnType::Str => Stats::Str,
+            ColumnType::Histogram => {
+                let stale = c.u32()?;
+                if stale > count {
+                    return Err(crate::FormatError::Corrupt("summary: stale > count"));
+                }
+                let (first_count, last_count) = (c.u64()?, c.u64()?);
+                Stats::Histogram(HistStats {
+                    stale,
+                    first_count,
+                    last_count,
+                    count_sum: c.f64()?,
+                    sum_sum: c.f64()?,
+                    count_increase: c.f64()?,
+                    sum_increase: c.f64()?,
+                    first_sum: c.f64()?,
+                    last_sum: c.f64()?,
+                    min: c.f64()?,
+                    max: c.f64()?,
+                })
+            }
         };
         Ok(Summary {
             count,

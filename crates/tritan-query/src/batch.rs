@@ -1,6 +1,7 @@
 //! Columnar results.
 
 use crate::{ColumnType, Result, SeriesId, Value, Values};
+use tritan_storage::Histogram;
 
 /// A column: one dense value per row (nulls hold a default) plus validity, as in Arrow.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +25,7 @@ impl Array {
                 ColumnType::I64 => Values::I64(Vec::with_capacity(n)),
                 ColumnType::Bool => Values::Bool(Vec::with_capacity(n)),
                 ColumnType::Str => Values::Str(Vec::with_capacity(n)),
+                ColumnType::Histogram => Values::Histogram(Vec::with_capacity(n)),
             },
             validity: None,
         }
@@ -44,6 +46,7 @@ impl Array {
                 Values::I64(v) => Values::I64(pick(v, keep)),
                 Values::Bool(v) => Values::Bool(pick(v, keep)),
                 Values::Str(v) => Values::Str(pick(v, keep)),
+                Values::Histogram(v) => Values::Histogram(pick(v, keep)),
             },
             validity: self.validity.as_ref().map(|v| pick(v, keep)),
         }
@@ -73,6 +76,7 @@ impl Array {
             Values::I64(v) => Value::I64(*v.get(row)?),
             Values::Bool(v) => Value::Bool(*v.get(row)?),
             Values::Str(v) => Value::Str(v.get(row)?.clone()),
+            Values::Histogram(v) => Value::Histogram(Box::new(v.get(row)?.clone())),
         })
     }
 
@@ -96,6 +100,10 @@ impl Array {
                 d.push(x);
                 true
             }
+            (Values::Histogram(d), Some(Value::Histogram(x))) => {
+                d.push(*x);
+                true
+            }
             (Values::F64(d), _) => {
                 d.push(0.0);
                 false
@@ -110,6 +118,10 @@ impl Array {
             }
             (Values::Str(d), _) => {
                 d.push(String::new());
+                false
+            }
+            (Values::Histogram(d), _) => {
+                d.push(Histogram::default());
                 false
             }
         };
@@ -139,6 +151,7 @@ impl Array {
                     (Values::I64(d), Values::I64(s)) => d.extend_from_slice(&s[lo..hi]),
                     (Values::Bool(d), Values::Bool(s)) => d.extend_from_slice(&s[lo..hi]),
                     (Values::Str(d), Values::Str(s)) => d.extend_from_slice(&s[lo..hi]),
+                    (Values::Histogram(d), Values::Histogram(s)) => d.extend_from_slice(&s[lo..hi]),
                     _ => {
                         for _ in lo..hi {
                             self.push(None);
@@ -179,6 +192,7 @@ fn value_at(values: &Values, k: usize) -> Option<Value> {
         Values::I64(v) => Value::I64(*v.get(k)?),
         Values::Bool(v) => Value::Bool(*v.get(k)?),
         Values::Str(v) => Value::Str(v.get(k)?.clone()),
+        Values::Histogram(v) => Value::Histogram(Box::new(v.get(k)?.clone())),
     })
 }
 

@@ -18,7 +18,7 @@ use crate::db::Row;
 use crate::time::{hour_end, hour_of};
 use crate::{ColumnType, Precision, SeriesId, Value};
 use std::collections::BTreeMap;
-use tritan_format::{Block, Column, FormatError, Values};
+use tritan_format::{Block, Column, FormatError, Histogram, Values};
 
 /// A buffer seals past this many bytes even if it has fewer than `block_rows` rows, so
 /// encoded blocks stay far below the format's size limit.
@@ -30,6 +30,7 @@ enum ColData {
     I64(Vec<i64>),
     Bool(Vec<bool>),
     Str(Vec<String>),
+    Histogram(Vec<Histogram>),
 }
 
 /// One field: dense values (a default where null) plus validity.
@@ -82,6 +83,7 @@ impl Buffer {
                 ColumnType::I64 => ColData::I64(vec![0; n]),
                 ColumnType::Bool => ColData::Bool(vec![false; n]),
                 ColumnType::Str => ColData::Str(vec![String::new(); n]),
+                ColumnType::Histogram => ColData::Histogram(vec![Histogram::default(); n]),
             },
         }));
     }
@@ -99,6 +101,7 @@ impl Buffer {
                     ColData::I64(_) => ColData::I64(Vec::new()),
                     ColData::Bool(_) => ColData::Bool(Vec::new()),
                     ColData::Str(_) => ColData::Str(Vec::new()),
+                    ColData::Histogram(_) => ColData::Histogram(Vec::new()),
                 },
             })
             .collect();
@@ -145,6 +148,7 @@ impl Buffer {
                 ColData::I64(d) => d.clear(),
                 ColData::Bool(d) => d.clear(),
                 ColData::Str(d) => d.clear(),
+                ColData::Histogram(d) => d.clear(),
             }
         }
         self.bytes = 0;
@@ -189,10 +193,14 @@ impl Buffer {
                 (ColData::I64(d), Some(Values::I64(v))) => fill(d, &valid, v, 0),
                 (ColData::Bool(d), Some(Values::Bool(v))) => fill(d, &valid, v, false),
                 (ColData::Str(d), Some(Values::Str(v))) => fill(d, &valid, v, String::new()),
+                (ColData::Histogram(d), Some(Values::Histogram(v))) => {
+                    fill(d, &valid, v, Histogram::default())
+                }
                 (ColData::F64(d), None) => d.resize(d.len() + n, 0.0),
                 (ColData::I64(d), None) => d.resize(d.len() + n, 0),
                 (ColData::Bool(d), None) => d.resize(d.len() + n, false),
                 (ColData::Str(d), None) => d.resize(d.len() + n, String::new()),
+                (ColData::Histogram(d), None) => d.resize(d.len() + n, Histogram::default()),
                 _ => return Err(mismatch()),
             }
             c.valid.extend_from_slice(&valid);
@@ -251,6 +259,14 @@ impl Buffer {
                     };
                     self.bytes += s.len() + 25;
                     d.push(s);
+                }
+                (ColData::Histogram(d), v) => {
+                    let h = match v {
+                        Some(Value::Histogram(h)) => (**h).clone(),
+                        _ => Histogram::default(),
+                    };
+                    self.bytes += h.heap_size() + 1;
+                    d.push(h);
                 }
             }
         }
@@ -313,6 +329,7 @@ impl Buffer {
                 ColData::I64(d) => Values::I64(rows().map(|i| d[i]).collect()),
                 ColData::Bool(d) => Values::Bool(rows().map(|i| d[i]).collect()),
                 ColData::Str(d) => Values::Str(rows().map(|i| d[i].clone()).collect()),
+                ColData::Histogram(d) => Values::Histogram(rows().map(|i| d[i].clone()).collect()),
             };
             let validity = pick
                 .iter()
@@ -341,6 +358,7 @@ impl Buffer {
             ColData::I64(d) => Value::I64(d[row]),
             ColData::Bool(d) => Value::Bool(d[row]),
             ColData::Str(d) => Value::Str(d[row].clone()),
+            ColData::Histogram(d) => Value::Histogram(Box::new(d[row].clone())),
         })
     }
 }

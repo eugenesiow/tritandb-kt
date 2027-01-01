@@ -896,7 +896,7 @@ fn samples_of(ts: &Arc<Vec<i64>>, col: Array) -> Samples {
         Values::F64(v) => v,
         Values::I64(v) => v.into_iter().map(|x| x as f64).collect(),
         Values::Bool(v) => v.into_iter().map(|b| f64::from(u8::from(b))).collect(),
-        Values::Str(_) => Vec::new(),
+        Values::Str(_) | Values::Histogram(_) => Vec::new(),
     };
     match col.validity {
         _ if vs.is_empty() => Samples {

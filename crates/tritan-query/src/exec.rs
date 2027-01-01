@@ -605,7 +605,9 @@ fn aggregate<I: Io, C: Clock>(
         let (fid, ty) = resolve(table, &a.field)?;
         let ok = match a.kind {
             AggKind::Count => true,
-            AggKind::First | AggKind::Last => ty != ColumnType::Str,
+            AggKind::First | AggKind::Last => {
+                matches!(ty, ColumnType::F64 | ColumnType::I64 | ColumnType::Bool)
+            }
             _ => matches!(ty, ColumnType::F64 | ColumnType::I64),
         };
         if !ok {
@@ -942,6 +944,7 @@ fn slice(values: &Values, r: std::ops::Range<usize>) -> Values {
         Values::I64(v) => Values::I64(v[r].to_vec()),
         Values::Bool(v) => Values::Bool(v[r].to_vec()),
         Values::Str(v) => Values::Str(v[r].to_vec()),
+        Values::Histogram(v) => Values::Histogram(v[r].to_vec()),
     }
 }
 
@@ -965,6 +968,16 @@ fn summarize(rows: &[Row], f: usize, ty: ColumnType) -> Summary {
         ColumnType::I64 => collect!(I64, I64),
         ColumnType::Bool => collect!(Bool, Bool),
         ColumnType::Str => collect!(Str, Str),
+        ColumnType::Histogram => {
+            let mut v = Vec::new();
+            for r in rows {
+                if let Some(Some(Value::Histogram(x))) = r.values.get(f) {
+                    ts.push(r.ts);
+                    v.push((**x).clone());
+                }
+            }
+            Values::Histogram(v)
+        }
     };
     Summary::compute(&ts, &values)
 }
@@ -1148,12 +1161,7 @@ fn fill_gaps(arr: Array, starts: &[i64], present: &[bool], fill: Fill) -> Array 
         return arr;
     }
     let n = starts.len();
-    let mut out = Array::new(match &arr.values {
-        Values::F64(_) => ColumnType::F64,
-        Values::I64(_) => ColumnType::I64,
-        Values::Bool(_) => ColumnType::Bool,
-        Values::Str(_) => ColumnType::Str,
-    });
+    let mut out = Array::new(arr.values.column_type());
     match fill {
         Fill::Locf => {
             let mut prev = None;

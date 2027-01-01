@@ -15,6 +15,7 @@ pub fn type_name(t: ColumnType) -> &'static str {
         ColumnType::I64 => "i64",
         ColumnType::Bool => "bool",
         ColumnType::Str => "str",
+        ColumnType::Histogram => "histogram",
     }
 }
 

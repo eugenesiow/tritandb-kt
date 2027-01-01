@@ -641,6 +641,10 @@ impl<I: Io, C: Clock> Db<I, C> {
                         v.column_type()
                     )));
                 }
+                if let Some(Value::Histogram(h)) = v {
+                    h.validate()
+                        .map_err(|e| Error::Invalid(format!("field {:?}: {e}", f.name)))?;
+                }
             }
             if day_of(ts, self.catalog.precision)? < self.manifest.partition_floor {
                 return Err(Error::Invalid(format!("timestamp {ts} is past retention")));
@@ -1069,6 +1073,10 @@ fn expand(block: &Block, n_fields: usize, t0: i64, t1: i64, out: &mut Vec<Row>) 
                 .iter()
                 .zip(v)
                 .for_each(|(&i, x)| dst[i] = Some(Value::Str(x.clone()))),
+            Values::Histogram(v) => rows
+                .iter()
+                .zip(v)
+                .for_each(|(&i, x)| dst[i] = Some(Value::Histogram(Box::new(x.clone())))),
         }
     }
     for (i, &ts) in block.timestamps.iter().enumerate() {

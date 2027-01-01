@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tritan::{
-    Agg, ColumnSlice, ColumnType, Db, Error, FieldColumn, Fill, GroupBy, Options, Query, SyncMode,
-    Value, Window,
+    Agg, Buckets, ColumnSlice, ColumnType, Db, Error, FieldColumn, Fill, GroupBy, Histogram,
+    Options, Query, SyncMode, Value, Window,
 };
 use tritan_sim::{SimClock, SimIo};
 
@@ -766,4 +766,57 @@ fn query_map_runs_per_series_in_order() {
             .map(|b| b.ts.len())
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn histogram_fields_read_back_and_count() {
+    let db = sim_db();
+    db.create_table("rpc", &[("latency", ColumnType::Histogram)])
+        .unwrap();
+    let h = |i: u64| Histogram {
+        scale: 2,
+        count: 3 * i,
+        sum: i as f64,
+        min: 0.5,
+        max: 9.0,
+        positive: Buckets {
+            offset: 1,
+            counts: vec![i, 2 * i],
+        },
+        ..Histogram::default()
+    };
+    let mut w = db.writer();
+    for i in 0..240u64 {
+        w.append(
+            "rpc",
+            &[("job", "api")],
+            T0 + i as i64 * 30_000,
+            &[Value::from(h(i))],
+        )
+        .unwrap();
+    }
+    w.commit().unwrap();
+    db.checkpoint().unwrap(); // half from sealed blocks' summaries, half decoded
+    let raw = db
+        .query(
+            &Query::table("rpc")
+                .fields(["latency"])
+                .time(T0 + 30_000..T0 + 90_000),
+        )
+        .unwrap()
+        .collect();
+    let col = raw[0].column("latency").unwrap();
+    assert_eq!(col.get(0), Some(Value::from(h(1))));
+    assert_eq!(col.get(1), Some(Value::from(h(2))));
+    let q = Query::table("rpc")
+        .time(T0 + 1000..T0 + 2 * 3_600_000)
+        .bucket(Duration::from_secs(3600), [Agg::count("latency")]);
+    let out = db.query(&q).unwrap().collect();
+    let c = out[0].column("count(latency)").unwrap();
+    assert_eq!(
+        (c.get(0), c.get(1)),
+        (Some(Value::I64(119)), Some(Value::I64(120)))
+    );
+    let first = Query::table("rpc").aggregate([Agg::first("latency")]);
+    assert!(matches!(db.query(&first), Err(Error::Invalid(_))));
 }

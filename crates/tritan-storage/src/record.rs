@@ -8,6 +8,9 @@
 //! value:        tag u8, then by tag:
 //!               0 null | 1 f64 (8 bytes) | 2 i64 (zvar) | 3 false | 4 true
 //!               5 str (len var, UTF-8) | 16 + e: f64 = d / 10^e, d zvar, e in 0..=10
+//!               6 histogram: scale zvar, count var, zero_count var, then sum, min, max and
+//!                 zero_threshold (8 bytes each), then positive and negative buckets, each
+//!                 offset zvar, length var, counts var
 //! ```
 //!
 //! `var` is unsigned LEB128; `zvar` is a zigzag LEB128 signed integer. Series and timestamp are
@@ -17,7 +20,7 @@
 //! A row of 6 such floats takes about 24 bytes instead of 72.
 
 use crate::catalog::{FieldDef, SeriesDef, TableDef};
-use crate::{Error, Result, SeriesId, TableId, Value};
+use crate::{Buckets, Error, Histogram, Result, SeriesId, TableId, Value};
 
 pub(crate) fn put_u16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -221,6 +224,7 @@ const TAG_I64: u8 = 2;
 const TAG_FALSE: u8 = 3;
 const TAG_TRUE: u8 = 4;
 const TAG_STR: u8 = 5;
+const TAG_HISTOGRAM: u8 = 6;
 const TAG_DECIMAL: u8 = 16;
 const MAX_DECIMALS: usize = 10;
 const TAG_DECIMAL_MAX: u8 = TAG_DECIMAL + MAX_DECIMALS as u8;
@@ -269,6 +273,22 @@ pub(crate) fn encode_write(out: &mut Vec<u8>, lsn: u64, b: &Batch) {
                     put_var(out, s.len() as u64);
                     out.extend_from_slice(s.as_bytes());
                 }
+                Some(Value::Histogram(h)) => {
+                    out.push(TAG_HISTOGRAM);
+                    put_zvar(out, i64::from(h.scale));
+                    put_var(out, h.count);
+                    put_var(out, h.zero_count);
+                    for x in [h.sum, h.min, h.max, h.zero_threshold] {
+                        put_u64(out, x.to_bits());
+                    }
+                    for b in [&h.positive, &h.negative] {
+                        put_zvar(out, i64::from(b.offset));
+                        put_var(out, b.counts.len() as u64);
+                        for &c in &b.counts {
+                            put_var(out, c);
+                        }
+                    }
+                }
             }
         }
     }
@@ -285,11 +305,44 @@ fn decode_value(r: &mut Reader<'_>) -> Result<Option<Value>> {
             let n = usize::try_from(r.var()?).unwrap_or(usize::MAX);
             Value::Str(r.utf8(n)?)
         }
+        TAG_HISTOGRAM => Value::Histogram(Box::new(decode_histogram(r)?)),
         t @ TAG_DECIMAL..=TAG_DECIMAL_MAX => {
             Value::F64(r.zvar()? as f64 / POW10[usize::from(t - TAG_DECIMAL)])
         }
         _ => return Err(Error::Corrupt("bad value tag".into())),
     }))
+}
+
+fn decode_histogram(r: &mut Reader<'_>) -> Result<Histogram> {
+    let bad = |why: &str| Error::Corrupt(format!("histogram: {why}"));
+    let scale = i8::try_from(r.zvar()?).map_err(|_| bad("scale"))?;
+    let (count, zero_count) = (r.var()?, r.var()?);
+    let mut f = || r.u64().map(f64::from_bits);
+    let (sum, min, max, zero_threshold) = (f()?, f()?, f()?, f()?);
+    let mut side = || -> Result<Buckets> {
+        let offset = i32::try_from(r.zvar()?).map_err(|_| bad("offset"))?;
+        let n = usize::try_from(r.var()?).unwrap_or(usize::MAX);
+        // Every count takes at least a byte: a length beyond the record is corrupt.
+        if n > r.remaining() {
+            return Err(bad("bucket count"));
+        }
+        let counts = (0..n).map(|_| r.var()).collect::<Result<_>>()?;
+        Ok(Buckets { offset, counts })
+    };
+    let (positive, negative) = (side()?, side()?);
+    let h = Histogram {
+        scale,
+        count,
+        sum,
+        min,
+        max,
+        zero_threshold,
+        zero_count,
+        positive,
+        negative,
+    };
+    h.validate().map_err(Error::Corrupt)?;
+    Ok(h)
 }
 
 pub(crate) fn decode(bytes: &[u8]) -> Result<(u64, Record)> {
@@ -389,6 +442,23 @@ mod tests {
                     None,
                     Some(Value::Bool(i % 3 == 0)),
                     Some(Value::Str("é".repeat(i))),
+                    Some(Value::from(Histogram {
+                        scale: (i as i8) * 2 - 10,
+                        count: u64::MAX >> i,
+                        sum: x,
+                        min: -x,
+                        max: f64::NAN,
+                        zero_threshold: f64::MIN_POSITIVE,
+                        zero_count: i as u64,
+                        positive: Buckets {
+                            offset: if i % 2 == 0 { i32::MIN } else { 7 },
+                            counts: (0..i as u64).map(|k| u64::MAX - k).collect(),
+                        },
+                        negative: Buckets {
+                            offset: -(i as i32),
+                            counts: vec![0; i % 3],
+                        },
+                    })),
                 ],
             );
         }
@@ -427,6 +497,14 @@ mod tests {
                 Some(Value::F64(f64::NAN)),
                 Some(Value::I64(-5)),
                 Some(Value::Bool(true)),
+                Some(Value::from(Histogram {
+                    count: 300,
+                    positive: Buckets {
+                        offset: -3,
+                        counts: vec![1, 200, 99],
+                    },
+                    ..Histogram::default()
+                })),
             ],
         );
         let good = roundtrip(&b);

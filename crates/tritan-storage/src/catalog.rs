@@ -52,6 +52,7 @@ fn type_from_u8(b: u8) -> Result<ColumnType> {
         2 => ColumnType::I64,
         3 => ColumnType::Bool,
         4 => ColumnType::Str,
+        5 => ColumnType::Histogram,
         _ => return Err(Error::Corrupt("unknown column type".into())),
     })
 }

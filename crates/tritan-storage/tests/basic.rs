@@ -8,7 +8,8 @@ use std::time::Duration;
 use tritan_format::io::StdIo;
 use tritan_sim::{SimClock, SimIo};
 use tritan_storage::{
-    Batch, ColumnType, Db, Error, Options, Precision, Row, SyncMode, TagFilter, Value,
+    Batch, Buckets, ColumnType, Db, Error, Histogram, Options, Precision, Row, SyncMode, TagFilter,
+    Value,
 };
 
 const DAY: i64 = 86_400_000;
@@ -489,4 +490,127 @@ fn add_fields() {
     let db = open(&io, &clock, opts); // catalog snapshot
     check(&db);
     assert_eq!(db.table("weather").unwrap().fields[4].name, "hum");
+}
+
+/// A cumulative histogram at step `i` (no NaN, so rows compare with `==`).
+fn hist(i: i64) -> Histogram {
+    let i = i as u64;
+    Histogram {
+        scale: if i < 300 { 3 } else { 2 }, // coarser midway, as an SDK may do
+        count: 10 * i + 3,
+        sum: i as f64 * 12.5,
+        min: 0.25,
+        max: 900.0,
+        zero_threshold: 1e-9,
+        zero_count: i + 3,
+        positive: Buckets {
+            offset: -2 + (i % 3) as i32,
+            counts: vec![i, 2 * i, 3 * i, 2 * i, i, i],
+        },
+        negative: Buckets {
+            offset: 0,
+            counts: if i.is_multiple_of(4) {
+                vec![]
+            } else {
+                vec![0, 0]
+            },
+        },
+    }
+}
+
+#[test]
+fn histograms_round_trip() {
+    let (io, clock) = (SimIo::new(9), SimClock::new(T0));
+    let opts = Options {
+        block_rows: 64,
+        ..Options::default()
+    };
+    let mut db = open(&io, &clock, opts);
+    db.create_table(
+        "rpc",
+        &[
+            ("latency", ColumnType::Histogram),
+            ("start_time", ColumnType::I64),
+        ],
+    )
+    .unwrap();
+    let a = db.series("rpc", &[("job", "api")]).unwrap();
+    let mut batch = Batch::new();
+    let mut want = Vec::new();
+    for i in 0..600 {
+        let t = T0 + i * 15_000;
+        let v = if i % 50 == 49 {
+            vec![Some(Value::from(Histogram::stale())), None]
+        } else if i % 7 == 0 {
+            vec![None, Some(Value::I64(T0))]
+        } else {
+            vec![Some(Value::from(hist(i))), Some(Value::I64(T0))]
+        };
+        batch.push(a, t, &v);
+        want.push((t, v));
+        if batch.len() == 50 {
+            db.write(&batch).unwrap();
+            batch.clear();
+        }
+    }
+    db.write(&batch).unwrap();
+    // Stale markers carry a NaN sum: compare by bits.
+    let check = |rows: Vec<Row>| {
+        assert_eq!(rows.len(), want.len());
+        for (r, (t, v)) in rows.iter().zip(&want) {
+            assert_eq!(r.ts, *t);
+            match (&r.values[0], &v[0]) {
+                (Some(Value::Histogram(x)), Some(Value::Histogram(y))) if y.is_stale() => {
+                    assert!(x.is_stale(), "at {t}");
+                }
+                (x, y) => assert_eq!(x, y, "at {t}"),
+            }
+            assert_eq!(r.values[1], v[1], "at {t}");
+        }
+    };
+    assert!(db.stats().blocks > 0, "full buffers sealed");
+    check(db.scan(a, i64::MIN, i64::MAX).unwrap());
+    drop(db);
+    let mut db = open(&io, &clock, opts); // from the WAL
+    check(db.scan(a, i64::MIN, i64::MAX).unwrap());
+    db.checkpoint().unwrap();
+    db.close().unwrap();
+    let db = open(&io, &clock, opts); // from segments
+    check(db.scan(a, i64::MIN, i64::MAX).unwrap());
+    assert!(matches!(
+        db.table("rpc").unwrap().fields[0].column_type,
+        ColumnType::Histogram
+    ));
+}
+
+#[test]
+fn invalid_histograms_are_refused() {
+    let (io, clock) = (SimIo::new(10), SimClock::new(T0));
+    let mut db = open(&io, &clock, Options::default());
+    db.create_table("h", &[("v", ColumnType::Histogram)])
+        .unwrap();
+    let a = db.series("h", &[]).unwrap();
+    let write = |db: &mut SimDb, h: Histogram| {
+        let mut b = Batch::new();
+        b.push(a, T0, &[Some(Value::from(h))]);
+        db.write(&b)
+    };
+    let wide = Histogram {
+        positive: Buckets {
+            offset: 0,
+            counts: vec![1; tritan_format::histogram::MAX_BUCKETS + 1],
+        },
+        ..Histogram::default()
+    };
+    assert!(matches!(write(&mut db, wide), Err(Error::Invalid(_))));
+    let fine = Histogram {
+        scale: 21,
+        ..Histogram::default()
+    };
+    assert!(matches!(write(&mut db, fine), Err(Error::Invalid(_))));
+    let mut b = Batch::new();
+    b.push(a, T0, &[Some(Value::F64(1.0))]);
+    assert!(matches!(db.write(&b), Err(Error::Invalid(_))));
+    write(&mut db, hist(1)).unwrap();
+    assert_eq!(db.scan(a, i64::MIN, i64::MAX).unwrap().len(), 1);
 }

@@ -6,6 +6,7 @@
 //! | [`segment`] | `seg-NNNNNNNN.tsb` | Append-only file of blocks from many series, read with `pread`. A scan rebuilds the index, skips corrupt blocks and finds a torn tail. |
 //! | [`index`] | `seg-NNNNNNNN.tix` | Immutable block directory for one segment: every block's header and summaries. Loaded into a [`index::BlockIndex`] for time-range lookup. |
 //! | [`manifest`] | `MANIFEST` | The live file set and WAL checkpoint, replaced atomically (write temp, fsync, rename, fsync dir). |
+//! | [`histogram`] | — | Native (exponential) histogram values and their column codec. |
 //! | [`cache`] | — | Bounded LRU cache of decoded blocks. |
 //! | [`io`] | — | The file-system boundary ([`io::Io`]): real ([`io::StdIo`]) or simulated. |
 //!
@@ -15,6 +16,7 @@
 
 pub mod block;
 pub mod cache;
+pub mod histogram;
 pub mod index;
 pub mod io;
 pub mod manifest;
@@ -22,7 +24,8 @@ pub mod segment;
 pub mod summary;
 
 pub use block::{Block, BlockMeta, Column, ColumnMeta, ColumnType, Values};
-pub use summary::{Stats, Summary};
+pub use histogram::{Buckets, Histogram};
+pub use summary::{HistStats, Stats, Summary};
 
 use std::fmt;
 use tritan_codec::DecodeError;

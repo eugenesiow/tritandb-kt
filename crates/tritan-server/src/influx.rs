@@ -63,6 +63,7 @@ fn json_value(out: &mut String, c: Cell, per_second: i64, epoch: Option<(i128, i
         }
         Cell::V(Value::Bool(x)) => out.push_str(if x { "true" } else { "false" }),
         Cell::V(Value::Str(s)) => out.push_str(&json_str(&s)),
+        Cell::V(Value::Histogram(h)) => out.push_str(&tritan_sql::histogram_json(&h)),
     }
 }
 
@@ -166,6 +167,7 @@ fn type_name(t: ColumnType) -> &'static str {
         ColumnType::I64 => "integer",
         ColumnType::Bool => "boolean",
         ColumnType::Str => "string",
+        ColumnType::Histogram => "histogram",
     }
 }
 

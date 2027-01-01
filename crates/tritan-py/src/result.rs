@@ -51,7 +51,7 @@ fn schema(cols: &[OutCol], unit: TimeUnit) -> SchemaRef {
                         ColumnType::F64 => DataType::Float64,
                         ColumnType::I64 => DataType::Int64,
                         ColumnType::Bool => DataType::Boolean,
-                        ColumnType::Str => DataType::Utf8,
+                        ColumnType::Str | ColumnType::Histogram => DataType::Utf8,
                     },
                     true,
                 ),
@@ -227,6 +227,15 @@ fn column(
                             Values::Str(x) => x.get(r).map(String::as_str),
                             _ => None,
                         }
+                    })
+                },
+            ))),
+            ColumnType::Histogram => Arc::new(StringArray::from_iter(runs.iter().flat_map(
+                |&Run { b, lo, hi }| {
+                    let a = batches[b].columns.get(*index);
+                    (lo..hi).map(move |r| match a?.get(r) {
+                        Some(tritan::Value::Histogram(h)) => Some(tritan_sql::histogram_json(&h)),
+                        _ => None,
                     })
                 },
             ))),
