@@ -3,7 +3,7 @@
 All crates in the workspace share one version. Versions before 1.0 may break the API in any minor
 release; breaking changes are listed under each release.
 
-## Unreleased
+## 0.3.1 (2027-01-01)
 
 - Prometheus remote read returns native histograms, in Prometheus' bucket layout, beside float
   series.
