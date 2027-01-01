@@ -44,7 +44,8 @@ release; breaking changes are listed under each release.
 - **Block format 2.** Numeric block summaries gain the reset-adjusted increase (8 bytes per
   field per block; writes are 2–3% slower). Databases written by earlier versions open as
   before. Their blocks answer `increase` and `rate` by decoding, and every other query as
-  before. A test opens a database written by 0.2.5.
+  before. A test opens a database written by 0.2.5. **Breaking for downgrades:** 0.2.x cannot
+  read format 2 blocks, so a database this version has written no longer opens with 0.2.x.
 
 ## 0.2.5 (2026-12-31)
 
