@@ -1,0 +1,52 @@
+receivers:
+  hostmetrics:
+    collection_interval: 5s
+    scrapers:
+      memory: {}
+      load: {}
+      network: {}
+      paging: {}
+  prometheus/self:
+    config:
+      scrape_configs:
+        - job_name: otelcol
+          scrape_interval: 5s
+          static_configs:
+            - targets: ["127.0.0.1:8888"]
+processors:
+  resource/cum:
+    attributes:
+      - {key: service.name, value: host-cum, action: upsert}
+      - {key: service.instance.id, value: mac-1, action: upsert}
+  resource/delta:
+    attributes:
+      - {key: service.name, value: host-delta, action: upsert}
+      - {key: service.instance.id, value: mac-1, action: upsert}
+  cumulativetodelta: {}
+  batch:
+    timeout: 2s
+exporters:
+  otlphttp:
+    endpoint: http://127.0.0.1:18086
+    encoding: proto
+    compression: gzip
+  otlphttp/json:
+    endpoint: http://127.0.0.1:18086
+    encoding: json
+service:
+  telemetry:
+    metrics:
+      level: detailed
+      readers:
+        - pull:
+            exporter:
+              prometheus: {host: 127.0.0.1, port: 8888}
+  pipelines:
+    metrics/cum:
+      receivers: [hostmetrics, prometheus/self]
+      processors: [resource/cum, batch]
+      exporters: [otlphttp]
+    metrics/delta:
+      receivers: [hostmetrics, prometheus/self]
+      processors: [resource/delta, cumulativetodelta, batch]
+      exporters: [otlphttp/json]
