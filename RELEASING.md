@@ -23,6 +23,9 @@ All published crates share the workspace version. They go to crates.io in depend
 3. Commit and push to `master`. Wait for CI to pass.
 4. Tag and push the tag: `git tag -a vX.Y.Z -m "TritanDB X.Y.Z" && git push origin vX.Y.Z`.
 5. Approve the waiting deployments in Actions: `release` (crates), `testpypi`, `pypi` and `npm`.
+6. Delete the merged branch on GitHub: `git push origin --delete <branch>`. The repo deletes
+   head branches by itself only for PRs merged with GitHub's merge button; a fast-forward push
+   to `master` leaves them behind.
 
 One tag starts every release workflow:
 
