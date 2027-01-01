@@ -10,7 +10,7 @@ license.workspace = true
 
 [dependencies]
 crc32c = "0.6.9"
-tritan-codec = { version = "0.2.5", path = "../tritan-codec" }
+tritan-codec = { version = "0.3.0", path = "../tritan-codec" }
 
 [lints]
 workspace = true
